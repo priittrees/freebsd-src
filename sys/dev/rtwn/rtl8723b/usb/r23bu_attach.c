@@ -27,6 +27,7 @@
 
 #include <dev/rtwn/if_rtwnreg.h>
 #include <dev/rtwn/if_rtwnvar.h>
+#include <dev/rtwn/if_rtwn_fw.h>
 #include <dev/rtwn/if_rtwn_nop.h>
 
 #include <dev/rtwn/usb/rtwn_usb_var.h>
@@ -84,6 +85,8 @@ r23bu_attach(struct rtwn_usb_softc *uc)
 
 	/* USB part. */
 	uc->uc_align_rx			= r12au_align_rx;
+	uc->uc_set_tx_desc_own		= r92cu_set_tx_desc_own;
+	uc->uc_tx_checksum		= r92cu_tx_checksum;
 	uc->tx_agg_desc_num		= 0x6;
 
 	/* Common part. */
@@ -116,8 +119,10 @@ r23bu_attach(struct rtwn_usb_softc *uc)
 #ifndef RTWN_WITHOUT_UCODE
 	sc->sc_fw_reset			= r23b_fw_reset;
 	sc->sc_fw_download_enable	= r23b_fw_download_enable;
+	sc->sc_fw_write_finish		= rtwn_nop_int_softc;
 #endif
 	sc->sc_llt_init			= r92e_llt_init;
+	sc->sc_enable_mac_txrx		= rtwn_nop_softc;
 	sc->sc_set_page_size		= r23b_set_page_size;
 	sc->sc_lc_calib			= r23b_lc_calib;
 	sc->sc_iq_calib			= r23b_iq_calib;
@@ -143,6 +148,7 @@ r23bu_attach(struct rtwn_usb_softc *uc)
 	sc->sc_temp_read		= r88e_temp_read;
 	sc->sc_init_tx_agg		= r21au_init_tx_agg;
 	sc->sc_init_rx_agg		= r23bu_init_rx_agg;
+	sc->sc_init_beacon_timer	= r92c_init_beacon_timer;
 	sc->sc_init_ampdu		= r23bu_init_ampdu;
 	sc->sc_init_intr		= r92cu_init_intr;
 	sc->sc_init_edca		= r92c_init_edca;
@@ -150,6 +156,7 @@ r23bu_attach(struct rtwn_usb_softc *uc)
 	sc->sc_init_rf			= r23b_init_rf;
 	sc->sc_init_antsel		= r23b_init_antsel;
 	sc->sc_post_init		= r23b_post_init;
+	sc->sc_set_qmap			= r92cu_set_qmap;
 	sc->sc_init_bcnq1_boundary	= rtwn_nop_int_softc;
 	sc->sc_set_tx_power		= r92e_set_tx_power;
 
@@ -164,6 +171,7 @@ r23bu_attach(struct rtwn_usb_softc *uc)
 	sc->name			= "RTL8723BU";
 	sc->fwname			= "rtwn-rtl8723bufw";
 	sc->fwsig			= 0x530;
+	sc->fw_start_addr		= R92C_FW_START_ADDR;
 
 	sc->page_count			= R23B_TX_PAGE_COUNT;
 	sc->pktbuf_count		= 0;			/* Unused */

@@ -464,7 +464,7 @@ _skip:
 	}
 	if (flags & PFR_FLAG_DONE)
 		pfr_enqueue_addrs(kt, &delq, &xdel, ENQUEUE_UNMARKED_ONLY);
-	if ((flags & PFR_FLAG_FEEDBACK) && *size2) {
+	if ((flags & PFR_FLAG_FEEDBACK) && size2 != NULL && *size2) {
 		if (*size2 < size+xdel) {
 			*size2 = size+xdel;
 			senderr(0);
@@ -490,7 +490,7 @@ _skip:
 		*ndel = xdel;
 	if (nchange != NULL)
 		*nchange = xchange;
-	if ((flags & PFR_FLAG_FEEDBACK) && size2)
+	if ((flags & PFR_FLAG_FEEDBACK) && size2 != NULL)
 		*size2 = size+xdel;
 	pfr_destroy_ktable(tmpkt, 0);
 	return (0);
@@ -651,16 +651,23 @@ pfr_clr_astats(struct pfr_table *tbl, struct pfr_addr *addr, int size,
 	kt = pfr_lookup_table(tbl);
 	if (kt == NULL || !(kt->pfrkt_flags & PFR_TFLAG_ACTIVE))
 		return (ESRCH);
-	SLIST_INIT(&workq);
 	for (i = 0, ad = addr; i < size; i++, ad++) {
 		if (pfr_validate_addr(ad))
 			senderr(EINVAL);
+		p = pfr_lookup_addr(kt, ad, 1);
+		if (p != NULL)
+			p->pfrke_mark = 0;
+	}
+	SLIST_INIT(&workq);
+	for (i = 0, ad = addr; i < size; i++, ad++) {
 		p = pfr_lookup_addr(kt, ad, 1);
 		if (flags & PFR_FLAG_FEEDBACK) {
 			ad->pfra_fback = (p != NULL) ?
 			    PFR_FB_CLEARED : PFR_FB_NONE;
 		}
-		if (p != NULL) {
+		/* An address given more than once is cleared once. */
+		if (p != NULL && !p->pfrke_mark) {
+			p->pfrke_mark = 1;
 			SLIST_INSERT_HEAD(&workq, p, pfrke_workq);
 			xzero++;
 		}
@@ -843,15 +850,16 @@ static void
 pfr_insert_kentries(struct pfr_ktable *kt,
     struct pfr_kentryworkq *workq, time_t tzero)
 {
-	struct pfr_kentry	*p;
+	struct pfr_kentry	*p, *q;
 	int			 rv, n = 0;
 
-	SLIST_FOREACH(p, workq, pfrke_workq) {
+	SLIST_FOREACH_SAFE(p, workq, pfrke_workq, q) {
 		rv = pfr_route_kentry(kt, p);
 		if (rv) {
 			printf("pfr_insert_kentries: cannot route entry "
 			    "(code=%d).\n", rv);
-			break;
+			pfr_destroy_kentry(p);
+			continue;
 		}
 		p->pfrke_counters.pfrkc_tzero = tzero;
 		n++;
@@ -873,8 +881,10 @@ pfr_insert_kentry(struct pfr_ktable *kt, struct pfr_addr *ad, time_t tzero)
 		return (ENOMEM);
 
 	rv = pfr_route_kentry(kt, p);
-	if (rv)
+	if (rv) {
+		pfr_destroy_kentry(p);
 		return (rv);
+	}
 
 	p->pfrke_counters.pfrkc_tzero = tzero;
 	kt->pfrkt_cnt++;
@@ -892,10 +902,6 @@ pfr_remove_kentry(struct pfr_ktable *kt, struct pfr_addr *ad)
 	if (p == NULL || p->pfrke_not)
 		return (ESRCH);
 
-	if (p->pfrke_mark)
-		return (0);
-
-	p->pfrke_mark = 1;
 	SLIST_INSERT_HEAD(&workq, p, pfrke_workq);
 	pfr_remove_kentries(kt, &workq);
 
@@ -937,7 +943,7 @@ pfr_clstats_kentries(struct pfr_ktable *kt, struct pfr_kentryworkq *workq,
 	SLIST_FOREACH(p, workq, pfrke_workq) {
 		if (negchange)
 			p->pfrke_not = !p->pfrke_not;
-		if ((kt->pfrkt_flags & PFR_TFLAG_COUNTERS) != 0)
+		if (p->pfrke_counters.pfrkc_counters != NULL)
 			for (i = 0; i < PFR_NUM_COUNTERS; i++)
 				counter_u64_zero(
 				    p->pfrke_counters.pfrkc_counters + i);
@@ -1538,6 +1544,53 @@ pfr_ina_begin(struct pfr_table *trs, u_int32_t *ticket, int *ndel, int flags)
 	return (0);
 }
 
+/*
+ * Add addresses to the shadow table of a definition that is in progress.
+ * The shadow is left as it was unless all of them are valid and there is
+ * memory for them.
+ */
+static int
+pfr_ina_append(struct pfr_ktable *shadow, struct pfr_addr *addr, int size,
+    int *nadd, int *naddr)
+{
+	struct pfr_kentryworkq	 addrq;
+	struct pfr_kentry	*p;
+	struct pfr_addr		*ad;
+	int			 i, xaddr = 0;
+
+	PF_RULES_WASSERT();
+
+	if (shadow->pfrkt_cnt == NO_ADDRESSES)
+		return (EINVAL);
+	for (i = 0, ad = addr; i < size; i++, ad++)
+		if (pfr_validate_addr(ad))
+			return (EINVAL);
+	SLIST_INIT(&addrq);
+	for (i = 0, ad = addr; i < size; i++, ad++) {
+		if (pfr_lookup_addr(shadow, ad, 1) != NULL)
+			continue;
+		p = pfr_create_kentry(ad,
+		    (shadow->pfrkt_flags & PFR_TFLAG_COUNTERS) != 0);
+		if (p == NULL) {
+			pfr_clean_node_mask(shadow, &addrq);
+			pfr_destroy_kentries(&addrq);
+			return (ENOMEM);
+		}
+		if (pfr_route_kentry(shadow, p)) {
+			pfr_destroy_kentry(p);
+			continue;
+		}
+		SLIST_INSERT_HEAD(&addrq, p, pfrke_workq);
+		xaddr++;
+	}
+	shadow->pfrkt_cnt += xaddr;
+	if (nadd != NULL)
+		*nadd = 0;
+	if (naddr != NULL)
+		*naddr = xaddr;
+	return (0);
+}
+
 int
 pfr_ina_define(struct pfr_table *tbl, struct pfr_addr *addr, int size,
     int *nadd, int *naddr, u_int32_t ticket, int flags)
@@ -1564,6 +1617,18 @@ pfr_ina_define(struct pfr_table *tbl, struct pfr_addr *addr, int size,
 	tbl->pfrt_flags |= PFR_TFLAG_INACTIVE;
 	SLIST_INIT(&tableq);
 	kt = RB_FIND(pfr_ktablehead, &V_pfr_ktables, (struct pfr_ktable *)tbl);
+	/*
+	 * The addresses of one definition may arrive in several requests.
+	 * All but the first ask for theirs to be added to the shadow table
+	 * that the first one made, instead of replacing it.  A dry run makes
+	 * no shadow table; it only checks the addresses, below.
+	 */
+	if ((flags & (PFR_FLAG_APPEND | PFR_FLAG_DUMMY)) == PFR_FLAG_APPEND) {
+		if (kt == NULL || kt->pfrkt_shadow == NULL)
+			return (EINVAL);
+		return (pfr_ina_append(kt->pfrkt_shadow, addr, size, nadd,
+		    naddr));
+	}
 	if (kt == NULL) {
 		kt = pfr_create_ktable(tbl, 0, 1);
 		if (kt == NULL)
@@ -1719,7 +1784,6 @@ pfr_ina_commit(struct pfr_table *trs, u_int32_t ticket, int *nadd,
 static void
 pfr_commit_ktable(struct pfr_ktable *kt, time_t tzero)
 {
-	counter_u64_t		*pkc, *qkc;
 	struct pfr_ktable	*shadow = kt->pfrkt_shadow;
 	int			 nflags;
 
@@ -1746,12 +1810,20 @@ pfr_commit_ktable(struct pfr_ktable *kt, time_t tzero)
 			pfr_copyout_addr(&ad, p);
 			q = pfr_lookup_addr(kt, &ad, 1);
 			if (q != NULL) {
+				counter_u64_t *pkc, *qkc;
+
 				if (q->pfrke_not != p->pfrke_not)
 					SLIST_INSERT_HEAD(&changeq, q,
 					    pfrke_workq);
+
+				/*
+				 * Avoid a needless counter allocation.  The
+				 * walk in the pfr_setflags_ktable() call below
+				 * will free unneeded counters.
+				 */
 				pkc = &p->pfrke_counters.pfrkc_counters;
 				qkc = &q->pfrke_counters.pfrkc_counters;
-				if ((*pkc == NULL) != (*qkc == NULL))
+				if (*pkc != NULL && *qkc == NULL)
 					SWAP(counter_u64_t, *pkc, *qkc);
 				q->pfrke_mark = 1;
 				SLIST_INSERT_HEAD(&garbageq, p, pfrke_workq);
@@ -1813,6 +1885,9 @@ pfr_fix_anchor(char *anchor)
 	size_t siz = MAXPATHLEN;
 	int i;
 
+	if (strnlen(anchor, MAXPATHLEN) >= MAXPATHLEN)
+		return (-1);
+
 	if (anchor[0] == '/') {
 		char *path;
 		int off;
@@ -1824,11 +1899,16 @@ pfr_fix_anchor(char *anchor)
 		bcopy(path, anchor, siz - off);
 		memset(anchor + siz - off, 0, off);
 	}
-	if (anchor[siz - 1])
-		return (-1);
 	for (i = strlen(anchor); i < siz; i++)
 		if (anchor[i])
 			return (-1);
+	/*
+	 * Ruleset paths have no empty components.  A table anchor with one
+	 * would not match the path of the ruleset the table is attached to.
+	 */
+	if (strstr(anchor, "//") != NULL ||
+	    (anchor[0] != '\0' && anchor[strlen(anchor) - 1] == '/'))
+		return (-1);
 	return (0);
 }
 
@@ -2217,7 +2297,7 @@ pfr_update_stats(struct pfr_ktable *kt, struct pf_addr *a, sa_family_t af,
 	pfr_kstate_counter_add(&kt->pfrkt_packets[dir_out][op_pass], 1);
 	pfr_kstate_counter_add(&kt->pfrkt_bytes[dir_out][op_pass], len);
 	if (ke != NULL && op_pass != PFR_OP_XPASS &&
-	    (kt->pfrkt_flags & PFR_TFLAG_COUNTERS)) {
+	    ke->pfrke_counters.pfrkc_counters != NULL) {
 		counter_u64_add(pfr_kentry_counter(&ke->pfrke_counters,
 		    dir_out, op_pass, PFR_TYPE_PACKETS), 1);
 		counter_u64_add(pfr_kentry_counter(&ke->pfrke_counters,
@@ -2278,15 +2358,26 @@ pfr_attach_table(struct pf_kruleset *rs, char *name)
 		strlcpy(tbl.pfrt_anchor, ac->path, sizeof(tbl.pfrt_anchor));
 	kt = pfr_lookup_table(&tbl);
 	if (kt == NULL) {
+		/*
+		 * Hold rs across the table creation below.  A new table takes
+		 * a reference on the ruleset, and pfr_destroy_ktable() drops
+		 * it again on the failure paths, which lets
+		 * pf_remove_if_empty_ruleset() free the anchor rs points into
+		 * while our caller still holds rs.
+		 */
+		rs->tables++;
 		kt = pfr_create_ktable(&tbl, time_second, 1);
-		if (kt == NULL)
+		if (kt == NULL) {
+			rs->tables--;
 			return (NULL);
+		}
 		if (ac != NULL) {
 			bzero(tbl.pfrt_anchor, sizeof(tbl.pfrt_anchor));
 			rt = pfr_lookup_table(&tbl);
 			if (rt == NULL) {
 				rt = pfr_create_ktable(&tbl, 0, 1);
 				if (rt == NULL) {
+					rs->tables--;
 					pfr_destroy_ktable(kt, 0);
 					return (NULL);
 				}
@@ -2295,6 +2386,7 @@ pfr_attach_table(struct pf_kruleset *rs, char *name)
 			kt->pfrkt_root = rt;
 		}
 		pfr_insert_ktable(kt);
+		rs->tables--;
 	}
 	if (!kt->pfrkt_refcnt[PFR_REFCNT_RULE]++)
 		pfr_setflags_ktable(kt, kt->pfrkt_flags|PFR_TFLAG_REFERENCED);

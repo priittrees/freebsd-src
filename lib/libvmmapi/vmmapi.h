@@ -104,7 +104,9 @@ void	*vm_create_devmem(struct vmctx *ctx, int segid, const char *name,
 
 /*
  * Map the memory segment identified by 'segid' into the guest address space
- * at [gpa,gpa+len) with protection 'prot'.
+ * at [gpa,gpa+len) with protection 'prot'.  If an identical mapping already
+ * exists at 'gpa', return 0 without creating another.  If a different mapping
+ * starts at 'gpa', fail with EEXIST.
  */
 int	vm_mmap_memseg(struct vmctx *ctx, vm_paddr_t gpa, int segid,
 	    vm_ooffset_t segoff, size_t len, int prot);
@@ -228,7 +230,9 @@ const char *vm_get_stat_desc(struct vmctx *ctx, int index);
 #ifdef __amd64__
 int	vm_get_x2apic_state(struct vcpu *vcpu, enum x2apic_state *s);
 int	vm_set_x2apic_state(struct vcpu *vcpu, enum x2apic_state s);
-
+int	vm_get_cpuid(struct vcpu *vcpu, struct vm_vcpu_cpuid_config *cfg);
+int	vm_set_cpuid(struct vcpu *vcpu, struct vm_vcpu_cpuid_config *cfg);
+int	vm_legacy_cpuid(struct vcpu *vcpu, struct vm_legacy_cpuid *vlc);
 int	vm_get_hpet_capabilities(struct vmctx *ctx, uint32_t *capabilities);
 
 /*

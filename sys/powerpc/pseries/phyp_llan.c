@@ -286,9 +286,11 @@ static void
 llan_init(void *xsc)
 {
 	struct llan_softc *sc = xsc;
+	struct llan_xfer *rx;
 	uint64_t rx_buf_desc;
 	uint64_t macaddr;
 	int i;
+	struct epoch_tracker et;
 
 	mtx_lock(&sc->io_lock);
 
@@ -305,8 +307,18 @@ llan_init(void *xsc)
 	phyp_hcall(H_REGISTER_LOGICAL_LAN, sc->unit, sc->input_buf_phys,
 	    rx_buf_desc, sc->filter_buf_phys, macaddr);
 
-	for (i = 0; i < LLAN_MAX_RX_PACKETS; i++)
-		llan_add_rxbuf(sc, &sc->rx_xfer[i]);
+	for (i = 0; i < LLAN_MAX_RX_PACKETS; i++) {
+		rx = &sc->rx_xfer[i];
+		/* H_FREE_LOGICAL_LAN gave the old buffer back to us. */
+		if (rx->rx_mbuf != NULL) {
+			bus_dmamap_sync(sc->rxbuf_dma_tag, rx->rx_dmamap,
+			    BUS_DMASYNC_POSTREAD);
+			bus_dmamap_unload(sc->rxbuf_dma_tag, rx->rx_dmamap);
+			m_freem(rx->rx_mbuf);
+			rx->rx_mbuf = NULL;
+		}
+		llan_add_rxbuf(sc, rx);
+	}
 
 	phyp_hcall(H_VIO_SIGNAL, sc->unit, 1); /* Enable interrupts */
 
@@ -316,7 +328,9 @@ llan_init(void *xsc)
 	mtx_unlock(&sc->io_lock);
 
 	/* Check for pending receives scheduled before interrupt enable */
+	NET_EPOCH_ENTER(et);
 	llan_intr(sc);
+	NET_EPOCH_EXIT(et);
 }
 
 static int
@@ -385,8 +399,8 @@ restart:
 	while ((sc->rx_buf[sc->rx_dma_slot].control >> 7) == sc->rx_valid_val) {
 		rx = (struct llan_xfer *)sc->rx_buf[sc->rx_dma_slot].handle;
 		m = rx->rx_mbuf;
-		m_adj(m, sc->rx_buf[sc->rx_dma_slot].offset - 8);
-		m->m_len = sc->rx_buf[sc->rx_dma_slot].length;
+		m_adj(m, be16toh(sc->rx_buf[sc->rx_dma_slot].offset) - 8);
+		m->m_len = be32toh(sc->rx_buf[sc->rx_dma_slot].length);
 
 		/* llan_add_rxbuf does DMA sync and unload as well as requeue */
 		if (llan_add_rxbuf(sc, rx) != 0) {
@@ -395,8 +409,8 @@ restart:
 		}
 
 		if_inc_counter(sc->ifp, IFCOUNTER_IPACKETS, 1);
-		m_adj(m, sc->rx_buf[sc->rx_dma_slot].offset);
-		m->m_len = sc->rx_buf[sc->rx_dma_slot].length;
+		m_adj(m, be16toh(sc->rx_buf[sc->rx_dma_slot].offset));
+		m->m_len = be32toh(sc->rx_buf[sc->rx_dma_slot].length);
 		m->m_pkthdr.rcvif = sc->ifp;
 		m->m_pkthdr.len = m->m_len;
 		sc->rx_dma_slot++;

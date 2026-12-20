@@ -39,6 +39,7 @@ user_ns_cleanup() {
 		sleep 1
 	fi
 	log_must zfs destroy -r $TESTPOOL/userns
+	datasetexists $TESTPOOL/user && log_must zfs destroy -r $TESTPOOL/user
 }
 
 log_onexit user_ns_cleanup
@@ -56,7 +57,7 @@ unshare -Urm echo test
 if [ "$?" -ne "0" ]; then
 	log_unsupported "Failed to create user namespace"
 fi
-unshare -Urm /usr/bin/sleep 1h &
+unshare -Urm sleep 1h &
 unshared_pid=$!
 if [ "$?" -ne "0" ]; then
 	log_unsupported "Failed to create user namespace"

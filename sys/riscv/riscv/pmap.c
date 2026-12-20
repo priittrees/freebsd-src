@@ -157,6 +157,7 @@
 #include <vm/vm_dumpset.h>
 #include <vm/uma.h>
 
+#include <machine/cpu.h>
 #include <machine/machdep.h>
 #include <machine/md_var.h>
 #include <machine/ifunc.h>
@@ -1149,11 +1150,11 @@ pmap_invalidate_range_svinval(pmap_t pmap, vm_offset_t sva, vm_offset_t eva)
 	args.sva = sva;
 	args.eva = eva;
 	fence();
-	if (smp_started)
-		smp_rendezvous_cpus(pmap->pm_active, smp_no_rendezvous_barrier,
-		    pmap_invalidate_range_svinval_cb,
+	if (smp_started) {
+		smp_rendezvous_cpus(hartmask_to_cpumask(pmap->pm_active),
+		    smp_no_rendezvous_barrier, pmap_invalidate_range_svinval_cb,
 		    smp_no_rendezvous_barrier, &args);
-	else
+	} else
 		pmap_invalidate_range_svinval_cb(&args);
 	sched_unpin();
 }
@@ -2430,6 +2431,7 @@ pmap_pv_demote_l2(pmap_t pmap, vm_offset_t va, vm_paddr_t pa,
 	pv_entry_t pv;
 	vm_page_t m;
 	vm_offset_t va_last;
+	uint64_t map;
 	int bit, field;
 
 	rw_assert(&pvh_global_lock, RA_LOCKED);
@@ -2455,9 +2457,10 @@ pmap_pv_demote_l2(pmap_t pmap, vm_offset_t va, vm_paddr_t pa,
 		pc = TAILQ_FIRST(&pmap->pm_pvchunk);
 		KASSERT(!pc_is_full(pc), ("pmap_pv_demote_l2: missing spare"));
 		for (field = 0; field < _NPCM; field++) {
-			while (pc->pc_map[field] != 0) {
-				bit = ffsl(pc->pc_map[field]) - 1;
-				pc->pc_map[field] &= ~(1ul << bit);
+			map = pc->pc_map[field];
+			while (map != 0) {
+				bit = ffsl(map) - 1;
+				map &= map - 1;
 				pv = &pc->pc_pventry[field * 64 + bit];
 				va += PAGE_SIZE;
 				pv->pv_va = va;
@@ -2466,9 +2469,12 @@ pmap_pv_demote_l2(pmap_t pmap, vm_offset_t va, vm_paddr_t pa,
 			    ("pmap_pv_demote_l2: page %p is not managed", m));
 				TAILQ_INSERT_TAIL(&m->md.pv_list, pv, pv_next);
 				m->md.pv_gen++;
-				if (va == va_last)
+				if (va == va_last) {
+					pc->pc_map[field] = map;
 					goto out;
+				}
 			}
+			pc->pc_map[field] = 0;
 		}
 		TAILQ_REMOVE(&pmap->pm_pvchunk, pc, pc_list);
 		TAILQ_INSERT_TAIL(&pmap->pm_pvchunk, pc, pc_list);
@@ -4068,6 +4074,8 @@ retry:
 					panic("pmap_unwire: l2 %#jx is missing "
 					    "PTE_SW_WIRED", (uintmax_t)l2e);
 				pmap_clear_bits(l2, PTE_SW_WIRED);
+				pmap->pm_stats.wired_count -= L2_SIZE /
+				    PAGE_SIZE;
 				continue;
 			} else {
 				if (!pv_lists_locked) {
@@ -5323,7 +5331,7 @@ pmap_activate_boot(pmap_t pmap)
 void
 pmap_active_cpus(pmap_t pmap, cpuset_t *res)
 {
-	*res = pmap->pm_active;
+	*res = hartmask_to_cpumask(pmap->pm_active);
 }
 
 void

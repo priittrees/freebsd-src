@@ -60,7 +60,7 @@
 #include <sys/rman.h>
 #include <machine/resource.h>
 
-#if defined(__i386__) || defined(__amd64__) || defined(__powerpc__)
+#if defined(__amd64__) || defined(__powerpc__)
 #include <machine/intr_machdep.h>
 #endif
 
@@ -399,7 +399,7 @@ static int pci_honor_msi_blacklist = 1;
 SYSCTL_INT(_hw_pci, OID_AUTO, honor_msi_blacklist, CTLFLAG_RDTUN,
     &pci_honor_msi_blacklist, 1, "Honor chipset blacklist for MSI/MSI-X");
 
-#if defined(__i386__) || defined(__amd64__)
+#if defined(__amd64__)
 static int pci_usb_takeover = 1;
 #else
 static int pci_usb_takeover = 0;
@@ -426,7 +426,7 @@ SYSCTL_INT(_hw_pci, OID_AUTO, enable_ari, CTLFLAG_RDTUN, &pci_enable_ari,
  * Some x86 firmware only enables PCIe hotplug if we claim to support aspm,
  * however enabling it breaks some arm64 firmware as it powers off devices.
  */
-#if defined(__i386__) || defined(__amd64__)
+#if defined(__amd64__)
 int pci_enable_aspm = 1;
 #else
 int pci_enable_aspm = 0;
@@ -904,7 +904,7 @@ pci_read_cap(device_t pcib, pcicfgregs *cfg)
 {
 #define	REG(n, w)	PCIB_READ_CONFIG(pcib, cfg->bus, cfg->slot, cfg->func, n, w)
 #define	WREG(n, v, w)	PCIB_WRITE_CONFIG(pcib, cfg->bus, cfg->slot, cfg->func, n, v, w)
-#if defined(__i386__) || defined(__amd64__) || defined(__powerpc__)
+#if defined(__amd64__) || defined(__powerpc__)
 	uint64_t addr;
 #endif
 	uint32_t val;
@@ -950,7 +950,7 @@ pci_read_cap(device_t pcib, pcicfgregs *cfg)
 			if ((val & 0xe000) == PCIM_HTCAP_SLAVE)
 				cfg->ht.ht_slave = ptr;
 
-#if defined(__i386__) || defined(__amd64__) || defined(__powerpc__)
+#if defined(__amd64__) || defined(__powerpc__)
 			switch (val & PCIM_HTCMD_CAP_MASK) {
 			case PCIM_HTCAP_MSI_MAPPING:
 				if (!(val & PCIM_HTCMD_MSI_FIXED)) {
@@ -2891,10 +2891,12 @@ pci_set_powerstate_method(device_t dev, device_t child, int state)
 	/*
 	 * Optimize a no state change request away.  While it would be OK to
 	 * write to the hardware in theory, some devices have shown odd
-	 * behavior when going from D3 -> D3.
+	 * behavior when going from D3 -> D3.  D3hot and D3cold are the same
+	 * state in the PM register.
 	 */
 	oldstate = pci_get_powerstate(child);
-	if (oldstate == state)
+	if (oldstate == state || (oldstate >= PCI_POWERSTATE_D3_HOT &&
+	    state >= PCI_POWERSTATE_D3_HOT && state <= PCI_POWERSTATE_MAX))
 		return (0);
 
 	/*
@@ -2910,7 +2912,7 @@ pci_set_powerstate_method(device_t dev, device_t child, int state)
 	 * this function can be called from contexts where we cannot sleep.
 	 */
 	highest = (oldstate > state) ? oldstate : state;
-	if (highest == PCI_POWERSTATE_D3)
+	if (highest >= PCI_POWERSTATE_D3_HOT)
 	    delay = 10000;
 	else if (highest == PCI_POWERSTATE_D2)
 	    delay = 200;
@@ -2932,7 +2934,8 @@ pci_set_powerstate_method(device_t dev, device_t child, int state)
 			return (EOPNOTSUPP);
 		status |= PCIM_PSTAT_D2;
 		break;
-	case PCI_POWERSTATE_D3:
+	case PCI_POWERSTATE_D3_HOT:
+	case PCI_POWERSTATE_D3_COLD:
 		status |= PCIM_PSTAT_D3;
 		break;
 	default:
@@ -4967,6 +4970,192 @@ pci_probe(device_t dev)
 	return (BUS_PROBE_GENERIC);
 }
 
+#ifdef PCI_IOV
+/*
+ * Compute the maximum PCI bus number needed for the currently configured VFs.
+ */
+static int
+pci_iov_max_vf_bus_cur(device_t pf, int iov_pos, uint16_t num_vfs,
+    int *max_bus)
+{
+	uint64_t last_rid;
+	uint32_t pf_rid;
+	uint16_t rid_offset, rid_stride;
+
+	pf_rid = pci_get_rid(pf);
+	rid_offset = pci_read_config(pf, iov_pos + PCIR_SRIOV_VF_OFF, 2);
+	rid_stride = pci_read_config(pf, iov_pos + PCIR_SRIOV_VF_STRIDE, 2);
+	if (rid_offset == 0 || (num_vfs > 1 && rid_stride == 0))
+		return (EINVAL);
+	last_rid = (uint64_t)pf_rid + rid_offset +
+	    (uint64_t)(num_vfs - 1) * rid_stride;
+	if (last_rid > UINT16_MAX)
+		return (ERANGE);
+	*max_bus = MAX(*max_bus, PCI_RID2BUS(last_rid));
+	return (0);
+}
+
+/*
+ * First VF Offset and VF Stride may change with NumVFs.  Probe every valid
+ * NumVFs value while VF Enable is clear and return the largest VF bus.
+ */
+static int
+pci_iov_max_vf_bus(device_t pf, int iov_pos, int *max_bus)
+{
+	uint16_t ctl, num_vfs, original_num_vfs, total_vfs;
+	int error, pf_max_bus;
+
+	total_vfs = pci_read_config(pf, iov_pos + PCIR_SRIOV_TOTAL_VFS, 2);
+	if (total_vfs == 0 || total_vfs == UINT16_MAX)
+		return (0);
+
+	ctl = pci_read_config(pf, iov_pos + PCIR_SRIOV_CTL, 2);
+	original_num_vfs = pci_read_config(pf,
+	    iov_pos + PCIR_SRIOV_NUM_VFS, 2);
+	pf_max_bus = pci_get_bus(pf);
+	error = 0;
+
+	if ((ctl & PCIM_SRIOV_VF_EN) != 0) {
+		/* NumVFs is writable only while VF Enable is clear. */
+		num_vfs = original_num_vfs;
+		if (num_vfs == 0 || num_vfs > total_vfs)
+			return (EINVAL);
+		return (pci_iov_max_vf_bus_cur(pf, iov_pos, num_vfs, max_bus));
+	}
+
+	for (num_vfs = total_vfs; num_vfs != 0; num_vfs--) {
+		pci_write_config(pf, iov_pos + PCIR_SRIOV_NUM_VFS,
+		    num_vfs, 2);
+		error = pci_iov_max_vf_bus_cur(pf, iov_pos, num_vfs,
+		    &pf_max_bus);
+		if (error != 0)
+			break;
+	}
+	pci_write_config(pf, iov_pos + PCIR_SRIOV_NUM_VFS,
+	    original_num_vfs, 2);
+	if (error == 0)
+		*max_bus = MAX(*max_bus, pf_max_bus);
+	return (error);
+}
+
+/*
+ * Reserve bus numbers required by VFs after the bus has identified all of
+ * its children, but before their drivers attach.  This is best effort;
+ * pci_iov.c retains a runtime allocation path for configurations that cannot
+ * be sized during boot.
+ */
+void
+pci_reserve_iov_buses(device_t dev, int busno)
+{
+	struct pci_iov_bus_group {
+		bool		have_iov;
+		bool		vfs_enabled;
+		bool		ctl_changed;
+		device_t	lowest_pf;
+		int		lowest_iov_pos;
+		uint16_t	saved_ctl;
+	} groups[PCI_SLOTMAX + 1], *group;
+	device_t child, pcib, *devlist;
+	struct pci_softc *sc;
+	rman_res_t start;
+	uint16_t ctl;
+	int devcount, error, group_slot, i, iov_pos, max_bus, slot;
+	bool ari, have_iov;
+
+	pcib = device_get_parent(dev);
+	sc = device_get_softc(dev);
+	max_bus = busno;
+	ari = PCIB_ARI_ENABLED(pcib);
+	bzero(groups, sizeof(groups));
+	have_iov = false;
+	error = device_get_children(dev, &devlist, &devcount);
+	if (error != 0)
+		return;
+	for (i = 0; i < devcount; i++) {
+		child = devlist[i];
+		if (pci_find_extcap(child, PCIZ_SRIOV, &iov_pos) != 0 ||
+		    PCI_EXTCAP_VER(pci_read_config(child, iov_pos, 4)) != 1)
+			continue;
+		slot = pci_get_slot(child);
+		MPASS(!ari || slot == 0);
+		group_slot = ari ? 0 : slot;
+		group = &groups[group_slot];
+		ctl = pci_read_config(child, iov_pos + PCIR_SRIOV_CTL, 2);
+		if ((ctl & PCIM_SRIOV_VF_EN) != 0)
+			group->vfs_enabled = true;
+		if (!group->have_iov || pci_get_function(child) <
+		    pci_get_function(group->lowest_pf)) {
+			group->have_iov = true;
+			have_iov = true;
+			group->lowest_pf = child;
+			group->lowest_iov_pos = iov_pos;
+		}
+	}
+	if (!have_iov) {
+		free(devlist, M_TEMP);
+		return;
+	}
+
+	/*
+	 * The ARI Hierarchy bit is writable only in the lowest-numbered PF
+	 * and controls the VF routing layout for all PFs on the device.
+	 * Temporarily enable it while sizing an ARI hierarchy whose VFs are
+	 * not already active.
+	 */
+	if (ari) {
+		group = &groups[0];
+		MPASS(group->have_iov);
+		group->saved_ctl = pci_read_config(group->lowest_pf,
+		    group->lowest_iov_pos + PCIR_SRIOV_CTL, 2);
+		ctl = group->saved_ctl;
+		ctl |= PCIM_SRIOV_ARI_EN;
+		group->ctl_changed = !group->vfs_enabled &&
+		    ctl != group->saved_ctl;
+		if (group->ctl_changed)
+			pci_write_config(group->lowest_pf,
+			    group->lowest_iov_pos + PCIR_SRIOV_CTL, ctl, 2);
+	}
+
+	for (i = 0; i < devcount; i++) {
+		child = devlist[i];
+		if (pci_find_extcap(child, PCIZ_SRIOV, &iov_pos) != 0 ||
+		    PCI_EXTCAP_VER(pci_read_config(child, iov_pos, 4)) != 1)
+			continue;
+		slot = pci_get_slot(child);
+		MPASS(!ari || slot == 0);
+		group = &groups[ari ? 0 : slot];
+		ctl = pci_read_config(child, iov_pos + PCIR_SRIOV_CTL, 2);
+		if (group->vfs_enabled && (ctl & PCIM_SRIOV_VF_EN) == 0)
+			continue;
+		error = pci_iov_max_vf_bus(child, iov_pos, &max_bus);
+		if (error != 0 && bootverbose)
+			device_printf(child,
+			    "cannot size SR-IOV function: %d\n", error);
+	}
+	if (ari && groups[0].ctl_changed) {
+		group = &groups[0];
+		pci_write_config(group->lowest_pf,
+		    group->lowest_iov_pos + PCIR_SRIOV_CTL,
+		    group->saved_ctl, 2);
+	}
+	free(devlist, M_TEMP);
+
+	start = rman_get_start(sc->sc_bus);
+	if (max_bus <= rman_get_end(sc->sc_bus))
+		return;
+	error = bus_adjust_resource(dev, sc->sc_bus, start, max_bus);
+	if (error != 0) {
+		device_printf(dev,
+		    "failed to reserve bus numbers %ju-%d for SR-IOV: %d\n",
+		    (uintmax_t)start, max_bus, error);
+		return;
+	}
+	if (bootverbose)
+		device_printf(dev, "reserved bus numbers %ju-%d for SR-IOV\n",
+		    (uintmax_t)start, max_bus);
+}
+#endif
+
 int
 pci_attach_common(device_t dev)
 {
@@ -5009,6 +5198,9 @@ pci_attach(device_t dev)
 	domain = pcib_get_domain(dev);
 	busno = pcib_get_bus(dev);
 	pci_add_children(dev, domain, busno);
+#ifdef PCI_IOV
+	pci_reserve_iov_buses(dev, busno);
+#endif
 	bus_attach_children(dev);
 	return (0);
 }
@@ -6679,6 +6871,54 @@ pci_cfg_restore_pcix(device_t dev, struct pci_devinfo *dinfo)
 	    dinfo->cfg.pcix.pcix_command,  2);
 }
 
+static void
+pci_restore_bar_sizes(device_t dev)
+{
+	struct pci_devinfo *dinfo;
+	struct pci_map *pm;
+	uint32_t ctrl;
+	uint16_t cmd;
+	int cur, i, nbars, ptr, size;
+
+	dinfo = device_get_ivars(dev);
+	if (pci_find_extcap(dev, PCIZ_RESIZE_BAR, &ptr) != 0)
+		return;
+	ctrl = pci_read_config(dev, ptr + PCIR_REBAR_CTRL(0), 4);
+	nbars = (ctrl & PCIM_REBAR_CTRL_NBAR_MASK) >>
+	    PCIM_REBAR_CTRL_NBAR_SHIFT;
+	if (nbars < 1 || nbars > PCI_MAXMAPS_0)
+		return;
+
+	cmd = pci_read_config(dev, PCIR_COMMAND, 2);
+	for (i = 0; i < nbars; i++) {
+		ctrl = pci_read_config(dev, ptr + PCIR_REBAR_CTRL(i), 4);
+		if ((ctrl & PCIM_REBAR_CTRL_BAR_IDX) > PCIR_MAX_BAR_0)
+			continue;
+		pm = pci_find_bar(dev,
+		    PCIR_BAR(ctrl & PCIM_REBAR_CTRL_BAR_IDX));
+		if (pm == NULL || pm->pm_size < 20 || pm->pm_size > 63)
+			continue;
+		size = pm->pm_size - 20;
+		cur = (ctrl & PCIM_REBAR_CTRL_SIZE_MASK) >>
+		    PCIM_REBAR_CTRL_SIZE_SHIFT;
+		if (cur == size)
+			continue;
+		/* Disable decoding before resizing. */
+		if ((cmd & PCIM_CMD_MEMEN) != 0) {
+			cmd &= ~PCIM_CMD_MEMEN;
+			pci_write_config(dev, PCIR_COMMAND, cmd, 2);
+		}
+		ctrl &= ~PCIM_REBAR_CTRL_SIZE_MASK;
+		ctrl |= size << PCIM_REBAR_CTRL_SIZE_SHIFT;
+		pci_write_config(dev, ptr + PCIR_REBAR_CTRL(i), ctrl, 4);
+		if (bootverbose)
+			pci_printf(&dinfo->cfg,
+			    "map[%02x]: resized to %ju MB from %ju MB\n",
+			    pm->pm_reg, (uintmax_t)1 << size,
+			    (uintmax_t)1 << cur);
+	}
+}
+
 void
 pci_cfg_restore(device_t dev, struct pci_devinfo *dinfo)
 {
@@ -6729,6 +6969,7 @@ pci_cfg_restore(device_t dev, struct pci_devinfo *dinfo)
 		    dinfo->cfg.bridge.br_control, 2);
 		break;
 	}
+	pci_restore_bar_sizes(dev);
 	pci_restore_bars(dev);
 
 	if ((dinfo->cfg.hdrtype & PCIM_HDRTYPE) != PCIM_HDRTYPE_BRIDGE)
@@ -6806,6 +7047,20 @@ pci_cfg_save(device_t dev, struct pci_devinfo *dinfo, int setstate)
 {
 	uint32_t cls;
 	int ps;
+
+	/*
+	 * A device that reads back all ones isn't responding: it is gone, or
+	 * it has stopped working.  Keep the copy saved while it worked, which
+	 * is what restoring it after a reset needs.  Saving all ones would
+	 * give it an ID no driver matches, and restoring all ones would set
+	 * bits such as Initiate FLR in the PCI-express Device Control register.
+	 */
+	if (pci_read_config(dev, PCIR_VENDOR, 2) == PCIV_INVALID) {
+		if (bootverbose)
+			pci_printf(&dinfo->cfg,
+			    "not responding, keeping saved config state\n");
+		return;
+	}
 
 	/*
 	 * Some drivers apparently write to these registers w/o updating our
@@ -7240,11 +7495,25 @@ pci_power_reset(device_t dev)
  * cause Conventional Hot reset of the device in the slot.
  * Alternative, for PCIe, could be the secondary bus reset initiatied
  * on the upstream switch PCIR_BRIDGECTL_1, bit 6.
+ *
+ * This returns once the device below the port may be sent configuration
+ * requests, but the device may not be ready to respond to them yet.
  */
 int
 pcie_link_reset(device_t port, int pcie_location)
 {
 	uint16_t v;
+	int ms;
+	bool wait_link;
+
+	/*
+	 * If the port reports whether the link is up, and the link was up
+	 * before the reset, wait for it to come back up.
+	 */
+	wait_link = (pci_read_config(port, pcie_location + PCIER_LINK_CAP, 4) &
+	    PCIEM_LINK_CAP_DL_ACTIVE) != 0 &&
+	    (pci_read_config(port, pcie_location + PCIER_LINK_STA, 2) &
+	    PCIEM_LINK_STA_DL_ACTIVE) != 0;
 
 	v = pci_read_config(port, pcie_location + PCIER_LINK_CTL, 2);
 	v |= PCIEM_LINK_CTL_LINK_DIS;
@@ -7253,6 +7522,20 @@ pcie_link_reset(device_t port, int pcie_location)
 	v &= ~PCIEM_LINK_CTL_LINK_DIS;
 	v |= PCIEM_LINK_CTL_RETRAIN_LINK;
 	pci_write_config(port, pcie_location + PCIER_LINK_CTL, v, 2);
+	for (ms = 0; wait_link; ms += PCI_RESET_POLL_MS) {
+		v = pci_read_config(port, pcie_location + PCIER_LINK_STA, 2);
+		if ((v & PCIEM_LINK_STA_DL_ACTIVE) != 0)
+			break;
+		if (ms >= 1000)
+			return (ETIMEDOUT);
+		pause_sbt("pcier3", mstosbt(PCI_RESET_POLL_MS), 0, 0);
+	}
+
+	/*
+	 * The device below the port need not respond to configuration
+	 * requests until 100 ms after the link comes up, or after the reset
+	 * if the port can't report when the link is up.
+	 */
 	pause_sbt("pcier2", mstosbt(100), 0, 0); /* 100 ms */
 	v = pci_read_config(port, pcie_location + PCIER_LINK_STA, 2);
 	return ((v & PCIEM_LINK_STA_TRAINING) != 0 ? ETIMEDOUT : 0);

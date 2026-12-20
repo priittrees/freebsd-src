@@ -106,7 +106,7 @@ static int
 xattr_to_extattr(const char *uattrname, int *attrnamespace, char *attrname)
 {
 	char uname[LINUX_XATTR_NAME_MAX + 1], *dot;
-	size_t len, cplen;
+	size_t cplen;
 	int error;
 
 	error = copyinstr(uattrname, uname, sizeof(uname), &cplen);
@@ -121,11 +121,9 @@ xattr_to_extattr(const char *uattrname, int *attrnamespace, char *attrname)
 	for (*attrnamespace = EXTATTR_NAMESPACE_USER;
 	    *attrnamespace < nitems(extattr_namespace_names);
 	    (*attrnamespace)++) {
-		if (bcmp(uname, extattr_namespace_names[*attrnamespace],
-		    dot - uname + 1) == 0) {
-			dot++;
-			len = strlen(dot) + 1;
-			bcopy(dot, attrname, len);
+		if (strcmp(uname,
+		    extattr_namespace_names[*attrnamespace]) == 0) {
+			strlcpy(attrname, dot + 1, LINUX_XATTR_NAME_MAX + 1);
 			return (0);
 		}
 	}
@@ -135,8 +133,7 @@ xattr_to_extattr(const char *uattrname, int *attrnamespace, char *attrname)
 static int
 listxattr(struct thread *td, struct listxattr_args *args)
 {
-	char attrname[LINUX_XATTR_NAME_MAX + 1];
-	char *data, *prefix, *key;
+	char *data, *names, *prefix, *key;
 	cap_rights_t rights;
 	struct file *fp = NULL;
 	struct uio auio;
@@ -152,10 +149,13 @@ listxattr(struct thread *td, struct listxattr_args *args)
 			return (error);
 	}
 
-	if (args->size != 0)
-		sz = min(LINUX_XATTR_LIST_MAX, args->size);
-	else
+	if (args->size != 0) {
+		sz = MIN(LINUX_XATTR_LIST_MAX, args->size);
+		names = malloc(sz, M_LINUX, M_WAITOK);
+	} else {
 		sz = LINUX_XATTR_LIST_MAX;
+		names = NULL;
+	}
 
 	data = malloc(sz, M_LINUX, M_WAITOK);
 	auio.uio_iov = &aiov;
@@ -179,9 +179,14 @@ listxattr(struct thread *td, struct listxattr_args *args)
 			error = kern_extattr_list_fp(td, fp,
 			    attrnamespace, &auio);
 		rs = sz - auio.uio_resid;
-		if (error == EPERM)
-			break;
-		if (error != 0 || rs == 0)
+		if (error == EPERM &&
+		    attrnamespace == EXTATTR_NAMESPACE_SYSTEM) {
+			error = 0;
+			continue;
+		}
+		if (error != 0)
+			goto out;
+		if (rs == 0)
 			continue;
 		prefix = extattr_namespace_names[attrnamespace];
 		prefixlen = strlen(prefix);
@@ -192,35 +197,42 @@ listxattr(struct thread *td, struct listxattr_args *args)
 			cnt += pairlen;
 			if (cnt > LINUX_XATTR_LIST_MAX) {
 				error = E2BIG;
-				break;
+				goto out;
 			}
 			/*
 			 * If size is specified as zero, return the current size
 			 * of the list of extended attribute names.
 			 */
 			if ((args->size > 0 && cnt > args->size) ||
-			    pairlen >= sizeof(attrname)) {
+			    pairlen >= LINUX_XATTR_NAME_MAX + 1) {
 				error = ERANGE;
-				break;
+				goto out;
+			}
+			KASSERT(keylen + 1 <= rs,
+			    ("%s: truncated record", __func__));
+			if (keylen + 1 > rs) {
+				printf("%s: truncated record\n", __func__);
+				error = EIO;
+				goto out;
 			}
 			++key;
-			if (args->list != NULL && args->size > 0) {
-				sprintf(attrname, "%s.%.*s", prefix, keylen, key);
-				error = copyout(attrname, args->list, pairlen);
-				if (error != 0)
-					break;
-				args->list += pairlen;
-			}
+			if (names != NULL)
+				sprintf(names + cnt - pairlen, "%s.%.*s", prefix,
+				    keylen, key);
 			key += keylen;
 			rs -= (keylen + 1);
 		}
 	}
+out:
+	if (error == 0 && names != NULL && cnt > 0)
+		error = copyout(names, args->list, cnt);
 	if (error == 0)
 		td->td_retval[0] = cnt;
+	free(names, M_LINUX);
 	free(data, M_LINUX);
 	if (fp != NULL)
 		fdrop(fp, td);
-	return (error_to_xattrerror(attrnamespace, error));
+	return (error);
 }
 
 int

@@ -14,8 +14,10 @@ struct rpcrdma_reduce_pg {
 	uint32_t	xid;
 	uint32_t	pos;
 	uint32_t	len;
+	uint32_t	off;
 	uint32_t	npg;
 	uint32_t	into_mem;
+	uint32_t	pg_allocd;
 	vm_page_t	pg[];
 };
 
@@ -27,12 +29,25 @@ struct rpcrdma_xprt {
 	uint32_t	maxbck;
 	uint32_t	maxio;
 	uint32_t	maxsge;
-	uint32_t	use_bounce;
+	uint32_t	maxsegs;
+	uint32_t	maxreads;
 	void		*ep;
 };
 
 #define	RPCRDMA_MAX_SEGMENTS	16	/* Limit from RFC8267. */
 #define	RPCRDMA_MAX_INLINE	1024	/* Limit from RFC8267. */
+
+#ifndef BYTES_PER_XDR_UNIT
+#define	BYTES_PER_XDR_UNIT	4
+#endif
+#define	RPCRDMA_HEADER_LEN(r, w, c)								\
+    (4 * BYTES_PER_XDR_UNIT +							\
+     ((r) > 0 ? (r) * 6 * BYTES_PER_XDR_UNIT + BYTES_PER_XDR_UNIT :			\
+      BYTES_PER_XDR_UNIT) +								\
+     ((w) > 0 ? (w) * 4 * BYTES_PER_XDR_UNIT + 3 * BYTES_PER_XDR_UNIT :		\
+      BYTES_PER_XDR_UNIT) +							\
+     ((c) > 0 ? (c) * 4 * BYTES_PER_XDR_UNIT + 2 * BYTES_PER_XDR_UNIT :		\
+      BYTES_PER_XDR_UNIT))
 
 /*
  * Since I/O sizes are always a power of 2 and RPCRDMA_MAX_SEGMENTS is a
@@ -79,7 +94,7 @@ int xprt_rdma_check_route(struct vnet *net, struct sockaddr *saddr,
     uint32_t cbslots);
 
 int xprt_rdma_connect(struct vnet *net, struct sockaddr *saddr,
-    struct rpcrdma_xprt *xp, size_t buflen, uint32_t cbslots);
+    struct rpcrdma_xprt *xp, size_t buflen, uint32_t cbslots, int intrflag);
 
 void xprt_rdma_disconnect(struct rpcrdma_xprt *xp);
 
@@ -87,7 +102,7 @@ int xprt_rdma_send(struct rpcrdma_xprt *xp, struct mbuf *mreq, int ind);
 
 void xprt_rdma_release_send(struct rpcrdma_xprt *xp, int ind,
     struct rpcrdma_chunk *extern_chp, struct rpcrdma_chunk *extern_reply_chp,
-    struct rpcrdma_chunk *extern_request_chp);
+    struct rpcrdma_chunk *extern_request_chp, enum clnt_stat stat);
 
 int xprt_rdma_recv(struct rpcrdma_xprt *xp);
 
@@ -105,7 +120,7 @@ int xprt_rdma_acquire_buf(struct rpcrdma_xprt *xp, int start, int end);
 
 void xprt_rdma_unmap_chunk(struct rpcrdma_xprt *xp, struct rpcrdma_chunk *chp);
 
-struct mbuf *rpc_reduce_pg(int len, int pos, bool to_mem);
+struct mbuf *rpc_reduce_pg(vm_page_t *pgp, int len, int pos, bool to_mem);
 
 void rpc_free_rdma_reduction(struct mbuf *mr);
 

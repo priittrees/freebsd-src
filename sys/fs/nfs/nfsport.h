@@ -1067,6 +1067,7 @@ void ncl_copy_vattr(struct vnode *vp, struct vattr *dst, struct vattr *src);
 #define	NFSHASSYSKRB5(n)	(((n)->nm_newflag & NFSMNT_SYSKRB5) != 0)
 #define	NFSHASRDMA(n)		(((n)->nm_newflag & NFSMNT_RDMA) != 0)
 #define	NFSHASNOWRITEREDUCE(n)	(((n)->nm_newflag & NFSMNT_NOWRITEREDUCE) != 0)
+#define	NFSHASNOREADREDUCE(n)	(((n)->nm_newflag & NFSMNT_NOREADREDUCE) != 0)
 
 /*
  * Set boottime.
@@ -1172,12 +1173,10 @@ struct nfsreq {
 	((v) == NULL || (vn_irflag_read(v) & VIRF_NAMEDATTR) == 0)
 #endif
 
-/*
- * Name used by getnewvnode() to describe filesystem, "nfs".
- * For performance reasons it is useful to have the same string
- * used in both places that call getnewvnode().
- */
+/* extern definitions used for new vnodes. */
 extern const char nfs_vnode_tag[];
+extern struct vop_vector newnfs_vnodeops;
+extern struct buf_ops buf_ops_nfs;
 
 /*
  * Check for the errors that indicate a DS should be disabled.

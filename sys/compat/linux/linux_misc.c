@@ -63,6 +63,7 @@
 #include <security/mac/mac_framework.h>
 
 #include <vm/pmap.h>
+#include <vm/vm_extern.h>
 #include <vm/vm_map.h>
 #include <vm/swap_pager.h>
 
@@ -116,9 +117,44 @@ struct l_pselect6arg {
 	l_size_t	ss_len;
 };
 
+/**
+ * `SCHED_ATTR_SIZE_VER0` represents the size of the initial published structure.
+ *
+ * See `linux/kernel/sched/syscalls.c` for more details.
+ */
+#define LINUX_SCHED_ATTR_SIZE_VER0 48
+/**
+ * Linux struct sched_attr
+ */
+struct linux_sched_attr {
+	l_uint 		size;
+	l_uint 		sched_policy;
+	uint64_t 	sched_flags;
+	int32_t  	sched_nice;
+	l_uint 		sched_priority;
+
+	uint64_t 	sched_runtime;
+	uint64_t 	sched_deadline;
+	uint64_t 	sched_period;
+
+	l_uint 		sched_util_min;
+	l_uint 		sched_util_max;
+};
+/**
+ * `.size` must be checked at runtime as well in the syscall to match the
+ * Linux implementation.
+ *
+ * This `_Static_assert(..)` is a sanity check to ensure that the structure
+ * meets the minimum expected bar.
+ */
+_Static_assert(sizeof(struct linux_sched_attr) >= LINUX_SCHED_ATTR_SIZE_VER0,
+    "struct linux_sched_attr size");
+
+static int	bsd_sched_policy_to_linux_sched_policy(int);
+
 static int	linux_utimensat_lts_to_ts(struct l_timespec *,
 			struct timespec *);
-#if defined(__i386__) || (defined(__amd64__) && defined(COMPAT_LINUX32))
+#if defined(__amd64__) && defined(COMPAT_LINUX32)
 static int	linux_utimensat_lts64_to_ts(struct l_timespec64 *,
 			struct timespec *);
 #endif
@@ -326,7 +362,10 @@ linux_mremap(struct thread *td, struct linux_mremap_args *args)
 
 	if (args->new_len > args->old_len) {
 		td->td_retval[0] = 0;
-		return (ENOMEM);
+		if (useracc((void *)(uintptr_t)args->addr, args->old_len,
+		    VM_PROT_READ))
+			return (ENOMEM);
+		return (EFAULT);
 	}
 
 	if (args->new_len < args->old_len) {
@@ -512,8 +551,12 @@ linux_newuname(struct thread *td, struct linux_newuname_args *args)
 	strlcpy(utsname.machine, "x86_64", LINUX_MAX_UTSNAME);
 #elif defined(__aarch64__)
 	strlcpy(utsname.machine, "aarch64", LINUX_MAX_UTSNAME);
-#elif defined(__i386__)
-	strlcpy(utsname.machine, "i686", LINUX_MAX_UTSNAME);
+#elif defined(__powerpc64__)
+#if _BYTE_ORDER == _LITTLE_ENDIAN
+	strlcpy(utsname.machine, "ppc64le", LINUX_MAX_UTSNAME);
+#else
+	strlcpy(utsname.machine, "ppc64", LINUX_MAX_UTSNAME);
+#endif
 #endif
 
 	return (copyout(&utsname, args->buf, sizeof(utsname)));
@@ -657,7 +700,7 @@ linux_utimensat(struct thread *td, struct linux_utimensat_args *args)
 	    timesp, args->flags));
 }
 
-#if defined(__i386__) || (defined(__amd64__) && defined(COMPAT_LINUX32))
+#if defined(__amd64__) && defined(COMPAT_LINUX32)
 static int
 linux_utimensat_lts64_to_ts(struct l_timespec64 *l_times, struct timespec *times)
 {
@@ -711,7 +754,7 @@ linux_utimensat_time64(struct thread *td, struct linux_utimensat_time64_args *ar
 	return (linux_common_utimensat(td, args->dfd, args->pathname,
 	    timesp, args->flags));
 }
-#endif /* __i386__ || (__amd64__ && COMPAT_LINUX32) */
+#endif /* __amd64__ && COMPAT_LINUX32 */
 
 #ifdef LINUX_LEGACY_SYSCALLS
 int
@@ -781,7 +824,7 @@ linux_common_wait(struct thread *td, idtype_t idtype, int id, int *statusp,
 	return (error);
 }
 
-#if defined(__i386__) || (defined(__amd64__) && defined(COMPAT_LINUX32))
+#if defined(__amd64__) && defined(COMPAT_LINUX32)
 int
 linux_waitpid(struct thread *td, struct linux_waitpid_args *args)
 {
@@ -794,7 +837,7 @@ linux_waitpid(struct thread *td, struct linux_waitpid_args *args)
 
 	return (linux_wait4(td, &wait4_args));
 }
-#endif /* __i386__ || (__amd64__ && COMPAT_LINUX32) */
+#endif /* __amd64__ && COMPAT_LINUX32 */
 
 int
 linux_wait4(struct thread *td, struct linux_wait4_args *args)
@@ -1041,14 +1084,14 @@ linux_getitimer(struct thread *td, struct linux_getitimer_args *uap)
 	return (copyout(&ls, uap->itv, sizeof(ls)));
 }
 
-#if defined(__i386__) || (defined(__amd64__) && defined(COMPAT_LINUX32))
+#if defined(__amd64__) && defined(COMPAT_LINUX32)
 int
 linux_nice(struct thread *td, struct linux_nice_args *args)
 {
 
 	return (kern_setpriority(td, PRIO_PROCESS, 0, args->inc));
 }
-#endif /* __i386__ || (__amd64__ && COMPAT_LINUX32) */
+#endif /* __amd64__ && COMPAT_LINUX32 */
 
 int
 linux_setgroups(struct thread *td, struct linux_setgroups_args *args)
@@ -1191,7 +1234,7 @@ linux_setrlimit(struct thread *td, struct linux_setrlimit_args *args)
 	return (kern_setrlimit(td, which, &bsd_rlim));
 }
 
-#if defined(__i386__) || (defined(__amd64__) && defined(COMPAT_LINUX32))
+#if defined(__amd64__) && defined(COMPAT_LINUX32)
 int
 linux_old_getrlimit(struct thread *td, struct linux_old_getrlimit_args *args)
 {
@@ -1231,7 +1274,7 @@ linux_old_getrlimit(struct thread *td, struct linux_old_getrlimit_args *args)
 #endif
 	return (copyout(&rlim, args->rlim, sizeof(rlim)));
 }
-#endif /* __i386__ || (__amd64__ && COMPAT_LINUX32) */
+#endif /* __amd64__ && COMPAT_LINUX32 */
 
 int
 linux_getrlimit(struct thread *td, struct linux_getrlimit_args *args)
@@ -1348,6 +1391,82 @@ linux_sched_getscheduler(struct thread *td,
 		break;
 	}
 	return (error);
+}
+
+static int
+bsd_sched_policy_to_linux_sched_policy(int bsd_policy)
+{
+
+	switch (bsd_policy) {
+	case SCHED_FIFO:
+		return (LINUX_SCHED_FIFO);
+	case SCHED_RR:
+		return (LINUX_SCHED_RR);
+	case SCHED_OTHER:
+		/* FALLTHROUGH */
+	default:
+		return (LINUX_SCHED_OTHER);
+	}
+}
+
+int
+linux_sched_getattr(struct thread *td, struct linux_sched_getattr_args *args)
+{
+	struct linux_sched_attr lattr;
+	struct sched_param bsd;
+	struct thread *tdt;
+	int error, policy;
+
+	if (args->attr == NULL || args->pid < 0 || args->flags != 0 ||
+	    args->size < LINUX_SCHED_ATTR_SIZE_VER0 || args->size > PAGE_SIZE)
+		return (EINVAL);
+
+	tdt = linux_tdfind(td, args->pid, -1);
+	if (tdt == NULL)
+		return (ESRCH);
+
+	error = kern_sched_getscheduler(td, tdt, &policy);
+	if (error != 0) {
+		PROC_UNLOCK(tdt->td_proc);
+		return (error);
+	}
+
+	error = kern_sched_getparam(td, tdt, &bsd);
+	PROC_UNLOCK(tdt->td_proc);
+	if (error != 0)
+		return (error);
+
+	memset(&lattr, 0, sizeof(lattr));
+	lattr.size = MIN(args->size, sizeof(lattr));
+	lattr.sched_policy = bsd_sched_policy_to_linux_sched_policy(policy);
+	/*
+	 * TODO(PR#299617,ngie): fill in `.sched_nice` with policies like
+	 * `LINUX_SCHED_NORMAL`, etc.
+	 */
+
+	if (linux_map_sched_prio) {
+		switch (lattr.sched_policy) {
+		case LINUX_SCHED_OTHER:
+			lattr.sched_priority = 0;
+			break;
+		case LINUX_SCHED_FIFO:
+		case LINUX_SCHED_RR:
+			/**
+			 * Map [0, RTP_PRIO_MAX - RTP_PRIO_MIN] to
+			 * [1, LINUX_MAX_RT_PRIO - 1] (rounding up).
+			 */
+			lattr.sched_priority =
+			    (bsd.sched_priority *
+				    (LINUX_MAX_RT_PRIO - 1) +
+				(RTP_PRIO_MAX - RTP_PRIO_MIN - 1)) /
+				(RTP_PRIO_MAX - RTP_PRIO_MIN) + 1;
+			break;
+		}
+	} else {
+		lattr.sched_priority = bsd.sched_priority;
+	}
+
+	return (copyout(&lattr, args->attr, lattr.size));
 }
 
 int
@@ -2236,7 +2355,7 @@ linux_common_pselect6(struct thread *td, l_int nfds, l_fd_set *readfds,
 	return (error);
 }
 
-#if defined(__i386__) || (defined(__amd64__) && defined(COMPAT_LINUX32))
+#if defined(__amd64__) && defined(COMPAT_LINUX32)
 int
 linux_pselect6_time64(struct thread *td,
     struct linux_pselect6_time64_args *args)
@@ -2259,7 +2378,7 @@ linux_pselect6_time64(struct thread *td,
 		linux_put_timespec64(&ts, args->tsp);
 	return (error);
 }
-#endif /* __i386__ || (__amd64__ && COMPAT_LINUX32) */
+#endif /* __amd64__ && COMPAT_LINUX32 */
 
 int
 linux_ppoll(struct thread *td, struct linux_ppoll_args *args)
@@ -2333,7 +2452,7 @@ out:
 	return (error);
 }
 
-#if defined(__i386__) || (defined(__amd64__) && defined(COMPAT_LINUX32))
+#if defined(__amd64__) && defined(COMPAT_LINUX32)
 int
 linux_ppoll_time64(struct thread *td, struct linux_ppoll_time64_args *args)
 {
@@ -2353,7 +2472,7 @@ linux_ppoll_time64(struct thread *td, struct linux_ppoll_time64_args *args)
 		error = linux_put_timespec64(&uts, args->tsp);
 	return (error);
 }
-#endif /* __i386__ || (__amd64__ && COMPAT_LINUX32) */
+#endif /* __amd64__ && COMPAT_LINUX32 */
 
 static int
 linux_pollin(struct thread *td, struct pollfd *fds, struct pollfd *ufds, u_int nfd)
@@ -2433,7 +2552,7 @@ linux_sched_rr_get_interval(struct thread *td,
 	return (linux_put_timespec(&ts, uap->interval));
 }
 
-#if defined(__i386__) || (defined(__amd64__) && defined(COMPAT_LINUX32))
+#if defined(__amd64__) && defined(COMPAT_LINUX32)
 int
 linux_sched_rr_get_interval_time64(struct thread *td,
     struct linux_sched_rr_get_interval_time64_args *uap)
@@ -2628,7 +2747,7 @@ linux_getcpu(struct thread *td, struct linux_getcpu_args *args)
 	return (error);
 }
 
-#if defined(__i386__) || defined(__amd64__)
+#if defined(__amd64__) || defined(__powerpc64__)
 int
 linux_poll(struct thread *td, struct linux_poll_args *args)
 {
@@ -2646,7 +2765,7 @@ linux_poll(struct thread *td, struct linux_poll_args *args)
 	return (linux_common_ppoll(td, args->fds, args->nfds,
 	    tsp, NULL, 0));
 }
-#endif /* __i386__ || __amd64__ */
+#endif /* __amd64__ */
 
 int
 linux_seccomp(struct thread *td, struct linux_seccomp_args *args)

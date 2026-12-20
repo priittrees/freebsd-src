@@ -59,7 +59,7 @@ static bool nlattr_add_pf_threshold(struct nl_writer *, int,
 
 struct nl_parsed_state {
 	uint8_t		version;
-	uint32_t	id;
+	uint64_t	id;
 	uint32_t	creatorid;
 	char		ifname[IFNAMSIZ];
 	uint16_t	proto;
@@ -72,7 +72,7 @@ struct nl_parsed_state {
 #define	_IN(_field)	offsetof(struct genlmsghdr, _field)
 #define	_OUT(_field)	offsetof(struct nl_parsed_state, _field)
 static const struct nlattr_parser nla_p_state[] = {
-	{ .type = PF_ST_ID, .off = _OUT(id), .cb = nlattr_get_uint32 },
+	{ .type = PF_ST_ID, .off = _OUT(id), .cb = nlattr_get_uint64 },
 	{ .type = PF_ST_CREATORID, .off = _OUT(creatorid), .cb = nlattr_get_uint32 },
 	{ .type = PF_ST_IFNAME, .arg = (const void *)IFNAMSIZ, .off = _OUT(ifname), .cb = nlattr_get_chara },
 	{ .type = PF_ST_AF, .off = _OUT(af), .cb = nlattr_get_uint8 },
@@ -203,10 +203,14 @@ dump_state(struct nlpcb *nlp, const struct nlmsghdr *hdr,
 	nlattr_add_string(nw, PF_ST_ORIG_IFNAME, s->orig_kif->pfik_name);
 	dump_addr(nw, PF_ST_RT_ADDR, &s->act.rt_addr, s->act.rt_af);
 	nlattr_add_u32(nw, PF_ST_CREATION, time_uptime - (s->creation / 1000));
+
 	uint32_t expire = pf_state_expires(s);
 	if (expire > time_uptime)
 		expire = expire - time_uptime;
+	else
+		expire = 0;
 	nlattr_add_u32(nw, PF_ST_EXPIRE, expire);
+
 	nlattr_add_u8(nw, PF_ST_DIRECTION, s->direction);
 	nlattr_add_u8(nw, PF_ST_LOG, s->act.log);
 	nlattr_add_u8(nw, PF_ST_TIMEOUT, s->timeout);
@@ -621,8 +625,33 @@ NL_DECLARE_ATTR_PARSER(pool_parser, nla_p_pool);
 #undef _OUT
 
 static bool
+nlattr_add_kpool_addr(struct nl_writer *nw, int attrtype, struct pf_kpooladdr *a)
+{
+	struct pf_addr_wrap addr;
+	int off;
+
+	off = nlattr_add_nested(nw, attrtype);
+
+	memcpy(&addr, &a->addr, sizeof(addr));
+	pf_addr_copyout(&addr);
+
+	if (off == 0)
+		return (false);
+
+	nlattr_add_addr_wrap(nw, PF_PA_ADDR, &addr);
+	nlattr_add_u8(nw, PF_PA_AF, a->af);
+	nlattr_add_string(nw, PF_PA_IFNAME, a->ifname);
+
+	nlattr_set_len(nw, off);
+
+	return (true);
+}
+
+
+static bool
 nlattr_add_pool(struct nl_writer *nw, int attrtype, const struct pf_kpool *pool)
 {
+	struct pf_kpooladdr *a;
 	int off = nlattr_add_nested(nw, attrtype);
 
 	if (off == 0)
@@ -635,6 +664,10 @@ nlattr_add_pool(struct nl_writer *nw, int attrtype, const struct pf_kpool *pool)
 	nlattr_add_u16(nw, PF_PT_PROXY_DST_PORT, pool->proxy_port[1]);
 	nlattr_add_u8(nw, PF_PT_OPTS, pool->opts);
 	nlattr_add_mape_portset(nw, PF_PT_MAPE, &pool->mape);
+
+	TAILQ_FOREACH(a, &pool->list, entries) {
+		nlattr_add_kpool_addr(nw, PF_PT_ADDR, a);
+	}
 
 	nlattr_set_len(nw, off);
 
@@ -723,7 +756,7 @@ nlattr_add_timeout(struct nl_writer *nw, int attrtype,
 		return (false);
 
 	for (int i = 0; i < PFTM_MAX; i++)
-		nlattr_add_u32(nw, PF_RT_TIMEOUT, timeout[i]);
+		nlattr_add_u32(nw, PF_TT_TIMEOUT, timeout[i]);
 
 	nlattr_set_len(nw, off);
 
@@ -847,7 +880,7 @@ pf_handle_addrule(struct nlmsghdr *hdr, struct nl_pstate *npt)
 
 	error = nl_parse_nlmsg(hdr, &addrule_parser, npt, &attrs);
 	if (error != 0) {
-		pf_free_rule(attrs.rule);
+		pf_krule_free(attrs.rule);
 		return (error);
 	}
 
@@ -991,11 +1024,11 @@ nlattr_add_rule(struct nl_writer *nw, const struct pf_krule *rule)
 	nlattr_add_in6_addr(nw, PF_RT_DIVERT_ADDRESS, &rule->divert.addr.v6);
 	nlattr_add_u16(nw, PF_RT_DIVERT_PORT, rule->divert.port);
 
-	nlattr_add_u64(nw, PF_RT_PACKETS_IN, pf_counter_u64_fetch(&rule->packets[0]));
-	nlattr_add_u64(nw, PF_RT_PACKETS_OUT, pf_counter_u64_fetch(&rule->packets[1]));
-	nlattr_add_u64(nw, PF_RT_BYTES_IN, pf_counter_u64_fetch(&rule->bytes[0]));
-	nlattr_add_u64(nw, PF_RT_BYTES_OUT, pf_counter_u64_fetch(&rule->bytes[1]));
-	nlattr_add_u64(nw, PF_RT_EVALUATIONS, pf_counter_u64_fetch(&rule->evaluations));
+	nlattr_add_u64(nw, PF_RT_PACKETS_IN, counter_u64_fetch(rule->packets[0]));
+	nlattr_add_u64(nw, PF_RT_PACKETS_OUT, counter_u64_fetch(rule->packets[1]));
+	nlattr_add_u64(nw, PF_RT_BYTES_IN, counter_u64_fetch(rule->bytes[0]));
+	nlattr_add_u64(nw, PF_RT_BYTES_OUT, counter_u64_fetch(rule->bytes[1]));
+	nlattr_add_u64(nw, PF_RT_EVALUATIONS, counter_u64_fetch(rule->evaluations));
 	nlattr_add_u64(nw, PF_RT_TIMESTAMP, pf_get_timestamp(rule));
 	nlattr_add_u64(nw, PF_RT_STATES_CUR, counter_u64_fetch(rule->states_cur));
 	nlattr_add_u64(nw, PF_RT_STATES_TOTAL, counter_u64_fetch(rule->states_tot));
@@ -1044,6 +1077,17 @@ pf_handle_getrule(struct nlmsghdr *hdr, struct nl_pstate *npt)
 	struct pf_krule			*rule;
 	int				 rs_num;
 	int				 error;
+	PF_RULES_RLOCK_TRACKER;
+
+/* The write lock to clear counters, the read lock to only read them. */
+#define	PF_GETRULE_LOCKOP(op) do {	\
+	if (attrs.clear)		\
+		PF_RULES_W##op();	\
+	else				\
+		PF_RULES_R##op();	\
+} while (0)
+#define	PF_GETRULE_LOCK()	PF_GETRULE_LOCKOP(LOCK)
+#define	PF_GETRULE_UNLOCK()	PF_GETRULE_LOCKOP(UNLOCK)
 
 	error = nl_parse_nlmsg(hdr, &getrule_parser, npt, &attrs);
 	if (error != 0)
@@ -1055,23 +1099,23 @@ pf_handle_getrule(struct nlmsghdr *hdr, struct nl_pstate *npt)
 	ghdr_new = nlmsg_reserve_object(nw, struct genlmsghdr);
 	ghdr_new->cmd = PFNL_CMD_GETRULE;
 
-	PF_RULES_WLOCK();
+	PF_GETRULE_LOCK();
 	ruleset = pf_find_kruleset(attrs.anchor);
 	if (ruleset == NULL) {
-		PF_RULES_WUNLOCK();
+		PF_GETRULE_UNLOCK();
 		error = ENOENT;
 		goto out;
 	}
 
 	rs_num = pf_get_ruleset_number(attrs.action);
 	if (rs_num >= PF_RULESET_MAX) {
-		PF_RULES_WUNLOCK();
+		PF_GETRULE_UNLOCK();
 		error = EINVAL;
 		goto out;
 	}
 
 	if (attrs.ticket != ruleset->rules[rs_num].active.ticket) {
-		PF_RULES_WUNLOCK();
+		PF_GETRULE_UNLOCK();
 		error = EBUSY;
 		goto out;
 	}
@@ -1080,7 +1124,7 @@ pf_handle_getrule(struct nlmsghdr *hdr, struct nl_pstate *npt)
 	while ((rule != NULL) && (rule->nr != attrs.nr))
 		rule = TAILQ_NEXT(rule, entries);
 	if (rule == NULL) {
-		PF_RULES_WUNLOCK();
+		PF_GETRULE_UNLOCK();
 		error = EBUSY;
 		goto out;
 	}
@@ -1095,7 +1139,10 @@ pf_handle_getrule(struct nlmsghdr *hdr, struct nl_pstate *npt)
 	if (attrs.clear)
 		pf_krule_clear_counters(rule);
 
-	PF_RULES_WUNLOCK();
+	PF_GETRULE_UNLOCK();
+#undef PF_GETRULE_LOCKOP
+#undef PF_GETRULE_LOCK
+#undef PF_GETRULE_UNLOCK
 
 	if (!nlmsg_end(nw)) {
 		error = ENOMEM;
@@ -1226,25 +1273,6 @@ nlattr_add_counters(struct nl_writer *nw, int attr, size_t number, char **names,
 }
 
 static bool
-nlattr_add_fcounters(struct nl_writer *nw, int attr, size_t number, char **names,
-    struct pf_counter_u64 *counters)
-{
-	for (int i = 0; i < number; i++) {
-		int off = nlattr_add_nested(nw, attr);
-
-		if (off == 0)
-			return (false);
-
-		nlattr_add_u32(nw, PF_C_ID, i);
-		nlattr_add_string(nw, PF_C_NAME, names[i]);
-		nlattr_add_u64(nw, PF_C_COUNTER, pf_counter_u64_fetch(&counters[i]));
-		nlattr_set_len(nw, off);
-	}
-
-	return (true);
-}
-
-static bool
 nlattr_add_u64_array(struct nl_writer *nw, int attr, size_t number, const uint64_t *array)
 {
 	int off = nlattr_add_nested(nw, attr);
@@ -1298,7 +1326,7 @@ pf_handle_get_status(struct nlmsghdr *hdr, struct nl_pstate *npt)
 	    V_pf_status.counters);
 	nlattr_add_counters(nw, PF_GS_LCOUNTERS, KLCNT_MAX, pf_lcounter,
 	    V_pf_status.lcounters);
-	nlattr_add_fcounters(nw, PF_GS_FCOUNTERS, FCNT_MAX, pf_fcounter,
+	nlattr_add_counters(nw, PF_GS_FCOUNTERS, FCNT_MAX, pf_fcounter,
 	    V_pf_status.fcounters);
 	nlattr_add_counters(nw, PF_GS_SCOUNTERS, SCNT_MAX, pf_fcounter,
 	    V_pf_status.scounters);
@@ -1555,7 +1583,7 @@ pf_handle_begin_addrs(struct nlmsghdr *hdr, struct nl_pstate *npt)
 }
 
 static bool
-nlattr_add_pool_addr(struct nl_writer *nw, int attrtype, struct pf_pooladdr *a)
+nlattr_add_pool_addr(struct nl_writer *nw, int attrtype, struct pf_pooladdr *a, sa_family_t af)
 {
 	int off;
 
@@ -1565,6 +1593,7 @@ nlattr_add_pool_addr(struct nl_writer *nw, int attrtype, struct pf_pooladdr *a)
 		return (false);
 
 	nlattr_add_addr_wrap(nw, PF_PA_ADDR, &a->addr);
+	nlattr_add_u8(nw, PF_PA_AF, af);
 	nlattr_add_string(nw, PF_PA_IFNAME, a->ifname);
 
 	nlattr_set_len(nw, off);
@@ -1682,7 +1711,7 @@ pf_handle_get_addr(struct nlmsghdr *hdr, struct nl_pstate *npt)
 	nlattr_add_u8(nw, PF_AA_R_LAST, attrs.r_last);
 	nlattr_add_u8(nw, PF_AA_AF, attrs.af);
 	nlattr_add_string(nw, PF_AA_ANCHOR, attrs.anchor);
-	nlattr_add_pool_addr(nw, PF_AA_ADDR, &attrs.addr);
+	nlattr_add_pool_addr(nw, PF_AA_ADDR, &attrs.addr, attrs.af);
 
 	if (!nlmsg_end(nw)) {
 		nlmsg_abort(nw);
@@ -1810,6 +1839,7 @@ pf_handle_get_srcnodes(struct nlmsghdr *hdr, struct nl_pstate *npt)
 
 		LIST_FOREACH(n, &sh->nodes, entry) {
 			if (!nlmsg_reply(nw, hdr, sizeof(struct genlmsghdr))) {
+				PF_HASHROW_UNLOCK(sh);
 				nlmsg_abort(nw);
 				return (ENOMEM);
 			}
@@ -2315,6 +2345,7 @@ nlattr_add_pfr_addr(struct nl_writer *nw, int attr, const struct pfr_addr *a)
 	nlattr_add_u8(nw, PFR_A_NET, a->pfra_net);
 	nlattr_add_bool(nw, PFR_A_NOT, a->pfra_not);
 	nlattr_add_in6_addr(nw, PFR_A_ADDR, &a->pfra_u._pfra_ip6addr);
+	nlattr_add_u8(nw, PFR_A_FBACK, a->pfra_fback);
 
 	nlattr_set_len(nw, off);
 
@@ -2324,7 +2355,7 @@ nlattr_add_pfr_addr(struct nl_writer *nw, int attr, const struct pfr_addr *a)
 static int
 pf_handle_table_get_addrs(struct nlmsghdr *hdr, struct nl_pstate *npt)
 {
-	struct pfioc_table attrs = { 0 };
+	struct nl_parsed_table_addrs attrs = { 0 };
 	struct pfr_addr *pfras;
 	struct nl_writer *nw = npt->nw;
 	struct genlmsghdr *ghdr_new;
@@ -2339,8 +2370,8 @@ pf_handle_table_get_addrs(struct nlmsghdr *hdr, struct nl_pstate *npt)
 
 	PF_RULES_RLOCK();
 	/* Get required size. */
-	error = pfr_get_addrs(&attrs.pfrio_table, NULL,
-	    &size, attrs.pfrio_flags | PFR_FLAG_USERIOCTL);
+	error = pfr_get_addrs(&attrs.table, NULL,
+	    &size, attrs.flags | PFR_FLAG_USERIOCTL);
 	if (error != 0) {
 		PF_RULES_RUNLOCK();
 		return (error);
@@ -2352,8 +2383,8 @@ pf_handle_table_get_addrs(struct nlmsghdr *hdr, struct nl_pstate *npt)
 		return (ENOMEM);
 	}
 	/* Now get the addresses. */
-	error = pfr_get_addrs(&attrs.pfrio_table, pfras,
-	    &size, attrs.pfrio_flags | PFR_FLAG_USERIOCTL);
+	error = pfr_get_addrs(&attrs.table, pfras,
+	    &size, attrs.flags | PFR_FLAG_USERIOCTL);
 	PF_RULES_RUNLOCK();
 	if (error != 0)
 		goto out;
@@ -2538,6 +2569,10 @@ pf_handle_table_test_addrs(struct nlmsghdr *hdr, struct nl_pstate *npt)
 	ghdr_new->cmd = PFNL_CMD_TABLE_TEST_ADDRS;
 
 	nlattr_add_u32(nw, PF_TAS_ASTATS_COUNT, attrs.nchange);
+	if (error == 0) {
+		for (size_t i = 0; i < attrs.addr_count; i++)
+			nlattr_add_pfr_addr(nw, PF_TAS_ADDR, &attrs.addrs[i]);
+	}
 
 	if (!nlmsg_end(nw))
 		return (ENOMEM);
@@ -2885,6 +2920,313 @@ pf_handle_source_clear(struct nlmsghdr *hdr, struct nl_pstate *npt)
 	return (error);
 }
 
+struct nl_parsed_ina_define {
+	struct pfr_table table;
+	struct nl_parsed_table_addrs addrs;
+	size_t addr_count;
+	uint32_t ticket;
+	uint32_t flags;
+	bool append;
+};
+
+#define	_OUT(_field)	offsetof(struct nl_parsed_ina_define, _field)
+static const struct nlattr_parser nla_ina_define_parser[] = {
+	{ .type = PF_ID_TABLE, .off = _OUT(table), .arg = &nested_table_parser, .cb = nlattr_get_nested },
+	{ .type = PF_ID_TICKET, .off = _OUT(ticket), .cb = nlattr_get_uint32 },
+	{ .type = PF_ID_FLAGS, .off = _OUT(flags), .cb = nlattr_get_uint32 },
+	{ .type = PF_ID_ADDR, .off = _OUT(addrs), .cb = nlattr_get_pfr_addr },
+	{ .type = PF_ID_APPEND, .off = _OUT(append), .cb = nlattr_get_bool },
+};
+#undef _OUT
+NL_DECLARE_PARSER(ina_define_parser, struct genlmsghdr, nlf_p_empty, nla_ina_define_parser);
+
+static int
+pf_handle_ina_define(struct nlmsghdr *hdr, struct nl_pstate *npt)
+{
+	struct nl_parsed_ina_define attrs = { 0 };
+	struct nl_writer *nw = npt->nw;
+	struct genlmsghdr *ghdr_new;
+	int nadd, naddr;
+	int error;
+
+	error = nl_parse_nlmsg(hdr, &ina_define_parser, npt, &attrs);
+	if (error != 0)
+		return (error);
+	attrs.flags &= PFR_FLAG_ALLMASK;
+	if (attrs.append)
+		attrs.flags |= PFR_FLAG_APPEND;
+
+	PF_RULES_WLOCK();
+	error = pfr_ina_define(&attrs.table, attrs.addrs.addrs,
+	    attrs.addrs.addr_count, &nadd, &naddr,
+	    attrs.ticket, attrs.flags | PFR_FLAG_USERIOCTL);
+	PF_RULES_WUNLOCK();
+
+	if (error != 0)
+		return (error);
+
+	if (!nlmsg_reply(nw, hdr, sizeof(struct genlmsghdr)))
+		return (ENOMEM);
+
+	ghdr_new = nlmsg_reserve_object(nw, struct genlmsghdr);
+	ghdr_new->cmd = PFNL_CMD_INA_DEFINE;
+
+	nlattr_add_u32(nw, PF_ID_NADD, nadd);
+	nlattr_add_u32(nw, PF_ID_NADDR, naddr);
+
+	if (!nlmsg_end(nw))
+		return (ENOMEM);
+
+	return (0);
+}
+
+static int
+pf_handle_osfp_flush(struct nlmsghdr *hdr, struct nl_pstate *npt)
+{
+	struct nl_writer *nw = npt->nw;
+	struct genlmsghdr *ghdr_new;
+
+	PF_RULES_WLOCK();
+	pf_osfp_flush();
+	PF_RULES_WUNLOCK();
+
+	if (!nlmsg_reply(nw, hdr, sizeof(struct genlmsghdr)))
+		return (ENOMEM);
+
+	ghdr_new = nlmsg_reserve_object(nw, struct genlmsghdr);
+	ghdr_new->cmd = PFNL_CMD_OSFP_FLUSH;
+
+	if (!nlmsg_end(nw))
+		return (ENOMEM);
+
+	return (0);
+}
+
+#define	_OUT(_field)	offsetof(struct pf_osfp_ioctl, _field)
+static const struct nlattr_parser nla_osfp_parser[] = {
+	{ .type = PF_OFP_IDX, .off = _OUT(fp_getnum), .cb = nlattr_get_uint32 },
+	{ .type = PF_OFP_OS_OS, .off = _OUT(fp_os.fp_os), .cb = nlattr_get_uint32 },
+	{ .type = PF_OFP_OS_ENFLAGS, .off = _OUT(fp_os.fp_enflags), .cb = nlattr_get_uint32 },
+	{ .type = PF_OFP_OS_CLASS, .off = _OUT(fp_os.fp_class_nm), .arg = (void *)PF_OSFP_LEN, .cb = nlattr_get_chara },
+	{ .type = PF_OFP_OS_VERSION, .off = _OUT(fp_os.fp_version_nm), .arg = (void *)PF_OSFP_LEN, .cb = nlattr_get_chara },
+	{ .type = PF_OFP_OS_SUBTYPE, .off = _OUT(fp_os.fp_subtype_nm), .arg = (void *)PF_OSFP_LEN, .cb = nlattr_get_chara },
+	{ .type = PF_OFP_TCPOPTS, .off = _OUT(fp_tcpopts), .cb = nlattr_get_uint64 },
+	{ .type = PF_OFP_WSIZE, .off = _OUT(fp_wsize), .cb = nlattr_get_uint16 },
+	{ .type = PF_OFP_PSIZE, .off = _OUT(fp_psize), .cb = nlattr_get_uint16 },
+	{ .type = PF_OFP_MSS, .off = _OUT(fp_mss), .cb = nlattr_get_uint16 },
+	{ .type = PF_OFP_FLAGS, .off = _OUT(fp_flags), .cb = nlattr_get_uint16 },
+	{ .type = PF_OFP_OPTCNT, .off = _OUT(fp_optcnt), .cb = nlattr_get_uint8 },
+	{ .type = PF_OFP_WSCALE, .off = _OUT(fp_wscale), .cb = nlattr_get_uint8 },
+	{ .type = PF_OFP_TTL, .off = _OUT(fp_ttl), .cb = nlattr_get_uint8 },
+};
+#undef	_OUT
+NL_DECLARE_PARSER(osfp_parser, struct genlmsghdr, nlf_p_empty, nla_osfp_parser);
+
+static int
+pf_handle_osfp_get(struct nlmsghdr *hdr, struct nl_pstate *npt)
+{
+	struct pf_osfp_ioctl attrs = {};
+	struct nl_writer *nw = npt->nw;
+	struct genlmsghdr *ghdr_new;
+	int error;
+
+	PF_RULES_RLOCK_TRACKER;
+
+	error = nl_parse_nlmsg(hdr, &osfp_parser, npt, &attrs);
+	if (error != 0)
+		return (error);
+
+	PF_RULES_RLOCK();
+	error = pf_osfp_get(&attrs);
+	PF_RULES_RUNLOCK();
+	if (error != 0) {
+		/*
+		 * pf_osfp_get() returns EBUSY if the index is not found.
+		 * Let's be a bit more sensible.
+		 */
+		return (ENOENT);
+	}
+
+	if (!nlmsg_reply(nw, hdr, sizeof(struct genlmsghdr)))
+		return (ENOMEM);
+
+	ghdr_new = nlmsg_reserve_object(nw, struct genlmsghdr);
+	ghdr_new->cmd = PFNL_CMD_OSFP_GET;
+
+	nlattr_add_u32(nw, PF_OFP_OS_OS, attrs.fp_os.fp_os);
+	nlattr_add_u32(nw, PF_OFP_OS_ENFLAGS, attrs.fp_os.fp_enflags);
+	nlattr_add_string(nw, PF_OFP_OS_CLASS, attrs.fp_os.fp_class_nm);
+	nlattr_add_string(nw, PF_OFP_OS_VERSION, attrs.fp_os.fp_version_nm);
+	nlattr_add_string(nw, PF_OFP_OS_SUBTYPE, attrs.fp_os.fp_subtype_nm);
+	nlattr_add_u64(nw, PF_OFP_TCPOPTS, attrs.fp_tcpopts);
+	nlattr_add_u16(nw, PF_OFP_WSIZE, attrs.fp_wsize);
+	nlattr_add_u16(nw, PF_OFP_PSIZE, attrs.fp_psize);
+	nlattr_add_u16(nw, PF_OFP_MSS, attrs.fp_mss);
+	nlattr_add_u16(nw, PF_OFP_FLAGS, attrs.fp_flags);
+	nlattr_add_u8(nw, PF_OFP_OPTCNT, attrs.fp_optcnt);
+	nlattr_add_u8(nw, PF_OFP_WSCALE, attrs.fp_wscale);
+	nlattr_add_u8(nw, PF_OFP_TTL, attrs.fp_ttl);
+
+	if (!nlmsg_end(nw))
+		return (ENOMEM);
+
+	return (0);
+}
+
+static int
+pf_handle_osfp_add(struct nlmsghdr *hdr, struct nl_pstate *npt)
+{
+	struct pf_osfp_ioctl attrs = {};
+	struct nl_writer *nw = npt->nw;
+	struct genlmsghdr *ghdr_new;
+	int error;
+
+	error = nl_parse_nlmsg(hdr, &osfp_parser, npt, &attrs);
+	if (error != 0)
+		return (error);
+
+	PF_RULES_WLOCK();
+	error = pf_osfp_add(&attrs);
+	PF_RULES_WUNLOCK();
+	if (error != 0)
+		return (error);
+
+	if (!nlmsg_reply(nw, hdr, sizeof(struct genlmsghdr)))
+		return (ENOMEM);
+
+	ghdr_new = nlmsg_reserve_object(nw, struct genlmsghdr);
+	ghdr_new->cmd = PFNL_CMD_OSFP_ADD;
+
+	if (!nlmsg_end(nw))
+		return (ENOMEM);
+
+	return (0);
+}
+
+#define _OUT(_field)	offsetof(struct pf_trans_e, _field)
+static const struct nlattr_parser nla_p_trans_e[] = {
+	{ .type = PF_TE_RULESET_NUM, .off = _OUT(rs_num), .cb = nlattr_get_uint32 },
+	{ .type = PF_TE_ANCHOR, .off = _OUT(anchor), .arg = (void *)MAXPATHLEN, .cb = nlattr_get_chara },
+	{ .type = PF_TE_TICKET, .off = _OUT(ticket), .cb = nlattr_get_uint32 },
+};
+#undef _OUT
+static bool
+nl_trans_e_post_parse(void *parsed_attrs, struct nl_pstate *npt)
+{
+	struct pf_trans *attrs = (struct pf_trans *)parsed_attrs;
+	struct pf_trans_e *e;
+
+	e = malloc(sizeof (*e), M_PF, M_WAITOK);
+
+	memcpy(e, &attrs->tmp, sizeof(*e));
+
+	TAILQ_INSERT_TAIL(&attrs->elms, e, entry);
+
+	/* Limit number of entries we accept. */
+	attrs->count++;
+	if (attrs->count > pf_ioctl_maxcount) {
+		return (false);
+	}
+
+	return (true);
+}
+
+NL_DECLARE_ATTR_PARSER_EXT(trans_e_parser, nla_p_trans_e, nl_trans_e_post_parse);
+
+static const struct nlattr_parser nla_p_trans[] = {
+	{ .type = PF_TR_TRANS, .arg = &trans_e_parser, .cb = nlattr_get_nested },
+};
+NL_DECLARE_PARSER(trans_parser, struct genlmsghdr, nlf_p_empty, nla_p_trans);
+
+static bool
+nlattr_add_trans(struct nl_writer *nw, int attr,
+    const struct pf_trans_e *e)
+{
+	int off = nlattr_add_nested(nw, attr);
+	if (off == 0)
+		return (false);
+
+	nlattr_add_u32(nw, PF_TE_RULESET_NUM, e->rs_num);
+	nlattr_add_string(nw, PF_TE_ANCHOR, e->anchor);
+	nlattr_add_u32(nw, PF_TE_TICKET, e->ticket);
+
+	nlattr_set_len(nw, off);
+
+	return (true);
+}
+
+static int
+pf_handle_trans(struct nlmsghdr *hdr, struct nl_pstate *npt, int cmd)
+{
+	struct pf_trans attrs = { 0 };
+	struct pf_trans_e *e;
+	struct nl_writer *nw = npt->nw;
+	struct genlmsghdr *ghdr_new;
+	int error = 0;
+
+	TAILQ_INIT(&attrs.elms);
+
+	error = nl_parse_nlmsg(hdr, &trans_parser, npt, &attrs);
+	if (error != 0)
+		goto out;
+
+	switch (cmd) {
+	case PFNL_CMD_BEGIN:
+		error = pf_begin(&attrs);
+		break;
+	case PFNL_CMD_COMMIT:
+		error = pf_commit(&attrs);
+		break;
+	case PFNL_CMD_ROLLBACK:
+		error = pf_rollback(&attrs);
+		break;
+	default:
+		panic("Unexpected command %d", cmd);
+	}
+
+	if (! nlmsg_reply(nw, hdr, sizeof(struct genlmsghdr))) {
+		error = ENOMEM;
+		goto out;
+	}
+
+	ghdr_new = nlmsg_reserve_object(nw, struct genlmsghdr);
+	ghdr_new->cmd = cmd;
+
+	// Send the transaction info back, plus ticket info
+	nlattr_add_u32(nw, PF_TR_UNSPEC, 0);
+	TAILQ_FOREACH(e, &attrs.elms, entry) {
+		nlattr_add_trans(nw, PF_TR_TRANS, e);
+	}
+
+	if (! nlmsg_end(nw)) {
+		error = ENOMEM;
+		goto out;
+	}
+
+out:
+	pf_trans_free(&attrs);
+
+	return (error);
+}
+
+static int
+pf_handle_begin(struct nlmsghdr *hdr, struct nl_pstate *npt)
+{
+	return (pf_handle_trans(hdr, npt, PFNL_CMD_BEGIN));
+}
+
+static int
+pf_handle_rollback(struct nlmsghdr *hdr, struct nl_pstate *npt)
+{
+	return (pf_handle_trans(hdr, npt, PFNL_CMD_ROLLBACK));
+}
+
+static int
+pf_handle_commit(struct nlmsghdr *hdr, struct nl_pstate *npt)
+{
+	return (pf_handle_trans(hdr, npt, PFNL_CMD_COMMIT));
+}
+
 static const struct nlhdr_parser *all_parsers[] = {
 	&state_parser,
 	&addrule_parser,
@@ -2901,10 +3243,13 @@ static const struct nlhdr_parser *all_parsers[] = {
 	&table_parser,
 	&table_addr_parser,
 	&table_astats_parser,
+	&trans_parser,
 	&state_limiter_parser,
 	&source_limiter_parser,
 	&source_parser,
 	&source_clear_parser,
+	&ina_define_parser,
+	&osfp_parser,
 };
 
 static uint16_t family_id;
@@ -3285,6 +3630,62 @@ static const struct genl_cmd pf_cmds[] = {
 		.cmd_flags = GENL_CMD_CAP_DUMP | GENL_CMD_CAP_HASPOL,
 		.cmd_priv = PRIV_NETINET_PF,
 		.cmd_securelevel = 4,
+	},
+	{
+		.cmd_num = PFNL_CMD_INA_DEFINE,
+		.cmd_name = "INA_DEFINE",
+		.cmd_cb = pf_handle_ina_define,
+		.cmd_flags = GENL_CMD_CAP_DO | GENL_CMD_CAP_HASPOL,
+		.cmd_priv = PRIV_NETINET_PF,
+		.cmd_securelevel = 3,
+	},
+	{
+		.cmd_num = PFNL_CMD_OSFP_FLUSH,
+		.cmd_name = "OSFP_FLUSH",
+		.cmd_cb = pf_handle_osfp_flush,
+		.cmd_flags = GENL_CMD_CAP_DO | GENL_CMD_CAP_HASPOL,
+		.cmd_priv = PRIV_NETINET_PF,
+		.cmd_securelevel = 3,
+	},
+	{
+		.cmd_num = PFNL_CMD_OSFP_GET,
+		.cmd_name = "OSFP_GET",
+		.cmd_cb = pf_handle_osfp_get,
+		.cmd_flags = GENL_CMD_CAP_DUMP | GENL_CMD_CAP_HASPOL,
+		.cmd_priv = PRIV_NETINET_PF,
+		.cmd_securelevel = 3,
+	},
+	{
+		.cmd_num = PFNL_CMD_OSFP_ADD,
+		.cmd_name = "OSFP_ADD",
+		.cmd_cb = pf_handle_osfp_add,
+		.cmd_flags = GENL_CMD_CAP_DO | GENL_CMD_CAP_HASPOL,
+		.cmd_priv = PRIV_NETINET_PF,
+		.cmd_securelevel = 3,
+	},
+	{
+		.cmd_num = PFNL_CMD_BEGIN,
+		.cmd_name = "BEGIN",
+		.cmd_cb = pf_handle_begin,
+		.cmd_flags = GENL_CMD_CAP_DO | GENL_CMD_CAP_HASPOL,
+		.cmd_priv = PRIV_NETINET_PF,
+		.cmd_securelevel = 3,
+	},
+	{
+		.cmd_num = PFNL_CMD_ROLLBACK,
+		.cmd_name = "ROLLBACK",
+		.cmd_cb = pf_handle_rollback,
+		.cmd_flags = GENL_CMD_CAP_DO | GENL_CMD_CAP_HASPOL,
+		.cmd_priv = PRIV_NETINET_PF,
+		.cmd_securelevel = 3,
+	},
+	{
+		.cmd_num = PFNL_CMD_COMMIT,
+		.cmd_name = "COMMIT",
+		.cmd_cb = pf_handle_commit,
+		.cmd_flags = GENL_CMD_CAP_DO | GENL_CMD_CAP_HASPOL,
+		.cmd_priv = PRIV_NETINET_PF,
+		.cmd_securelevel = 3,
 	},
 };
 

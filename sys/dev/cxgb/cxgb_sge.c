@@ -678,7 +678,7 @@ t3_update_qset_coalesce(struct sge_qset *qs, const struct qset_params *p)
 	qs->rspq.polling = 0 /* p->polling */;
 }
 
-#if !defined(__i386__) && !defined(__amd64__)
+#if !defined(__amd64__)
 static void
 refill_fl_cb(void *arg, bus_dma_segment_t *segs, int nseg, int error)
 {
@@ -735,7 +735,7 @@ refill_fl(adapter_t *sc, struct sge_fl *q, int n)
 			}
 			sd->flags |= RX_SW_DESC_MAP_CREATED;
 		}
-#if !defined(__i386__) && !defined(__amd64__)
+#if !defined(__amd64__)
 		err = bus_dmamap_load(q->entry_tag, sd->map,
 		    cl, q->buf_size, refill_fl_cb, &cb_arg, 0);
 		
@@ -3512,7 +3512,7 @@ t3_add_configured_sysctls(adapter_t *sc)
 			    &qs->rspq, 0, t3_dump_rspq, "A",
 			    "dump of the response queue");
 
-			SYSCTL_ADD_UQUAD(ctx, txqpoidlist, OID_AUTO, "dropped",
+			SYSCTL_ADD_COUNTER_U64(ctx, txqpoidlist, OID_AUTO, "dropped",
 			    CTLFLAG_RD, &qs->txq[TXQ_ETH].txq_mr->br_drops,
 			    "#tunneled packets dropped");
 			SYSCTL_ADD_UINT(ctx, txqpoidlist, OID_AUTO, "sendqlen",

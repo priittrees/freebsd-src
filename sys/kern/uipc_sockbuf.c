@@ -1008,7 +1008,7 @@ sbappend_ktls_rx(struct sockbuf *sb, struct mbuf *m)
 	/* Remove all packet headers and mbuf tags to get a pure data chain. */
 	for (n = m; n != NULL; n = n->m_next) {
 		if (n->m_flags & M_PKTHDR) {
-			ifp = m->m_pkthdr.leaf_rcvif;
+			ifp = n->m_pkthdr.leaf_rcvif;
 			if ((n->m_pkthdr.csum_flags & CSUM_TLS_MASK) ==
 			    CSUM_TLS_DECRYPTED) {
 				/* Mark all mbufs in this packet decrypted. */
@@ -1260,6 +1260,7 @@ sbappendaddr_locked_internal(struct sockbuf *sb, const struct sockaddr *asa,
 		m0->m_pkthdr.csum_flags = 0;
 		m0->m_pkthdr.fibnum = 0;
 		m0->m_pkthdr.rsstype = 0;
+		m0->m_pkthdr.rssflags = 0;
 	}
 	if (ctrl_last)
 		ctrl_last->m_next = m0;	/* concatenate data to control */

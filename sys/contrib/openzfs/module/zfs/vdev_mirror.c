@@ -16,6 +16,7 @@
 
 /*
  * Copyright (c) 2012, 2015 by Delphix. All rights reserved.
+ * Copyright (c) 2026 by Wasabi Technologies, Inc.
  */
 
 #include <sys/zfs_context.h>
@@ -29,6 +30,7 @@
 #include <sys/zio_checksum.h>
 #include <sys/abd.h>
 #include <sys/fs/zfs.h>
+#include <sys/vdev_mirror.h>
 
 /*
  * Vdev mirror kstats
@@ -44,6 +46,9 @@ typedef struct mirror_stats {
 
 	kstat_named_t vdev_mirror_stat_preferred_found;
 	kstat_named_t vdev_mirror_stat_preferred_not_found;
+
+	kstat_named_t vdev_mirror_stat_retry_compare;
+	kstat_named_t vdev_mirror_stat_retry_mismatch;
 } mirror_stats_t;
 
 static mirror_stats_t mirror_stats = {
@@ -61,6 +66,10 @@ static mirror_stats_t mirror_stats = {
 	{ "preferred_found",			KSTAT_DATA_UINT64 },
 	/* Preferred child vdev not found or equal load  */
 	{ "preferred_not_found",		KSTAT_DATA_UINT64 },
+	/* Retried read compared the copies of a distributed spare */
+	{ "retry_compare",			KSTAT_DATA_UINT64 },
+	/* Retry compare found copies which differ */
+	{ "retry_compare_mismatch",		KSTAT_DATA_UINT64 },
 
 };
 
@@ -88,31 +97,6 @@ vdev_mirror_stat_fini(void)
 		mirror_ksp = NULL;
 	}
 }
-
-/*
- * Virtual device vector for mirroring.
- */
-typedef struct mirror_child {
-	vdev_t		*mc_vd;
-	abd_t		*mc_abd;
-	uint64_t	mc_offset;
-	int		mc_error;
-	int		mc_load;
-	uint8_t		mc_tried;
-	uint8_t		mc_skipped;
-	uint8_t		mc_speculative;
-	uint8_t		mc_rebuilding;
-} mirror_child_t;
-
-typedef struct mirror_map {
-	int		*mm_preferred;
-	int		mm_preferred_cnt;
-	int		mm_children;
-	boolean_t	mm_resilvering;
-	boolean_t	mm_rebuilding;
-	boolean_t	mm_root;
-	mirror_child_t	mm_child[];
-} mirror_map_t;
 
 static const int vdev_mirror_shift = 21;
 
@@ -142,7 +126,7 @@ vdev_mirror_map_size(int children)
 	    sizeof (int) * children);
 }
 
-static inline mirror_map_t *
+mirror_map_t *
 vdev_mirror_map_alloc(int children, boolean_t resilvering, boolean_t root)
 {
 	mirror_map_t *mm;
@@ -165,7 +149,7 @@ vdev_mirror_map_free(zio_t *zio)
 	kmem_free(mm, vdev_mirror_map_size(mm->mm_children));
 }
 
-static const zio_vsd_ops_t vdev_mirror_vsd_ops = {
+zio_vsd_ops_t vdev_mirror_vsd_ops = {
 	.vsd_free = vdev_mirror_map_free,
 };
 
@@ -275,6 +259,12 @@ vdev_mirror_map_init(zio_t *zio)
 		 * checked by their respective sorted IOs. Only if we
 		 * hit an error will we try all DVAs upon retrying.
 		 *
+		 * Gang blocks are not sorted: dsl_scan_enqueue() issues
+		 * them whole, and their gang headers and gang members
+		 * are read by gang children of that one IO. No other
+		 * IO checks their other DVAs, so gang children check
+		 * them all, as they would in a legacy scrub.
+		 *
 		 * Note: This check is safe even if the user switches
 		 * from a legacy scrub to a sequential one in the middle
 		 * of processing, since scn_is_sorted isn't updated until
@@ -283,6 +273,7 @@ vdev_mirror_map_init(zio_t *zio)
 		 */
 		if ((zio->io_flags & ZIO_FLAG_SCRUB) &&
 		    !(zio->io_flags & ZIO_FLAG_IO_RETRY) &&
+		    !(zio->io_flags & ZIO_FLAG_GANG_CHILD) &&
 		    dsl_scan_scrubbing(spa->spa_dsl_pool) &&
 		    scn->scn_is_sorted) {
 			c = 1;
@@ -506,6 +497,79 @@ vdev_mirror_child_missing(mirror_child_t *mc, uint64_t txg, uint64_t size)
 }
 
 /*
+ * A sequential rebuild read has no real birth txg (TXG_INITIAL) and no
+ * checksum, so vdev_mirror_child_missing() cannot tell whether a child
+ * holds current data for it.  A child that missed writes in any txg, e.g.
+ * one onlined during the rebuild but not yet resilvered, may return stale
+ * data that would be copied unverified to the child being rebuilt.
+ */
+static boolean_t
+vdev_mirror_child_complete(mirror_child_t *mc)
+{
+	vdev_t *vd = mc->mc_vd;
+
+	/*
+	 * dRAID is left as it was: its distributed spares must stay
+	 * preferred, see vdev_mirror_child_select().
+	 */
+	if (vd->vdev_top != NULL && vd->vdev_top->vdev_ops == &vdev_draid_ops)
+		return (B_TRUE);
+
+	return (vdev_dtl_empty(vd, DTL_MISSING));
+}
+
+/*
+ * Decide whether a read should read and compare all readable children.
+ *
+ * Normally, a read of a spare or replacing vdev is served by one child, and
+ * vdev_mirror_child_select() always prefers a distributed spare.  Under
+ * dRAID, the child I/O has no block pointer, so silently bad data on the
+ * distributed spare can only be detected by the dRAID layer, which cannot
+ * see the other copies.  When zio_vdev_io_assess() retries a failed logical
+ * read (ZIO_FLAG_IO_RETRY, inherited by vdev children), read every readable
+ * child and compare the copies in vdev_mirror_io_done().  If they differ,
+ * ECKSUM is returned along with the copy most likely to be correct, and the
+ * dRAID layer forces a repair of the column once the block checksum
+ * verifies, as it does for a scrub (vdev_raidz_io_done_reconstruct_known_
+ * missing()).
+ *
+ * Children whose DTL claims they lack the txg are read too.  A DTL only
+ * tracks txgs, so a device can be marked as missing a txg because a repair
+ * write of some other block failed, while it still holds good copies of
+ * every other block of that txg.  The dRAID layer treats such columns the
+ * same way: vdev_raidz_read_all() reads them as a last resort.  A stale
+ * copy can never be used unless it passes the block checksum.
+ *
+ * This is only done when there is a current distributed spare and at least
+ * one other readable child to compare it with.  Direct I/O reads are
+ * excluded since their buffers may change while the I/O is in flight.
+ */
+static boolean_t
+vdev_mirror_retry_compare(zio_t *zio, mirror_map_t *mm)
+{
+	boolean_t dspare = B_FALSE;
+	int readable = 0;
+
+	if (!(zio->io_flags & ZIO_FLAG_IO_RETRY) || zio->io_bp != NULL ||
+	    (zio->io_flags & ZIO_FLAG_DIO_READ))
+		return (B_FALSE);
+
+	for (int c = 0; c < mm->mm_children; c++) {
+		mirror_child_t *mc = &mm->mm_child[c];
+
+		if (mc->mc_vd == NULL || !vdev_mirror_child_readable(mc))
+			continue;
+
+		if (mc->mc_vd->vdev_ops == &vdev_draid_spare_ops &&
+		    !vdev_mirror_child_missing(mc, zio->io_txg, 1))
+			dspare = B_TRUE;
+		readable++;
+	}
+
+	return (dspare && readable >= 2);
+}
+
+/*
  * Try to find a vdev whose DTL doesn't contain the block we want to read
  * preferring vdevs based on determined load. If we can't, try the read on
  * any vdev we haven't already tried.
@@ -520,6 +584,8 @@ vdev_mirror_child_select(zio_t *zio)
 {
 	mirror_map_t *mm = zio->io_vsd;
 	uint64_t txg = zio->io_txg;
+	boolean_t rebuild = (zio->io_priority == ZIO_PRIORITY_REBUILD);
+	int incomplete = -1;
 	int c, lowest_load;
 
 	ASSERT(zio->io_bp == NULL || BP_GET_PHYSICAL_BIRTH(zio->io_bp) == txg);
@@ -545,6 +611,13 @@ vdev_mirror_child_select(zio_t *zio)
 			mc->mc_error = SET_ERROR(ESTALE);
 			mc->mc_skipped = 1;
 			mc->mc_speculative = 1;
+			continue;
+		}
+
+		/* For a rebuild read, prefer children missing no data. */
+		if (rebuild && !vdev_mirror_child_complete(mc)) {
+			if (incomplete == -1)
+				incomplete = c;
 			continue;
 		}
 
@@ -576,6 +649,9 @@ vdev_mirror_child_select(zio_t *zio)
 		return (vdev_mirror_preferred_child_randomize(zio));
 	}
 
+	if (incomplete != -1)
+		return (incomplete);
+
 	/*
 	 * Every device is either missing or has this txg in its DTL.
 	 * Look for any child we haven't already tried before giving up.
@@ -591,26 +667,20 @@ vdev_mirror_child_select(zio_t *zio)
 	return (-1);
 }
 
-static void
-vdev_mirror_io_start(zio_t *zio)
+void
+vdev_mirror_io_start_impl(zio_t *zio, mirror_map_t *mm)
 {
-	mirror_map_t *mm;
 	mirror_child_t *mc;
 	int c, children;
 
-	mm = vdev_mirror_map_init(zio);
-	zio->io_vsd = mm;
-	zio->io_vsd_ops = &vdev_mirror_vsd_ops;
-
-	if (mm == NULL) {
-		ASSERT(!spa_trust_config(zio->io_spa));
-		ASSERT(zio->io_type == ZIO_TYPE_READ);
-		zio_execute(zio);
-		return;
-	}
-
 	if (zio->io_type == ZIO_TYPE_READ) {
-		if ((zio->io_flags & ZIO_FLAG_SCRUB) && !mm->mm_resilvering) {
+		/* See vdev_mirror_retry_compare() */
+		mm->mm_retry_compare = vdev_mirror_retry_compare(zio, mm);
+		if (mm->mm_retry_compare)
+			MIRROR_BUMP(vdev_mirror_stat_retry_compare);
+
+		if (((zio->io_flags & ZIO_FLAG_SCRUB) && !mm->mm_resilvering) ||
+		    mm->mm_retry_compare) {
 			/*
 			 * For scrubbing reads we need to issue reads to all
 			 * children.  One child can reuse parent buffer, but
@@ -645,7 +715,6 @@ vdev_mirror_io_start(zio_t *zio)
 				first = B_FALSE;
 			}
 
-			zio_execute(zio_batch_rele(zio));
 			return;
 		}
 		/*
@@ -662,6 +731,23 @@ vdev_mirror_io_start(zio_t *zio)
 		c = 0;
 		children = mm->mm_children;
 	}
+
+	/*
+	 * A dRAID resilver repair with ZIO_FLAG_REPAIR_STALE only needs to
+	 * reach the writable children which lack this txg, see
+	 * vdev_raidz_io_done_verified().  The data was verified against the
+	 * block checksum, and the other children already hold it.  If no
+	 * child is written, the write completes without error: a child which
+	 * cannot be written must not fail the repair of the whole vdev.
+	 *
+	 * The flag is not inherited by child I/Os.  When a distributed spare
+	 * passes the write on to the vdev holding its data, which may be
+	 * another spare or replacing vdev, all of that vdev's children are
+	 * written: their DTLs cover their own column, not the distributed
+	 * spare's data stored on them.
+	 */
+	boolean_t stale_only = (zio->io_flags & ZIO_FLAG_REPAIR_STALE) != 0;
+	IMPLY(stale_only, zio->io_type == ZIO_TYPE_WRITE);
 
 	if (children > 1)
 		zio_batch_create(zio);
@@ -684,11 +770,34 @@ vdev_mirror_io_start(zio_t *zio)
 			continue;
 		}
 
+		if (stale_only && (!vdev_writeable(mc->mc_vd) ||
+		    !vdev_mirror_child_missing(mc, zio->io_txg, 1)))
+			continue;
+
 		zio_nowait(zio_vdev_child_io(zio, zio->io_bp,
 		    mc->mc_vd, mc->mc_offset, zio->io_abd, zio->io_size,
 		    zio->io_type, zio->io_priority, 0,
 		    vdev_mirror_child_done, mc));
 	}
+}
+
+static void
+vdev_mirror_io_start(zio_t *zio)
+{
+	mirror_map_t *mm;
+
+	mm = vdev_mirror_map_init(zio);
+	zio->io_vsd = mm;
+	zio->io_vsd_ops = &vdev_mirror_vsd_ops;
+
+	if (mm == NULL) {
+		ASSERT(!spa_trust_config(zio->io_spa));
+		ASSERT(zio->io_type == ZIO_TYPE_READ);
+		zio_execute(zio);
+		return;
+	}
+
+	vdev_mirror_io_start_impl(zio, mm);
 
 	zio_execute(zio_batch_rele(zio));
 }
@@ -707,7 +816,7 @@ vdev_mirror_worst_error(mirror_map_t *mm)
 	return (error[0] ? error[0] : error[1]);
 }
 
-static void
+void
 vdev_mirror_io_done(zio_t *zio)
 {
 	mirror_map_t *mm = zio->io_vsd;
@@ -799,7 +908,8 @@ vdev_mirror_io_done(zio_t *zio)
 		return;
 	}
 
-	if (zio->io_flags & ZIO_FLAG_SCRUB && !mm->mm_resilvering) {
+	if ((zio->io_flags & ZIO_FLAG_SCRUB && !mm->mm_resilvering) ||
+	    mm->mm_retry_compare) {
 		abd_t *best_abd = NULL;
 		if (last_good_copy >= 0)
 			best_abd = mm->mm_child[last_good_copy].mc_abd;
@@ -817,22 +927,26 @@ vdev_mirror_io_done(zio_t *zio)
 			    zio->io_vd->vdev_ops == &vdev_spare_ops);
 
 			abd_t *pref_abd = NULL;
-			for (c = 0; c < last_good_copy; c++) {
+			abd_t *last_abd = best_abd;
+			for (c = 0; c <= last_good_copy; c++) {
 				mc = &mm->mm_child[c];
 				if (mc->mc_error || !mc->mc_tried)
 					continue;
 
-				if (abd_cmp(mc->mc_abd, best_abd) != 0)
+				if (c < last_good_copy &&
+				    abd_cmp(mc->mc_abd, last_abd) != 0)
 					zio->io_error = SET_ERROR(ECKSUM);
 
 				/*
-				 * The distributed spare is always prefered
-				 * by vdev_mirror_child_select() so it's
-				 * considered to be the best candidate.
+				 * vdev_mirror_child_select() prefers a
+				 * distributed spare which holds this txg,
+				 * so treat its copy as the best candidate.
 				 */
 				if (pref_abd == NULL &&
 				    mc->mc_vd->vdev_ops ==
-				    &vdev_draid_spare_ops)
+				    &vdev_draid_spare_ops &&
+				    !vdev_mirror_child_missing(mc,
+				    zio->io_txg, 1))
 					pref_abd = mc->mc_abd;
 
 				/*
@@ -841,6 +955,46 @@ vdev_mirror_io_done(zio_t *zio)
 				 */
 				if (mc->mc_abd == zio->io_abd)
 					best_abd = mc->mc_abd;
+			}
+
+			/*
+			 * A retry compare happens because the block failed to
+			 * verify using the distributed spare's copy.  Prefer
+			 * the copy of a child which holds this txg, then that
+			 * of any other child, and only then the spare's.
+			 */
+			if (mm->mm_retry_compare) {
+				int best = -1, best_rank = 0;
+
+				for (c = 0; c <= last_good_copy; c++) {
+					mc = &mm->mm_child[c];
+					if (mc->mc_error || !mc->mc_tried ||
+					    mc->mc_vd->vdev_ops ==
+					    &vdev_draid_spare_ops)
+						continue;
+
+					int rank = vdev_mirror_child_missing(mc,
+					    zio->io_txg, 1) ? 1 : 2;
+					if (rank > best_rank) {
+						best_rank = rank;
+						best = c;
+					}
+				}
+				if (best != -1)
+					pref_abd = mm->mm_child[best].mc_abd;
+
+				if (zio->io_error == ECKSUM) {
+					MIRROR_BUMP(
+					    vdev_mirror_stat_retry_mismatch);
+					zfs_dbgmsg("retry compare mismatch: "
+					    "vdev=%llu offset=%llx size=%llx "
+					    "txg=%llu stale=%d",
+					    (u_longlong_t)zio->io_vd->vdev_guid,
+					    (u_longlong_t)zio->io_offset,
+					    (u_longlong_t)zio->io_size,
+					    (u_longlong_t)zio->io_txg,
+					    best_rank == 1);
+				}
 			}
 			if (pref_abd)
 				best_abd = pref_abd;
@@ -878,10 +1032,31 @@ vdev_mirror_io_done(zio_t *zio)
 		ASSERT(zio->io_error != 0);
 	}
 
-	if (good_copies && spa_writeable(zio->io_spa) &&
+	/*
+	 * If a retry compare found differing copies, leave the repair to the
+	 * dRAID layer, which rewrites the column through this vdev only after
+	 * the block checksum has been verified.
+	 */
+	if (good_copies && spa_self_heal_allowed(zio->io_spa) &&
+	    !(mm->mm_retry_compare && zio->io_error != 0) &&
 	    (unexpected_errors ||
 	    (zio->io_flags & ZIO_FLAG_RESILVER) ||
 	    ((zio->io_flags & ZIO_FLAG_SCRUB) && mm->mm_resilvering))) {
+		/*
+		 * Under dRAID, the data in hand has not been verified against
+		 * the block checksum yet.  During a healing resilver, don't
+		 * copy it to children which were skipped or not tried; the
+		 * dRAID layer repairs them once the block has been verified,
+		 * see vdev_draid_io_start_read().  Otherwise a damaged copy,
+		 * e.g. from a distributed spare, could overwrite the only good
+		 * copy on a device whose DTL merely claims it lacks the txg.
+		 * Children which returned an error are still repaired here.
+		 */
+		boolean_t draid_resilver = zio->io_bp == NULL &&
+		    zio->io_vd->vdev_top->vdev_ops == &vdev_draid_ops &&
+		    (zio->io_flags & ZIO_FLAG_RESILVER) &&
+		    zio->io_priority != ZIO_PRIORITY_REBUILD;
+
 		/*
 		 * Use the good data we have in hand to repair damaged children.
 		 */
@@ -894,6 +1069,10 @@ vdev_mirror_io_done(zio_t *zio)
 			 * there would be no good copies left!
 			 */
 			mc = &mm->mm_child[c];
+
+			if (draid_resilver &&
+			    (mc->mc_error == 0 || mc->mc_skipped))
+				continue;
 
 			if (mc->mc_error == 0) {
 				vdev_ops_t *ops = mc->mc_vd->vdev_ops;
@@ -974,6 +1153,7 @@ vdev_ops_t vdev_mirror_ops = {
 	.vdev_op_psize_to_asize = vdev_default_asize,
 	.vdev_op_asize_to_psize = vdev_default_psize,
 	.vdev_op_min_asize = vdev_default_min_asize,
+	.vdev_op_min_attach_size = vdev_default_min_attach_size,
 	.vdev_op_min_alloc = NULL,
 	.vdev_op_io_start = vdev_mirror_io_start,
 	.vdev_op_io_done = vdev_mirror_io_done,
@@ -1000,6 +1180,7 @@ vdev_ops_t vdev_replacing_ops = {
 	.vdev_op_psize_to_asize = vdev_default_asize,
 	.vdev_op_asize_to_psize = vdev_default_psize,
 	.vdev_op_min_asize = vdev_default_min_asize,
+	.vdev_op_min_attach_size = vdev_default_min_attach_size,
 	.vdev_op_min_alloc = NULL,
 	.vdev_op_io_start = vdev_mirror_io_start,
 	.vdev_op_io_done = vdev_mirror_io_done,
@@ -1026,6 +1207,7 @@ vdev_ops_t vdev_spare_ops = {
 	.vdev_op_psize_to_asize = vdev_default_asize,
 	.vdev_op_asize_to_psize = vdev_default_psize,
 	.vdev_op_min_asize = vdev_default_min_asize,
+	.vdev_op_min_attach_size = vdev_default_min_attach_size,
 	.vdev_op_min_alloc = NULL,
 	.vdev_op_io_start = vdev_mirror_io_start,
 	.vdev_op_io_done = vdev_mirror_io_done,

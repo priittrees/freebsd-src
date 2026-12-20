@@ -44,6 +44,7 @@
 
 #include <dev/rtwn/if_rtwnreg.h>
 #include <dev/rtwn/if_rtwnvar.h>
+#include <dev/rtwn/if_rtwn_fw.h>
 #include <dev/rtwn/if_rtwn_nop.h>
 
 #include <dev/rtwn/usb/rtwn_usb_var.h>
@@ -83,6 +84,7 @@ r92cu_postattach(struct rtwn_softc *sc)
 		sc->fwname = "rtwn-rtl8192cfwT";
 	}
 	sc->fwsig = 0x88c;
+	sc->fw_start_addr		= R92C_FW_START_ADDR;
 
 	rs->rs_scan_start = ic->ic_scan_start;
 	ic->ic_scan_start = r92c_scan_start;
@@ -150,6 +152,8 @@ r92cu_attach(struct rtwn_usb_softc *uc)
 
 	/* USB part. */
 	uc->uc_align_rx			= r92cu_align_rx;
+	uc->uc_set_tx_desc_own		= r92cu_set_tx_desc_own;
+	uc->uc_tx_checksum		= r92cu_tx_checksum;
 	uc->tx_agg_desc_num		= 6;
 
 	/* Common part. */
@@ -182,8 +186,10 @@ r92cu_attach(struct rtwn_usb_softc *uc)
 #ifndef RTWN_WITHOUT_UCODE
 	sc->sc_fw_reset			= r92c_fw_reset;
 	sc->sc_fw_download_enable	= r92c_fw_download_enable;
+	sc->sc_fw_write_finish		= rtwn_nop_int_softc;
 #endif
 	sc->sc_llt_init			= r92c_llt_init;
+	sc->sc_enable_mac_txrx		= rtwn_nop_softc;
 	sc->sc_set_page_size		= r92c_set_page_size;
 	sc->sc_lc_calib			= r92c_lc_calib;
 	sc->sc_iq_calib			= r92c_iq_calib;
@@ -207,6 +213,7 @@ r92cu_attach(struct rtwn_usb_softc *uc)
 	sc->sc_temp_read		= r92c_temp_read;
 	sc->sc_init_tx_agg		= r92cu_init_tx_agg;
 	sc->sc_init_rx_agg		= r92cu_init_rx_agg;
+	sc->sc_init_beacon_timer	= r92c_init_beacon_timer;
 	sc->sc_init_ampdu		= r92c_init_ampdu;
 	sc->sc_init_intr		= r92cu_init_intr;
 	sc->sc_init_edca		= r92c_init_edca;
@@ -214,6 +221,7 @@ r92cu_attach(struct rtwn_usb_softc *uc)
 	sc->sc_init_rf			= r92c_init_rf;
 	sc->sc_init_antsel		= r92c_init_antsel;
 	sc->sc_post_init		= r92cu_post_init;
+	sc->sc_set_qmap			= r92cu_set_qmap;
 	sc->sc_init_bcnq1_boundary	= rtwn_nop_int_softc;
 	sc->sc_set_tx_power		= r92c_set_tx_power;
 

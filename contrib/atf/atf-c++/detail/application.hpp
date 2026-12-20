@@ -76,12 +76,11 @@ class app {
     bool inited(void);
 
 protected:
-    typedef std::set< option > options_set;
+    typedef std::set<option> options_set;
 
     int m_argc;
     char* const* m_argv;
 
-    const char* m_argv0;
     const char* m_prog_name;
     std::string m_description;
     std::string m_manpage;

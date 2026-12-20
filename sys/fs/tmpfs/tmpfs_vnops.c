@@ -38,6 +38,7 @@
 
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <sys/ckdint.h>
 #include <sys/dirent.h>
 #include <sys/extattr.h>
 #include <sys/fcntl.h>
@@ -299,14 +300,6 @@ tmpfs_open(struct vop_open_args *v)
 	vp = v->a_vp;
 	mode = v->a_mode;
 	node = VP_TO_TMPFS_NODE(vp);
-
-	/*
-	 * The file is still active but all its names have been removed
-	 * (e.g. by a "rmdir $(pwd)").  It cannot be opened any more as
-	 * it is about to die.
-	 */
-	if (node->tn_links < 1)
-		return (ENOENT);
 
 	/* If the file is marked append-only, deny write requests. */
 	if (node->tn_flags & APPEND && (mode & (FWRITE | O_APPEND)) == FWRITE)
@@ -608,7 +601,8 @@ tmpfs_read(struct vop_read_args *v)
 		return (EINVAL);
 	node = VP_TO_TMPFS_NODE(vp);
 	tmpfs_set_accessed(VFS_TO_TMPFS(vp->v_mount), node);
-	return (uiomove_object(node->tn_reg.tn_aobj, node->tn_size, uio));
+	return (uioread_stable_object(node->tn_reg.tn_aobj, node->tn_size,
+	    uio));
 }
 
 static int
@@ -646,7 +640,15 @@ tmpfs_read_pgcache(struct vop_read_pgcache_args *v)
 		size = node->tn_size;
 		tmpfs_set_accessed(node->tn_reg.tn_tmp, node);
 		vfs_smr_exit();
+
+		/*
+		 * Busy the pages: only the rangelock is held, and not
+		 * all writers take it, e.g. nfsd and md(4), or writes
+		 * through nullfs, which lock the nullfs vnode's range.
+		 * Cannot use uioread_stable_object() then.
+		 */
 		error = uiomove_object(object, size, v->a_uio);
+
 		return (error);
 	}
 out_smr:
@@ -678,6 +680,15 @@ tmpfs_write(struct vop_write_args *v)
 		return (0);
 	if (ioflag & IO_APPEND)
 		uio->uio_offset = node->tn_size;
+
+	/*
+	 * For better or worse, O_APPEND can be cleared after the file has been
+	 * opened with F_SETFL.  Only allow writes at the end for append-only
+	 * files.
+	 */
+	if ((node->tn_flags & APPEND) != 0 && uio->uio_offset != node->tn_size)
+		return (EPERM);
+
 	error = vn_rlimit_fsizex(vp, uio, VFS_TO_TMPFS(vp->v_mount)->
 	    tm_maxfilesize, &r, uio->uio_td);
 	if (error != 0) {
@@ -717,6 +728,13 @@ out:
 static int
 tmpfs_deallocate(struct vop_deallocate_args *v)
 {
+	struct tmpfs_node *node;
+
+	/* Deallocation would zero existing data in the file. */
+	node = VP_TO_TMPFS_NODE(v->a_vp);
+	if ((node->tn_flags & APPEND) != 0)
+		return (EPERM);
+
 	return (tmpfs_reg_punch_hole(v->a_vp, v->a_offset, v->a_len));
 }
 
@@ -1757,6 +1775,10 @@ tmpfs_pathconf(struct vop_pathconf_args *v)
 		*retval = 1;
 		break;
 
+	case _PC_HAS_NOCACHE:
+		*retval = 1;
+		break;
+
 	default:
 		error = vop_stdpathconf(v);
 	}
@@ -1950,21 +1972,21 @@ tmpfs_extattr_free(struct tmpfs_extattr *ea)
 }
 
 static bool
-tmpfs_extattr_update_mem(struct tmpfs_mount *tmp, ssize_t size)
+tmpfs_extattr_update_mem(struct tmpfs_mount *tmp, ssize_t size, bool force)
 {
+	bool res;
+
 	TMPFS_LOCK(tmp);
-	if (size > 0 &&
-	    !tmpfs_pages_check_avail(tmp, howmany(size, PAGE_SIZE))) {
-		TMPFS_UNLOCK(tmp);
-		return (false);
+	if (size > 0 && !force &&
+	    (!tmpfs_pages_check_avail(tmp, howmany(size, PAGE_SIZE)) ||
+	    tmp->tm_ea_memory_inuse + size > tmp->tm_ea_memory_max)) {
+		res = false;
+	} else {
+		tmp->tm_ea_memory_inuse += size;
+		res = true;
 	}
-	if (tmp->tm_ea_memory_inuse + size > tmp->tm_ea_memory_max) {
-		TMPFS_UNLOCK(tmp);
-		return (false);
-	}
-	tmp->tm_ea_memory_inuse += size;
 	TMPFS_UNLOCK(tmp);
-	return (true);
+	return (res);
 }
 
 static int
@@ -1991,6 +2013,8 @@ tmpfs_deleteextattr(struct vop_deleteextattr_args *ap)
 	namelen = strlen(ap->a_name);
 	if (namelen > EXTATTR_MAXNAMELEN)
 		return (EINVAL);
+	if (tmp->tm_ronly)
+		return (EROFS);
 
 	LIST_FOREACH(ea, &node->tn_extattrs, ea_extattrs) {
 		if (ea->ea_namespace == ap->a_attrnamespace &&
@@ -2003,8 +2027,9 @@ tmpfs_deleteextattr(struct vop_deleteextattr_args *ap)
 		return (ENOATTR);
 	LIST_REMOVE(ea, ea_extattrs);
 	diff = -(sizeof(struct tmpfs_extattr) + namelen + ea->ea_size);
-	tmpfs_extattr_update_mem(tmp, diff);
+	tmpfs_extattr_update_mem(tmp, diff, true);
 	tmpfs_extattr_free(ea);
+	node->tn_status |= TMPFS_NODE_CHANGED;
 	return (0);
 }
 
@@ -2097,7 +2122,6 @@ tmpfs_setextattr(struct vop_setextattr_args *ap)
 
 	node = VP_TO_TMPFS_NODE(vp);
 	tmp = VFS_TO_TMPFS(vp->v_mount);
-	attr_size = ap->a_uio->uio_resid;
 	diff = 0;
 	if (VN_ISDEV(ap->a_vp))
 		return (EOPNOTSUPP);
@@ -2110,6 +2134,13 @@ tmpfs_setextattr(struct vop_setextattr_args *ap)
 	namelen = strlen(ap->a_name);
 	if (namelen > EXTATTR_MAXNAMELEN)
 		return (EINVAL);
+	if (ap->a_uio == NULL)
+		return (EOPNOTSUPP);
+	if (tmp->tm_ronly)
+		return (EROFS);
+	attr_size = ap->a_uio->uio_resid;
+	if (attr_size > INT_MAX)
+		return (EINVAL);
 
 	LIST_FOREACH(ea, &node->tn_extattrs, ea_extattrs) {
 		if (ea->ea_namespace == ap->a_attrnamespace &&
@@ -2121,8 +2152,9 @@ tmpfs_setextattr(struct vop_setextattr_args *ap)
 		}
 	}
 
-	diff += sizeof(struct tmpfs_extattr) + namelen + attr_size;
-	if (!tmpfs_extattr_update_mem(tmp, diff))
+	if (ckd_add(&diff, diff,
+	    sizeof(struct tmpfs_extattr) + namelen + attr_size) ||
+	    !tmpfs_extattr_update_mem(tmp, diff, false))
 		return (ENOSPC);
 	new_ea = malloc(sizeof(struct tmpfs_extattr), M_TMPFSEA, M_WAITOK);
 	new_ea->ea_namespace = ap->a_attrnamespace;
@@ -2138,7 +2170,7 @@ tmpfs_setextattr(struct vop_setextattr_args *ap)
 		new_ea->ea_size = 0;
 	}
 	if (error != 0) {
-		tmpfs_extattr_update_mem(tmp, -diff);
+		tmpfs_extattr_update_mem(tmp, -diff, true);
 		tmpfs_extattr_free(new_ea);
 		return (error);
 	}
@@ -2147,6 +2179,7 @@ tmpfs_setextattr(struct vop_setextattr_args *ap)
 		tmpfs_extattr_free(ea);
 	}
 	LIST_INSERT_HEAD(&node->tn_extattrs, new_ea, ea_extattrs);
+	node->tn_status |= TMPFS_NODE_CHANGED;
 	return (0);
 }
 
@@ -2234,6 +2267,23 @@ tmpfs_ioctl(struct vop_ioctl_args *ap)
 	return (error);
 }
 
+static int
+tmpfs_update_atime(struct vop_update_atime_args *ap)
+{
+	struct vnode *vp;
+	struct mount *mp;
+	struct tmpfs_node *node;
+
+	vp = ap->a_vp;
+	mp = vp->v_mount;
+	node = VP_TO_TMPFS_NODE(vp);
+	if ((mp->mnt_flag & (MNT_NOATIME | MNT_RDONLY)) == 0) {
+		tmpfs_set_accessed(VFS_TO_TMPFS(mp), node);
+		tmpfs_itimes(vp, ap->a_ts, NULL);
+	}
+	return (0);
+}
+
 /*
  * Vnode operations vector used for files stored in a tmpfs file system.
  */
@@ -2282,6 +2332,7 @@ struct vop_vector tmpfs_vnodeop_entries = {
 	.vop_setextattr =		tmpfs_setextattr,
 	.vop_add_writecount =		vop_stdadd_writecount_nomsync,
 	.vop_ioctl =			tmpfs_ioctl,
+	.vop_update_atime =		tmpfs_update_atime,
 };
 VFS_VOP_VECTOR_REGISTER(tmpfs_vnodeop_entries);
 

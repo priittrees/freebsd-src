@@ -774,6 +774,148 @@ ATF_TC_BODY(peek, tc)
 }
 
 /*
+ * MSG_PEEK must not copy out the internalized SCM_RIGHTS (kernel pointers):
+ * each descriptor is returned as -1.  Other control messages, here
+ * SCM_CREDS, are still returned.
+ */
+ATF_TC_WITHOUT_HEAD(peek_rights);
+ATF_TC_BODY(peek_rights, tc)
+{
+	char buf[1], cbuf[CMSG_SPACE(SOCKCREDSIZE(CMGROUP_MAX)) +
+	    CMSG_SPACE(sizeof(void *) * 2)];
+	struct iovec iov = { .iov_base = buf, .iov_len = sizeof(buf) };
+	struct msghdr msghdr;
+	struct cmsghdr *cmsghdr;
+	int fd[2], getfd, on, peekfd, putfd;
+	bool foundcreds, foundrights;
+
+	domainsocketpair(fd);
+	on = 1;
+	ATF_REQUIRE_MSG(setsockopt(fd[1], 0, LOCAL_CREDS, &on, sizeof(on)) == 0,
+	    "setsockopt(LOCAL_CREDS) failed: %s", strerror(errno));
+	tempfile(&putfd);
+	sendfd(fd[0], putfd);
+
+	memset(&msghdr, 0, sizeof(msghdr));
+	msghdr.msg_iov = &iov;
+	msghdr.msg_iovlen = 1;
+	msghdr.msg_control = cbuf;
+	msghdr.msg_controllen = sizeof(cbuf);
+	ATF_REQUIRE(recvmsg(fd[1], &msghdr, MSG_PEEK) == 1);
+	ATF_REQUIRE((msghdr.msg_flags & MSG_CTRUNC) == 0);
+	foundcreds = foundrights = false;
+	for (cmsghdr = CMSG_FIRSTHDR(&msghdr); cmsghdr != NULL;
+	    cmsghdr = CMSG_NXTHDR(&msghdr, cmsghdr)) {
+		if (cmsghdr->cmsg_level != SOL_SOCKET)
+			continue;
+		if (cmsghdr->cmsg_type == SCM_CREDS)
+			foundcreds = true;
+		if (cmsghdr->cmsg_type == SCM_RIGHTS) {
+			ATF_REQUIRE_MSG(cmsghdr->cmsg_len ==
+			    CMSG_LEN(sizeof(int)),
+			    "MSG_PEEK returned SCM_RIGHTS with len %u",
+			    cmsghdr->cmsg_len);
+			memcpy(&peekfd, CMSG_DATA(cmsghdr), sizeof(peekfd));
+			ATF_REQUIRE_MSG(peekfd == -1,
+			    "MSG_PEEK returned descriptor %d", peekfd);
+			foundrights = true;
+		}
+	}
+	ATF_REQUIRE_MSG(foundcreds, "MSG_PEEK did not return SCM_CREDS");
+	ATF_REQUIRE_MSG(foundrights, "MSG_PEEK did not return SCM_RIGHTS");
+
+	ATF_REQUIRE(recvfd_payload(fd[1], &getfd, buf, sizeof(buf),
+	    sizeof(cbuf), 0) == 1);
+	close(putfd);
+	close(getfd);
+	closesocketpair(fd);
+}
+
+/*
+ * Read an integer net.local.<leaf> sysctl.
+ */
+static int
+netlocal(const char *leaf)
+{
+	char name[64];
+	size_t len;
+	int v;
+
+	snprintf(name, sizeof(name), "net.local.%s", leaf);
+	len = sizeof(v);
+	ATF_REQUIRE_MSG(sysctlbyname(name, &v, &len, NULL, 0) == 0,
+	    "sysctl %s failed: %s", name, strerror(errno));
+	return (v);
+}
+
+/*
+ * Make the garbage collector run, and wait until a pass that started after
+ * this call has completed.  net.local.taskcount counts the passes started.
+ */
+static void
+wait_for_gc(void)
+{
+	int fd, i, start;
+
+	start = netlocal("taskcount");
+	for (i = 0; i < 2000; i++) {
+		/* Closing a socket kicks the collector. */
+		fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+		ATF_REQUIRE(fd >= 0);
+		ATF_REQUIRE(close(fd) == 0);
+		if (netlocal("taskcount") >= start + 2)
+			return;
+		usleep(2000);
+	}
+	atf_tc_fail("unix garbage collector did not run");
+}
+
+/*
+ * A socket that is reachable only from its own receive buffer is garbage.
+ * Collecting it must not take down a socket that is queued behind a peeked
+ * message in that buffer and is still reachable from elsewhere.
+ */
+ATF_TC_WITHOUT_HEAD(peek_gc);
+ATF_TC_BODY(peek_gc, tc)
+{
+	char buf[16];
+	ssize_t n;
+	int fd[2], live[2], vic[2], recycled, vicfd;
+
+	domainsocketpair(fd);
+	domainsocketpair(vic);
+	domainsocketpair(live);
+
+	/* Queue data on the victim, so that its loss is observable. */
+	ATF_REQUIRE(write(vic[1], "alive", 5) == 5);
+
+	/* Send fd[1] to itself, then the victim; peek; close the sender. */
+	sendfd(fd[0], fd[1]);
+	sendfd(fd[0], vic[0]);
+	ATF_REQUIRE(recv(fd[1], buf, sizeof(buf), MSG_PEEK) != -1);
+	close(fd[0]);
+
+	/* Keep the victim reachable through another socket. */
+	sendfd(live[1], vic[0]);
+	close(vic[0]);
+
+	/* Now fd[1] is reachable only from its own receive buffer. */
+	recycled = netlocal("recycled");
+	close(fd[1]);
+	wait_for_gc();
+	ATF_REQUIRE_MSG(netlocal("recycled") > recycled,
+	    "garbage collector reclaimed nothing");
+
+	recvfd(live[0], &vicfd, 0);
+	n = recv(vicfd, buf, sizeof(buf), MSG_DONTWAIT);
+	ATF_REQUIRE_MSG(n == 5 && memcmp(buf, "alive", 5) == 0,
+	    "reachable socket was garbage collected: recv returned %zd", n);
+	close(vicfd);
+	close(vic[1]);
+	closesocketpair(live);
+}
+
+/*
  * Send two files.  Then receive them.  Make sure they are returned in the
  * right order, and both get there.
  */
@@ -1622,6 +1764,8 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, send_rejected_late);
 	ATF_TP_ADD_TC(tp, send_rejected_noinherit);
 	ATF_TP_ADD_TC(tp, peek);
+	ATF_TP_ADD_TC(tp, peek_rights);
+	ATF_TP_ADD_TC(tp, peek_gc);
 	ATF_TP_ADD_TC(tp, two_files);
 	ATF_TP_ADD_TC(tp, bundle);
 	ATF_TP_ADD_TC(tp, bundle_cancel);

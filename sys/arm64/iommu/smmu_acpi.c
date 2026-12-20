@@ -44,7 +44,6 @@
 #include <sys/module.h>
 #include <vm/vm.h>
 #include <vm/pmap.h>
-#include <contrib/dev/acpica/include/acpi.h>
 #include <dev/acpica/acpivar.h>
 #include <dev/pci/pcireg.h>
 #include <dev/pci/pcivar.h>
@@ -288,4 +287,4 @@ DEFINE_CLASS_1(smmu, smmu_acpi_driver, smmu_acpi_methods,
     sizeof(struct smmu_softc), smmu_driver);
 
 EARLY_DRIVER_MODULE(smmu, acpi, smmu_acpi_driver, 0, 0,
-    BUS_PASS_INTERRUPT + BUS_PASS_ORDER_MIDDLE);
+    BUS_PASS_INTERRUPT + BUS_PASS_ORDER_LATE);

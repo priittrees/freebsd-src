@@ -257,6 +257,9 @@ rss_mbuf_software_hash_v4(const struct mbuf *m, int dir, uint32_t *hashval,
 	 * is supported but we got a TCP/UDP frame only 2-tuple hashed,
 	 * then we shouldn't just "trust" the 2-tuple hash.  We need
 	 * a 4-tuple hash.
+	 *
+	 * Fragments are hashed on their addresses only, the first one
+	 * too, so the 2-tuple hash is the one a fragment needs.
 	 */
 	flowtype = M_HASHTYPE_GET(m);
 
@@ -270,10 +273,11 @@ rss_mbuf_software_hash_v4(const struct mbuf *m, int dir, uint32_t *hashval,
 			}
 			/*
 			 * Only allow 2-tuple for UDP frames if we don't also
-			 * support 4-tuple for UDP.
+			 * support 4-tuple for UDP, or for a fragment.
 			 */
 			if ((rss_gethashconfig() & RSS_HASHTYPE_RSS_IPV4) &&
-			    ((rss_gethashconfig() & RSS_HASHTYPE_RSS_UDP_IPV4) == 0) &&
+			    (is_frag != 0 || (rss_gethashconfig() &
+			    RSS_HASHTYPE_RSS_UDP_IPV4) == 0) &&
 			    flowtype == M_HASHTYPE_RSS_IPV4) {
 				return (1);
 			}
@@ -286,10 +290,11 @@ rss_mbuf_software_hash_v4(const struct mbuf *m, int dir, uint32_t *hashval,
 			}
 			/*
 			 * Only allow 2-tuple for TCP frames if we don't also
-			 * support 4-tuple for TCP.
+			 * support 4-tuple for TCP, or for a fragment.
 			 */
 			if ((rss_gethashconfig() & RSS_HASHTYPE_RSS_IPV4) &&
-			    ((rss_gethashconfig() & RSS_HASHTYPE_RSS_TCP_IPV4) == 0) &&
+			    (is_frag != 0 || (rss_gethashconfig() &
+			    RSS_HASHTYPE_RSS_TCP_IPV4) == 0) &&
 			    flowtype == M_HASHTYPE_RSS_IPV4) {
 				return (1);
 			}
@@ -316,7 +321,7 @@ rss_mbuf_software_hash_v4(const struct mbuf *m, int dir, uint32_t *hashval,
 			RSS_DEBUG("short TCP frame?\n");
 			return (-1);
 		}
-		th = (const struct tcphdr *)((c_caddr_t)ip + iphlen);
+		th = (const struct tcphdr *)((const char *)ip + iphlen);
 		return rss_proto_software_hash_v4(ip->ip_src, ip->ip_dst,
 		    th->th_sport,
 		    th->th_dport,
@@ -326,7 +331,7 @@ rss_mbuf_software_hash_v4(const struct mbuf *m, int dir, uint32_t *hashval,
 	} else if ((rss_gethashconfig() & RSS_HASHTYPE_RSS_UDP_IPV4) &&
 	    (proto == IPPROTO_UDP) &&
 	    (is_frag == 0)) {
-		uh = (const struct udphdr *)((c_caddr_t)ip + iphlen);
+		uh = (const struct udphdr *)((const char *)ip + iphlen);
 		if (m->m_len < iphlen + sizeof(struct udphdr)) {
 			RSS_DEBUG("short UDP frame?\n");
 			return (-1);

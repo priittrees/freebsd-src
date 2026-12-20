@@ -146,6 +146,52 @@ test_eval_null_args(void)
 }
 
 static void
+test_eval_malformed_bytecode(void)
+{
+	pkgconf_client_t *client = test_client_new();
+	pkgconf_list_t vars = PKGCONF_LIST_INITIALIZER;
+	pkgconf_buffer_t out = PKGCONF_BUFFER_INITIALIZER;
+	pkgconf_buffer_t empty = PKGCONF_BUFFER_INITIALIZER;
+	pkgconf_bytecode_t bc = { NULL, 0 };
+
+	TEST_ASSERT_TRUE(pkgconf_bytecode_eval(client, &vars, &bc, &out, NULL));
+
+	bc.len = 1;
+	TEST_ASSERT_FALSE(pkgconf_bytecode_eval(client, &vars, &bc, &out, NULL));
+
+	uint8_t truncated = 0;
+	bc.base = &truncated;
+	TEST_ASSERT_FALSE(pkgconf_bytecode_eval(client, &vars, &bc, &out, NULL));
+
+	pkgconf_bytecode_op_t oversized = {
+		.tag = PKGCONF_BYTECODE_OP_TEXT,
+		.size = UINT32_MAX,
+	};
+	bc.base = (const uint8_t *) &oversized;
+	bc.len = sizeof oversized;
+	TEST_ASSERT_FALSE(pkgconf_bytecode_eval(client, &vars, &bc, &out, NULL));
+
+	pkgconf_bytecode_op_t unknown = {
+		.tag = 255,
+		.size = 0,
+	};
+	bc.base = (const uint8_t *) &unknown;
+	bc.len = sizeof unknown;
+	TEST_ASSERT_FALSE(pkgconf_bytecode_eval(client, &vars, &bc, &out, NULL));
+
+	pkgconf_buffer_t malformed = {
+		.base = (char *) &oversized,
+		.end = (char *) &oversized + sizeof oversized,
+	};
+	TEST_ASSERT_FALSE(pkgconf_bytecode_references_var(&malformed, "x"));
+	TEST_ASSERT_FALSE(pkgconf_bytecode_rewrite_selfrefs(&out, &malformed, "x", &empty));
+
+	pkgconf_buffer_finalize(&out);
+	pkgconf_variable_list_free(&vars);
+	pkgconf_client_free(client);
+}
+
+static void
 test_compile_null_args(void)
 {
 	pkgconf_buffer_t out = PKGCONF_BUFFER_INITIALIZER;
@@ -387,6 +433,36 @@ test_rewrite_selfrefs(void)
 }
 
 static void
+test_rewrite_selfrefs_too_large(void)
+{
+	pkgconf_buffer_t prev = PKGCONF_BUFFER_INITIALIZER;
+	pkgconf_buffer_t rhs = PKGCONF_BUFFER_INITIALIZER;
+	pkgconf_buffer_t rewritten = PKGCONF_BUFFER_INITIALIZER;
+	char text[1025];
+
+	memset(text, 'a', sizeof text - 1);
+	text[sizeof text - 1] = '\0';
+	pkgconf_bytecode_compile(&prev, text);
+
+	// 63 copies of the previous definition fit under PKGCONF_BUFSIZE, 64 do not
+	for (int i = 0; i < 63; i++)
+		pkgconf_bytecode_emit_var(&rhs, "foo", 3);
+
+	TEST_ASSERT_TRUE(pkgconf_bytecode_rewrite_selfrefs(&rewritten, &rhs, "foo", &prev));
+	TEST_ASSERT_TRUE(pkgconf_buffer_len(&rewritten) == 63 * pkgconf_buffer_len(&prev));
+	pkgconf_buffer_finalize(&rewritten);
+
+	pkgconf_bytecode_emit_var(&rhs, "foo", 3);
+
+	TEST_ASSERT_FALSE(pkgconf_bytecode_rewrite_selfrefs(&rewritten, &rhs, "foo", &prev));
+	TEST_ASSERT_TRUE(pkgconf_buffer_len(&rewritten) == 0);
+
+	pkgconf_buffer_finalize(&rewritten);
+	pkgconf_buffer_finalize(&rhs);
+	pkgconf_buffer_finalize(&prev);
+}
+
+static void
 test_rewrite_selfrefs_no_match(void)
 {
 	pkgconf_client_t *client = test_client_new();
@@ -523,7 +599,13 @@ test_eval_empty_input(void)
 {
 	pkgconf_client_t *client = test_client_new();
 	pkgconf_list_t vars = PKGCONF_LIST_INITIALIZER;
+	pkgconf_buffer_t bcbuf = PKGCONF_BUFFER_INITIALIZER;
+	pkgconf_bytecode_t bc;
 	bool saw_sysroot = false;
+
+	pkgconf_bytecode_from_buffer(&bc, &bcbuf);
+	TEST_ASSERT_NULL(bc.base);
+	TEST_ASSERT_EQ(bc.len, 0);
 
 	char *out = pkgconf_bytecode_eval_str(client, &vars, "", &saw_sysroot);
 
@@ -612,6 +694,7 @@ main(int argc, char *argv[])
 	TEST_RUN(basename, test_eval_undefined_variable);
 	TEST_RUN(basename, test_eval_sysroot_detection);
 	TEST_RUN(basename, test_eval_null_args);
+	TEST_RUN(basename, test_eval_malformed_bytecode);
 
 	TEST_RUN(basename, test_emit_guards);
 	TEST_RUN(basename, test_emit_text_and_eval);
@@ -633,6 +716,7 @@ main(int argc, char *argv[])
 	TEST_RUN(basename, test_sysroot_normalizes_to_root_disables);
 
 	TEST_RUN(basename, test_rewrite_selfrefs);
+	TEST_RUN(basename, test_rewrite_selfrefs_too_large);
 	TEST_RUN(basename, test_rewrite_selfrefs_no_match);
 
 	TEST_RUN(basename, test_compile_eval_roundtrip);

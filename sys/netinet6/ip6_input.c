@@ -534,18 +534,6 @@ ip6_input(struct mbuf *m)
 	if ((rcvif->if_inet6->nd_flags & ND6_IFF_IFDISABLED))
 		goto bad;
 
-#if defined(IPSEC) || defined(IPSEC_SUPPORT)
-	/*
-	 * should the inner packet be considered authentic?
-	 * see comment in ah4_input().
-	 * NB: m cannot be NULL when passed to the input routine
-	 */
-
-	m->m_flags &= ~M_AUTHIPHDR;
-	m->m_flags &= ~M_AUTHIPDGM;
-
-#endif /* IPSEC */
-
 	if (m->m_flags & M_FASTFWD_OURS) {
 		/*
 		 * Firewall changed destination to local.
@@ -592,17 +580,15 @@ ip6_input(struct mbuf *m)
 			goto bad;
 
 		m_move_pkthdr(n, m);
-		m_copydata(m, 0, n->m_pkthdr.len, mtod(n, caddr_t));
+		m_copydata(m, 0, n->m_pkthdr.len, mtod(n, void *));
 		n->m_len = n->m_pkthdr.len;
 		m_freem(m);
 		m = n;
 	}
-	if (m->m_len < sizeof(struct ip6_hdr)) {
-		if ((m = m_pullup(m, sizeof(struct ip6_hdr))) == NULL) {
-			IP6STAT_INC(ip6s_toosmall);
-			in6_ifstat_inc(rcvif, ifs6_in_hdrerr);
-			goto bad;
-		}
+	if ((m = m_pullup(m, sizeof(struct ip6_hdr))) == NULL) {
+		IP6STAT_INC(ip6s_toosmall);
+		in6_ifstat_inc(rcvif, ifs6_in_hdrerr);
+		goto bad;
 	}
 
 	ip6 = mtod(m, struct ip6_hdr *);
@@ -670,15 +656,13 @@ ip6_input(struct mbuf *m)
 	}
 	/*
 	 * Try to forward the packet, but if we fail continue.
-	 * ip6_tryforward() does not generate redirects, so fall
-	 * through to normal processing if redirects are required.
 	 * ip6_tryforward() does inbound and outbound packet firewall
 	 * processing. If firewall has decided that destination becomes
 	 * our local address, it sets M_FASTFWD_OURS flag. In this
 	 * case skip another inbound firewall processing and update
 	 * ip6 pointer.
 	 */
-	if (V_ip6_forwarding != 0 && V_ip6_sendredirects == 0
+	if (V_ip6_forwarding != 0
 #if defined(IPSEC) || defined(IPSEC_SUPPORT)
 	    && (!IPSEC_ENABLED(ipv6) ||
 	    IPSEC_CAPS(ipv6, m, IPSEC_CAP_OPERABLE) == 0)
@@ -771,16 +755,19 @@ passin:
 		IP6STAT_INC(ip6s_badscope);
 		goto bad;
 	}
+	/*
+	 * A firewall can send us a packet whose destination is not one of
+	 * our addresses (ipfw fwd to a local next hop).  When it is one, the
+	 * packet gets the checks below.
+	 */
 	if (m->m_flags & M_FASTFWD_OURS) {
 		m->m_flags &= ~M_FASTFWD_OURS;
 		ours = 1;
-		goto hbhcheck;
-	}
-	/*
-	 * Multicast check. Assume packet is for us to avoid
-	 * prematurely taking locks.
-	 */
-	if (IN6_IS_ADDR_MULTICAST(&ip6->ip6_dst)) {
+	} else if (IN6_IS_ADDR_MULTICAST(&ip6->ip6_dst)) {
+		/*
+		 * Multicast check. Assume packet is for us to avoid
+		 * prematurely taking locks.
+		 */
 		ours = 1;
 		in6_ifstat_inc(rcvif, ifs6_in_mcast);
 		goto hbhcheck;
@@ -802,7 +789,13 @@ passin:
 			    ip6_sprintf(ip6bufd, &ip6->ip6_dst)));
 			goto bad;
 		}
+		/*
+		 * Our own packets come back looped (M_LOOP) or, when a
+		 * firewall in ip6_output() sent them to a local address,
+		 * with rcvif set to the loopback interface.
+		 */
 		if (V_ip6_sav && !(m->m_flags & M_LOOP) &&
+		    (rcvif->if_flags & IFF_LOOPBACK) == 0 &&
 		    __predict_false(in6_localip_fib(&ip6->ip6_src,
 			    rcvif->if_fib))) {
 			IP6STAT_INC(ip6s_badscope); /* XXX */
@@ -814,6 +807,8 @@ passin:
 		ours = 1;
 		goto hbhcheck;
 	}
+	if (ours)
+		goto hbhcheck;
 
 	/*
 	 * Now there is no reason to process the packet if it's not our own
@@ -946,41 +941,31 @@ bad:
 static int
 ip6_hopopts_input(u_int32_t *rtalertp, struct mbuf **mp, int *offp)
 {
-	struct mbuf *m = *mp;
 	int off = *offp, hbhlen;
 	struct ip6_hbh *hbh;
 
 	/* validation of the length of the header */
-	if (m->m_len < off + sizeof(*hbh)) {
-		m = m_pullup(m, off + sizeof(*hbh));
-		if (m == NULL) {
-			IP6STAT_INC(ip6s_exthdrtoolong);
-			*mp = NULL;
-			return (-1);
-		}
+	if ((*mp = m_pullup(*mp, off + sizeof(*hbh))) == NULL) {
+		IP6STAT_INC(ip6s_exthdrtoolong);
+		return (-1);
 	}
-	hbh = (struct ip6_hbh *)(mtod(m, caddr_t) + off);
+	hbh = (struct ip6_hbh *)(mtod(*mp, char *) + off);
 	hbhlen = (hbh->ip6h_len + 1) << 3;
 
-	if (m->m_len < off + hbhlen) {
-		m = m_pullup(m, off + hbhlen);
-		if (m == NULL) {
-			IP6STAT_INC(ip6s_exthdrtoolong);
-			*mp = NULL;
-			return (-1);
-		}
+	if ((*mp = m_pullup(*mp, off + hbhlen)) == NULL) {
+		IP6STAT_INC(ip6s_exthdrtoolong);
+		return (-1);
 	}
-	hbh = (struct ip6_hbh *)(mtod(m, caddr_t) + off);
+	hbh = (struct ip6_hbh *)(mtod(*mp, char *) + off);
 	off += hbhlen;
 	hbhlen -= sizeof(struct ip6_hbh);
-	if (ip6_process_hopopts(m, (u_int8_t *)hbh + sizeof(struct ip6_hbh),
-				hbhlen, rtalertp) < 0) {
+	if (ip6_process_hopopts(*mp, (u_int8_t *)hbh + sizeof(struct ip6_hbh),
+	    hbhlen, rtalertp) < 0) {
 		*mp = NULL;
 		return (-1);
 	}
 
 	*offp = off;
-	*mp = m;
 	return (0);
 }
 
@@ -1029,7 +1014,7 @@ ip6_process_hopopts(struct mbuf *m, u_int8_t *opthead, int hbhlen,
 				return (-1);
 			}
 			optlen = IP6OPT_RTALERT_LEN;
-			bcopy((caddr_t)(opt + 2), (caddr_t)&rtalert_val, 2);
+			bcopy(opt + 2, &rtalert_val, 2);
 			*rtalertp = ntohs(rtalert_val);
 			break;
 		case IP6OPT_JUMBO:
@@ -1403,7 +1388,7 @@ ip6_savecontrol(struct inpcb *inp, struct mbuf *m, struct mbuf **mp)
 
 			if (off + sizeof(*ip6e) > m->m_len)
 				goto loopend;
-			ip6e = (struct ip6_ext *)(mtod(m, caddr_t) + off);
+			ip6e = (struct ip6_ext *)(mtod(m, char *) + off);
 			if (nxt == IPPROTO_AH)
 				elen = (ip6e->ip6e_len + 2) << 2;
 			else
@@ -1557,7 +1542,7 @@ ip6_get_prevhdr(const struct mbuf *m, int off)
 	len = sizeof(struct ip6_hdr);
 	nlen = 0;
 	while (len < off) {
-		m_copydata(m, len, sizeof(ip6e), (caddr_t)&ip6e);
+		m_copydata(m, len, sizeof(ip6e), &ip6e);
 		switch (nxt) {
 		case IPPROTO_FRAGMENT:
 			nlen = sizeof(struct ip6_frag);
@@ -1594,7 +1579,7 @@ ip6_nexthdr(const struct mbuf *m, int off, int proto, int *nxtp)
 	case IPPROTO_IPV6:
 		if (m->m_pkthdr.len < off + sizeof(ip6))
 			return -1;
-		m_copydata(m, off, sizeof(ip6), (caddr_t)&ip6);
+		m_copydata(m, off, sizeof(ip6), &ip6);
 		if (nxtp)
 			*nxtp = ip6.ip6_nxt;
 		off += sizeof(ip6);
@@ -1607,7 +1592,7 @@ ip6_nexthdr(const struct mbuf *m, int off, int proto, int *nxtp)
 		 */
 		if (m->m_pkthdr.len < off + sizeof(fh))
 			return -1;
-		m_copydata(m, off, sizeof(fh), (caddr_t)&fh);
+		m_copydata(m, off, sizeof(fh), &fh);
 		/* IP6F_OFF_MASK = 0xfff8(BigEndian), 0xf8ff(LittleEndian) */
 		if (fh.ip6f_offlg & IP6F_OFF_MASK)
 			return -1;
@@ -1619,7 +1604,7 @@ ip6_nexthdr(const struct mbuf *m, int off, int proto, int *nxtp)
 	case IPPROTO_AH:
 		if (m->m_pkthdr.len < off + sizeof(ip6e))
 			return -1;
-		m_copydata(m, off, sizeof(ip6e), (caddr_t)&ip6e);
+		m_copydata(m, off, sizeof(ip6e), &ip6e);
 		if (nxtp)
 			*nxtp = ip6e.ip6e_nxt;
 		off += (ip6e.ip6e_len + 2) << 2;
@@ -1630,7 +1615,7 @@ ip6_nexthdr(const struct mbuf *m, int off, int proto, int *nxtp)
 	case IPPROTO_DSTOPTS:
 		if (m->m_pkthdr.len < off + sizeof(ip6e))
 			return -1;
-		m_copydata(m, off, sizeof(ip6e), (caddr_t)&ip6e);
+		m_copydata(m, off, sizeof(ip6e), &ip6e);
 		if (nxtp)
 			*nxtp = ip6e.ip6e_nxt;
 		off += (ip6e.ip6e_len + 1) << 3;

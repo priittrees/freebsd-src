@@ -1430,7 +1430,7 @@ camdd_probe_pass_nvme(struct cam_device *cam_dev, union ccb *ccb,
 
 	*maxsector = nsdata.nsze;
 	/* The LBA Data Size (LBADS) is reported as a power of 2 */
-	format = NVMEV(NVME_NS_DATA_FLBAS_FORMAT, nsdata.flbas);
+	format = nvme_ns_data_format_index(&nsdata);
 	lbads = NVMEV(NVME_NS_DATA_LBAF_LBADS, nsdata.lbaf[format]);
 	*block_len = 1 << lbads;
 
@@ -1683,8 +1683,6 @@ camdd_worker(void *arg)
 	ts.tv_nsec = 0;
 
 	pthread_mutex_lock(&dev->mutex);
-
-	dev->flags |= CAMDD_DEV_FLAG_ACTIVE;
 
 	for (;;) {
 		struct kevent ke;
@@ -3343,13 +3341,18 @@ camdd_rw(struct camdd_io_opts *io_opts, camdd_argmask arglist, int num_io_opts,
 		goto bailout;
 	}
 
+	/*
+	 * Mark both devices active before starting either worker so that the
+	 * reader can queue buffers before the writer starts running.
+	 */
+	for (i = 0; i < num_io_opts; i++)
+		devs[i]->flags |= CAMDD_DEV_FLAG_ACTIVE;
+
 	for (i = 0; i < num_io_opts; i++) {
 		error = pthread_create(&threads[i], NULL, camdd_worker,
 				       (void *)devs[i]);
-		if (error != 0) {
-			warnc(error, "pthread_create() failed");
-			goto bailout;
-		}
+		if (error != 0)
+			errc(1, error, "pthread_create() failed");
 	}
 
 	for (;;) {

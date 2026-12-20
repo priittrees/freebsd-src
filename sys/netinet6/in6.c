@@ -266,7 +266,7 @@ in6_control_ioctl(u_long cmd, void *data,
 {
 	struct	in6_ifreq *ifr = (struct in6_ifreq *)data;
 	struct	in6_ifaddr *ia = NULL;
-	struct	in6_aliasreq *ifra = (struct in6_aliasreq *)data;
+	struct in6_aliasreq tmpifra, *ifra = (struct in6_aliasreq *)data;
 	struct sockaddr_in6 *sa6;
 	int error;
 	bool control_locked = false;
@@ -275,8 +275,12 @@ in6_control_ioctl(u_long cmd, void *data,
 	 * Compat to make pre-10.x ifconfig(8) operable.
 	 */
 	if (cmd == OSIOCAIFADDR_IN6) {
+		gone_in(17, "%s (pid %d) uses OSIOCAIFADDR_IN6",
+		    curthread->td_proc->p_comm, curthread->td_proc->p_pid);
 		cmd = SIOCAIFADDR_IN6;
-		ifra->ifra_vhid = 0;
+		ifra = &tmpifra;
+		memset(ifra, 0, sizeof(*ifra));
+		memcpy(ifra, data, sizeof(struct oin6_aliasreq));
 	}
 
 	switch (cmd) {
@@ -848,10 +852,14 @@ in6_validate_ifra(struct ifnet *ifp, struct in6_aliasreq *ifra,
 		return (EAFNOSUPPORT);
 
 	/*
-	 * Validate address
+	 * Validate addresses
 	 */
 	if (ifra->ifra_addr.sin6_len != sizeof(struct sockaddr_in6) ||
 	    ifra->ifra_addr.sin6_family != AF_INET6)
+		return (EINVAL);
+
+	if (ifra->ifra_dstaddr.sin6_family == AF_INET6 &&
+	    ifra->ifra_dstaddr.sin6_len != sizeof(struct sockaddr_in6))
 		return (EINVAL);
 
 	/*
@@ -1085,8 +1093,17 @@ in6_update_ifa_internal(struct ifnet *ifp, struct in6_aliasreq *ifra,
 	 * an interface with ND6_IFF_IFDISABLED.
 	 */
 	if (in6if_do_dad(ifp) &&
-	    (hostIsNew || (ifp->if_inet6->nd_flags & ND6_IFF_IFDISABLED)))
-		ia->ia6_flags |= IN6_IFF_TENTATIVE;
+	    (hostIsNew || (ifp->if_inet6->nd_flags & ND6_IFF_IFDISABLED))) {
+		/*
+		 * RFC 4429 section 3: A router SHOULD NOT configure an
+		 * Optimistic Address. Optimistic DAD SHOULD only be used
+		 * when the implementation is aware that the address is
+		 * based on a most likely unique interface identifier.
+		 * XXX: A host that does not know the SLLAO of its router
+		 * SHOULD NOT configure a new address as Optimistic.
+		 */
+		in6_ifa_need_dad(ia);
+	}
 
 	/* notify other subsystems */
 	error = in6_notify_ifa(ifp, ia, ifra, hostIsNew);
@@ -1126,8 +1143,8 @@ in6_broadcast_ifa(struct ifnet *ifp, struct in6_aliasreq *ifra,
 		}
 	}
 
-	/* Perform DAD, if the address is TENTATIVE. */
-	if ((ia->ia6_flags & IN6_IFF_TENTATIVE)) {
+	/* Perform DAD, if the address is TENTATIVE or OPTIMISTIC. */
+	if ((ia->ia6_flags & IN6_IFF_NEED_DAD) != 0) {
 		int delay, mindelay, maxdelay;
 
 		delay = 0;
@@ -1876,6 +1893,29 @@ in6_localip_fib(struct in6_addr *in6, uint16_t fib)
 }
 
 /*
+ * Return true if the address is configured on an interface in the given FIB.
+ * Unlike in6_localip_fib(), count carp(4) addresses in every state: a BACKUP
+ * address keeps its loopback route, so a packet for it is still for this host.
+ */
+bool
+in6_fibhasaddr(uint32_t fibnum, const struct in6_addr *in6)
+{
+	struct rm_priotracker in6_ifa_tracker;
+	struct in6_ifaddr *ia;
+
+	IN6_IFADDR_RLOCK(&in6_ifa_tracker);
+	CK_LIST_FOREACH(ia, IN6ADDR_HASH(in6), ia6_hash) {
+		if (IN6_ARE_ADDR_EQUAL(in6, &ia->ia_addr.sin6_addr) &&
+		    ia->ia_ifa.ifa_ifp->if_fib == fibnum) {
+			IN6_IFADDR_RUNLOCK(&in6_ifa_tracker);
+			return (true);
+		}
+	}
+	IN6_IFADDR_RUNLOCK(&in6_ifa_tracker);
+	return (false);
+}
+
+/*
  * Return 1 if an internet address is configured on an interface.
  */
 int
@@ -2005,11 +2045,11 @@ in6_ifawithifp(struct ifnet *ifp, struct in6_addr *dst)
 	int dst_scope =	in6_addrscope(dst), blen = -1, tlen;
 	struct ifaddr *ifa;
 	struct in6_ifaddr *besta = NULL;
-	struct in6_ifaddr *dep[2];	/* last-resort: deprecated */
+	struct in6_ifaddr *dep[4];	/* last-resort: optimistic/deprecated */
 
 	NET_EPOCH_ASSERT();
 
-	dep[0] = dep[1] = NULL;
+	dep[0] = dep[1] = dep[2] = dep[3] = NULL;
 
 	/*
 	 * We first look for addresses in the same scope.
@@ -2026,12 +2066,16 @@ in6_ifawithifp(struct ifnet *ifp, struct in6_addr *dst)
 			continue; /* don't use this interface */
 		if (((struct in6_ifaddr *)ifa)->ia6_flags & IN6_IFF_DETACHED)
 			continue;
-		if (((struct in6_ifaddr *)ifa)->ia6_flags & IN6_IFF_DEPRECATED) {
-			if (V_ip6_use_deprecated)
+		if (((struct in6_ifaddr *)ifa)->ia6_flags & IN6_IFF_OPTIMISTIC) {
+			if (V_ip6_use_optimistic)
 				dep[0] = (struct in6_ifaddr *)ifa;
 			continue;
 		}
-
+		if (((struct in6_ifaddr *)ifa)->ia6_flags & IN6_IFF_DEPRECATED) {
+			if (V_ip6_use_deprecated)
+				dep[1] = (struct in6_ifaddr *)ifa;
+			continue;
+		}
 		if (dst_scope == in6_addrscope(IFA_IN6(ifa))) {
 			/*
 			 * call in6_matchlen() as few as possible
@@ -2060,22 +2104,26 @@ in6_ifawithifp(struct ifnet *ifp, struct in6_addr *dst)
 			continue; /* don't use this interface */
 		if (((struct in6_ifaddr *)ifa)->ia6_flags & IN6_IFF_DETACHED)
 			continue;
-		if (((struct in6_ifaddr *)ifa)->ia6_flags & IN6_IFF_DEPRECATED) {
-			if (V_ip6_use_deprecated)
-				dep[1] = (struct in6_ifaddr *)ifa;
+		if (((struct in6_ifaddr *)ifa)->ia6_flags & IN6_IFF_OPTIMISTIC) {
+			if (V_ip6_use_optimistic)
+				dep[2] = (struct in6_ifaddr *)ifa;
 			continue;
 		}
-
+		if (((struct in6_ifaddr *)ifa)->ia6_flags & IN6_IFF_DEPRECATED) {
+			if (V_ip6_use_deprecated)
+				dep[3] = (struct in6_ifaddr *)ifa;
+			continue;
+		}
 		return (struct in6_ifaddr *)ifa;
 	}
 
-	/* use the last-resort values, that are, deprecated addresses */
-	if (dep[0])
-		return dep[0];
-	if (dep[1])
-		return dep[1];
+	/* use the last-resort values */
+	for (int i = 0; i < nitems(dep); i++) {
+		if (dep[i] != NULL)
+			return (dep[i]);
+	}
 
-	return NULL;
+	return (NULL);
 }
 
 /*
@@ -2093,13 +2141,14 @@ in6_if_up(struct ifnet *ifp)
 		if (ifa->ifa_addr->sa_family != AF_INET6)
 			continue;
 		ia = (struct in6_ifaddr *)ifa;
-		if (ia->ia6_flags & IN6_IFF_TENTATIVE) {
+		if ((ia->ia6_flags & IN6_IFF_NEED_DAD) != 0) {
 			/*
-			 * The TENTATIVE flag was likely set by hand
+			 * The TENTATIVE/OPTIMISTIC flag was likely set by hand
 			 * beforehand, implicitly indicating the need for DAD.
 			 * We may be able to skip the random delay in this
 			 * case, but we impose delays just in case.
 			 */
+			in6_ifa_need_dad(ia);
 			nd6_dad_start(ifa,
 			    arc4random() % (MAX_RTR_SOLICITATION_DELAY * hz));
 		}
@@ -2125,6 +2174,30 @@ in6_init(void *arg __unused)
 	EVENTHANDLER_REGISTER(ifnet_event, in6_ifevent, NULL, EVENTHANDLER_PRI_ANY);
 }
 SYSINIT(in6_init, SI_SUB_PROTO_DOMAIN, SI_ORDER_THIRD, in6_init, NULL);
+
+void
+in6_ifa_need_dad(struct in6_ifaddr *ia)
+{
+	struct ifnet *ifp;
+
+	ifp = ia->ia_ifp;
+	/* Keep deferred DAD and automatic retries tentative */
+	if ((ifp->if_flags & IFF_UP) == 0 ||
+	    (ifp->if_drv_flags & IFF_DRV_RUNNING) == 0 ||
+	    (ifp->if_inet6->nd_flags & ND6_IFF_IFDISABLED) != 0 ||
+	    ia->ia6_dad_restarts != 0) {
+		ia->ia6_flags |= IN6_IFF_TENTATIVE;
+		return;
+	}
+
+	if ((ia->ia6_flags & IN6_IFF_OPTIMISTIC) != 0 ||
+	    (V_ip6_use_optimistic && !V_ip6_forwarding &&
+	    (ia->ia6_flags & IN6_IFF_AUTOCONF) != 0)) {
+		ia->ia6_flags &= ~IN6_IFF_TENTATIVE;
+		ia->ia6_flags |= IN6_IFF_OPTIMISTIC;
+	} else
+		ia->ia6_flags |= IN6_IFF_TENTATIVE;
+}
 
 int
 in6if_do_dad(struct ifnet *ifp)

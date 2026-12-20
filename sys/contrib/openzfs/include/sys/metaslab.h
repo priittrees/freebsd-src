@@ -82,6 +82,7 @@ void metaslab_free_concrete(vdev_t *, uint64_t, uint64_t, boolean_t);
 void metaslab_free_dva(spa_t *, const dva_t *, boolean_t);
 void metaslab_free_impl_cb(uint64_t, vdev_t *, uint64_t, uint64_t, void *);
 void metaslab_unalloc_dva(spa_t *, const dva_t *, uint64_t);
+boolean_t metaslab_unalloc_range(vdev_t *, uint64_t, uint64_t, uint64_t);
 int metaslab_claim(spa_t *, const blkptr_t *, uint64_t);
 int metaslab_claim_impl(vdev_t *, uint64_t, uint64_t, uint64_t);
 void metaslab_check_free(spa_t *, const blkptr_t *);
@@ -93,6 +94,7 @@ void metaslab_trace_move(zio_alloc_list_t *, zio_alloc_list_t *);
 void metaslab_trace_init(zio_alloc_list_t *);
 void metaslab_trace_fini(zio_alloc_list_t *);
 #else
+/* BEGIN CSTYLED */
 static inline void
 metaslab_trace_move(zio_alloc_list_t *old __maybe_unused,
     zio_alloc_list_t *dst __maybe_unused) {}
@@ -100,6 +102,7 @@ static inline void
 metaslab_trace_init(zio_alloc_list_t *zal __maybe_unused) {}
 static inline void
 metaslab_trace_fini(zio_alloc_list_t *zal __maybe_unused) {}
+/* END CSTYLED */
 #endif
 
 metaslab_class_t *metaslab_class_create(spa_t *, const char *,
@@ -110,6 +113,7 @@ void metaslab_class_balance(metaslab_class_t *mc, boolean_t onsync);
 void metaslab_class_histogram_verify(metaslab_class_t *);
 uint64_t metaslab_class_fragmentation(metaslab_class_t *);
 uint64_t metaslab_class_expandable_space(metaslab_class_t *);
+boolean_t metaslab_class_unwritable(metaslab_class_t *);
 boolean_t metaslab_class_throttle_reserve(metaslab_class_t *, int, int,
     uint64_t, boolean_t, boolean_t *);
 boolean_t metaslab_class_throttle_unreserve(metaslab_class_t *, int, int,

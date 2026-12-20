@@ -1915,13 +1915,8 @@ adaregister(struct cam_periph *periph, void *arg)
 	softc->disk->d_drv1 = periph;
 	softc->disk->d_unit = periph->unit_number;
 
-	if (cam_iosched_init(&softc->cam_iosched, periph, softc->disk,
-	    adaschedule) != 0) {
-		printf("adaregister: Unable to probe new device. "
-		       "Unable to allocate iosched memory\n");
-		free(softc, M_DEVBUF);
-		return(CAM_REQ_CMP_ERR);
-	}
+	cam_iosched_init(&softc->cam_iosched, periph, softc->disk,
+	    adaschedule);
 	cam_iosched_set_sort_queue(softc->cam_iosched,
 	    (softc->flags & ADA_FLAG_ROTATING) ? -1 : 0);
 
@@ -2941,7 +2936,8 @@ adadone(struct cam_periph *periph, union ccb *done_ccb)
 	case ADA_CCB_BUFFER_IO:
 	case ADA_CCB_TRIM:
 	{
-		struct bio *bp;
+		struct bio *bp, *bp1;
+		struct bio_queue queue;
 		int error;
 
 		KASSERT(priority == CAM_PRIORITY_NORMAL,
@@ -3010,16 +3006,18 @@ adadone(struct cam_periph *periph, union ccb *done_ccb)
 		 * extensive.  Release the periph refcount taken in adastart()
 		 * for each CCB.
 		 */
-		cam_iosched_bio_complete(softc->cam_iosched, bp, done_ccb);
+		if (state == ADA_CCB_TRIM) {
+			TAILQ_INIT(&queue);
+			TAILQ_CONCAT(&queue, &softc->trim_req.bps, bio_queue);
+			cam_iosched_bio_queue_update_stats(softc->cam_iosched,
+			    &queue, done_ccb, error);
+		} else
+			cam_iosched_bio_update_stats(softc->cam_iosched, bp,
+			    done_ccb);
 		xpt_release_ccb(done_ccb);
 		KASSERT(softc->refcount >= 1, ("adadone softc %p refcount %d", softc, softc->refcount));
 		softc->refcount--;
 		if (state == ADA_CCB_TRIM) {
-			TAILQ_HEAD(, bio) queue;
-			struct bio *bp1;
-
-			TAILQ_INIT(&queue);
-			TAILQ_CONCAT(&queue, &softc->trim_req.bps, bio_queue);
 			/*
 			 * Normally, the xpt_release_ccb() above would make sure
 			 * that when we have more work to do, that work would
@@ -3035,12 +3033,6 @@ adadone(struct cam_periph *periph, union ccb *done_ccb)
 			cam_periph_unlock(periph);
 			while ((bp1 = TAILQ_FIRST(&queue)) != NULL) {
 				TAILQ_REMOVE(&queue, bp1, bio_queue);
-				bp1->bio_error = error;
-				if (error != 0) {
-					bp1->bio_flags |= BIO_ERROR;
-					bp1->bio_resid = bp1->bio_bcount;
-				} else
-					bp1->bio_resid = 0;
 				biodone(bp1);
 			}
 		} else {

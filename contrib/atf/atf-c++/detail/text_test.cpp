@@ -23,37 +23,16 @@
 // OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN
 // IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-#include "atf-c++/detail/text.hpp"
-
 #include <cstring>
 #include <set>
 #include <vector>
 
-#include <atf-c++.hpp>
+#include "atf-c++.hpp"
+#include "atf-c++/detail/text.hpp"
 
 // ------------------------------------------------------------------------
 // Test cases for the free functions.
 // ------------------------------------------------------------------------
-
-ATF_TEST_CASE(duplicate);
-ATF_TEST_CASE_HEAD(duplicate)
-{
-    set_md_var("descr", "Tests the duplicate function");
-}
-ATF_TEST_CASE_BODY(duplicate)
-{
-    using atf::text::duplicate;
-
-    const char* orig = "foo";
-
-    char* copy = duplicate(orig);
-    ATF_REQUIRE_EQ(std::strlen(copy), 3);
-    ATF_REQUIRE(std::strcmp(copy, "foo") == 0);
-
-    std::strcpy(copy, "bar");
-    ATF_REQUIRE(std::strcmp(copy, "bar") == 0);
-    ATF_REQUIRE(std::strcmp(orig, "foo") == 0);
-}
 
 ATF_TEST_CASE(join);
 ATF_TEST_CASE_HEAD(join)
@@ -66,7 +45,7 @@ ATF_TEST_CASE_BODY(join)
 
     // First set of tests using a non-sorted collection, std::vector.
     {
-        std::vector< std::string > words;
+        std::vector<std::string> words;
         std::string str;
 
         words.clear();
@@ -101,7 +80,7 @@ ATF_TEST_CASE_BODY(join)
 
     // Second set of tests using a sorted collection, std::set.
     {
-        std::set< std::string > words;
+        std::set<std::string> words;
         std::string str;
 
         words.clear();
@@ -164,7 +143,7 @@ ATF_TEST_CASE_BODY(split)
 {
     using atf::text::split;
 
-    std::vector< std::string > words;
+    std::vector<std::string> words;
 
     words = split("", " ");
     ATF_REQUIRE_EQ(words.size(), 0);
@@ -229,7 +208,7 @@ ATF_TEST_CASE_BODY(split_delims)
 {
     using atf::text::split;
 
-    std::vector< std::string > words;
+    std::vector<std::string> words;
 
     words = split("", "/");
     ATF_REQUIRE_EQ(words.size(), 0);
@@ -352,18 +331,18 @@ ATF_TEST_CASE_BODY(to_type)
 {
     using atf::text::to_type;
 
-    ATF_REQUIRE_EQ(to_type< int >("0"), 0);
-    ATF_REQUIRE_EQ(to_type< int >("1234"), 1234);
-    ATF_REQUIRE_THROW(std::runtime_error, to_type< int >("   "));
-    ATF_REQUIRE_THROW(std::runtime_error, to_type< int >("0 a"));
-    ATF_REQUIRE_THROW(std::runtime_error, to_type< int >("a"));
+    ATF_REQUIRE_EQ(to_type<int>("0"), 0);
+    ATF_REQUIRE_EQ(to_type<int>("1234"), 1234);
+    ATF_REQUIRE_THROW(std::runtime_error, to_type<int>("   "));
+    ATF_REQUIRE_THROW(std::runtime_error, to_type<int>("0 a"));
+    ATF_REQUIRE_THROW(std::runtime_error, to_type<int>("a"));
 
-    ATF_REQUIRE_EQ(to_type< float >("0.5"), 0.5);
-    ATF_REQUIRE_EQ(to_type< float >("1234.5"), 1234.5);
-    ATF_REQUIRE_THROW(std::runtime_error, to_type< float >("0.5 a"));
-    ATF_REQUIRE_THROW(std::runtime_error, to_type< float >("a"));
+    ATF_REQUIRE_EQ(to_type<float>("0.5"), 0.5);
+    ATF_REQUIRE_EQ(to_type<float>("1234.5"), 1234.5);
+    ATF_REQUIRE_THROW(std::runtime_error, to_type<float>("0.5 a"));
+    ATF_REQUIRE_THROW(std::runtime_error, to_type<float>("a"));
 
-    ATF_REQUIRE_EQ(to_type< std::string >("a"), "a");
+    ATF_REQUIRE_EQ(to_type<std::string>("a"), "a");
 }
 
 // ------------------------------------------------------------------------
@@ -373,7 +352,6 @@ ATF_TEST_CASE_BODY(to_type)
 ATF_INIT_TEST_CASES(tcs)
 {
     // Add the test cases for the free functions.
-    ATF_ADD_TEST_CASE(tcs, duplicate);
     ATF_ADD_TEST_CASE(tcs, join);
     ATF_ADD_TEST_CASE(tcs, match);
     ATF_ADD_TEST_CASE(tcs, split);

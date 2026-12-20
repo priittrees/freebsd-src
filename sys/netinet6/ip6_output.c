@@ -83,6 +83,7 @@
 #include <sys/ucred.h>
 
 #include <machine/in_cksum.h>
+#include <machine/stack.h>
 
 #include <net/if.h>
 #include <net/if_var.h>
@@ -139,7 +140,7 @@ static int ip6_getpcbopt(struct inpcb *, int, struct sockopt *);
 static int ip6_setpktopt(int, u_char *, int, struct ip6_pktopts *,
 	struct ucred *, int, int, int);
 
-static int ip6_copyexthdr(struct mbuf **, caddr_t, int);
+static int ip6_copyexthdr(struct mbuf **, const void *, int);
 static int ip6_insertfraghdr(struct mbuf *, struct mbuf *, int,
 	struct ip6_frag **);
 static int ip6_splithdr(struct mbuf *, struct ip6_exthdrs *);
@@ -157,7 +158,7 @@ static int copypktopts(struct ip6_pktopts *, struct ip6_pktopts *, int);
 #define	MAKE_EXTHDR(hp, mp, _ol)					\
     do {								\
 	struct ip6_ext *eh = (struct ip6_ext *)(hp);		\
-	error = ip6_copyexthdr((mp), (caddr_t)(hp),		\
+	error = ip6_copyexthdr((mp), (hp),			\
 	    ((eh)->ip6e_len + 1) << 3);				\
 	if (error)						\
 		goto freehdrs;					\
@@ -198,7 +199,7 @@ in6_delayed_cksum(struct mbuf *m, uint32_t plen, u_short offset)
 	offset += m->m_pkthdr.csum_data;	/* checksum offset */
 
 	if (offset + sizeof(csum) > m->m_len)
-		m_copyback(m, offset, sizeof(csum), (caddr_t)&csum);
+		m_copyback(m, offset, sizeof(csum), &csum);
 	else
 		*(u_short *)mtodo(m, offset) = csum;
 }
@@ -429,6 +430,9 @@ ip6_output(struct mbuf *m0, struct ip6_pktopts *opt,
 	uint32_t optvalid;
 
 	NET_EPOCH_ASSERT();
+	/* A route with RT_NH_NOREF must be on the stack, see route.h. */
+	MPASS(ro == NULL || (ro->ro_flags & RT_NH_NOREF) == 0 ||
+	    kstack_contains(curthread, (vm_offset_t)ro, sizeof(*ro)));
 
 	if (inp != NULL) {
 		INP_LOCK_ASSERT(inp);
@@ -1278,7 +1282,7 @@ bad:
 }
 
 static int
-ip6_copyexthdr(struct mbuf **mp, caddr_t hdr, int hlen)
+ip6_copyexthdr(struct mbuf **mp, const void *hdr, int hlen)
 {
 	struct mbuf *m;
 
@@ -1293,7 +1297,7 @@ ip6_copyexthdr(struct mbuf **mp, caddr_t hdr, int hlen)
 		return (ENOBUFS);
 	m->m_len = hlen;
 	if (hdr)
-		bcopy(hdr, mtod(m, caddr_t), hlen);
+		bcopy(hdr, mtod(m, void *), hlen);
 
 	*mp = m;
 	return (0);
@@ -1324,7 +1328,7 @@ ip6_insertfraghdr(struct mbuf *m0, struct mbuf *m, int hlen,
 	if (M_WRITABLE(mlast) &&
 	    M_TRAILINGSPACE(mlast) >= sizeof(struct ip6_frag)) {
 		/* use the trailing space of the last mbuf for the fragment hdr */
-		*frghdrp = (struct ip6_frag *)(mtod(mlast, caddr_t) +
+		*frghdrp = (struct ip6_frag *)(mtod(mlast, char *) +
 		    mlast->m_len);
 		mlast->m_len += sizeof(struct ip6_frag);
 		m->m_pkthdr.len += sizeof(struct ip6_frag);
@@ -1483,15 +1487,6 @@ ip6_ctloutput(struct socket *so, struct sockopt *sopt)
 	int retval;
 #endif
 
-/*
- * Don't use more than a quarter of mbuf clusters.  N.B.:
- * nmbclusters is an int, but nmbclusters * MCLBYTES may overflow
- * on LP64 architectures, so cast to u_long to avoid undefined
- * behavior.  ILP32 architectures cannot have nmbclusters
- * large enough to overflow for other reasons.
- */
-#define IPV6_PKTOPTIONS_MBUF_LIMIT	((u_long)nmbclusters * MCLBYTES / 4)
-
 	level = sopt->sopt_level;
 	op = sopt->sopt_dir;
 	optname = sopt->sopt_name;
@@ -1550,9 +1545,8 @@ ip6_ctloutput(struct socket *so, struct sockopt *sopt)
 			{
 				struct mbuf *m;
 
-				if (optlen > IPV6_PKTOPTIONS_MBUF_LIMIT) {
-					printf("ip6_ctloutput: mbuf limit hit\n");
-					error = ENOBUFS;
+				if (optlen > MCLBYTES) {
+					error = EINVAL;
 					break;
 				}
 
@@ -3149,7 +3143,7 @@ ip6_mloopback(struct ifnet *ifp, struct mbuf *m)
 	 */
 	if (!M_WRITABLE(copym) ||
 	    copym->m_len < sizeof(struct ip6_hdr)) {
-		copym = m_pullup(copym, sizeof(struct ip6_hdr));
+		copym = m_copyup(copym, sizeof(struct ip6_hdr), 0);
 		if (copym == NULL)
 			return;
 	}
@@ -3191,7 +3185,7 @@ ip6_splithdr(struct mbuf *m, struct ip6_exthdrs *exthdrs)
 		mh->m_next = m;
 		m = mh;
 		m->m_len = sizeof(*ip6);
-		bcopy((caddr_t)ip6, mtod(m, caddr_t), sizeof(*ip6));
+		bcopy(ip6, mtod(m, void *), sizeof(*ip6));
 	}
 	exthdrs->ip6e_ip6 = m;
 	return 0;

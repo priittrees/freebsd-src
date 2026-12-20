@@ -310,7 +310,7 @@ ndasetgeom(struct nda_softc *softc, struct cam_periph *periph)
 	 */
 	flags = disk->d_flags & DISKFLAG_UNMAPPED_BIO;	/* Need to preserve */
 
-	flbas_fmt = NVMEV(NVME_NS_DATA_FLBAS_FORMAT, nsd->flbas);
+	flbas_fmt = nvme_ns_data_format_index(nsd);
 	lbads = NVMEV(NVME_NS_DATA_LBAF_LBADS, nsd->lbaf[flbas_fmt]);
 	disk->d_sectorsize = 1 << lbads;
 	disk->d_mediasize = (off_t)(disk->d_sectorsize * nsd->nsze);
@@ -1053,13 +1053,7 @@ ndaregister(struct cam_periph *periph, void *arg)
 	    DEVSTAT_TYPE_DIRECT | XPORT_DEVSTAT_TYPE(cpi.transport),
 	    DEVSTAT_PRIORITY_DISK);
 
-	if (cam_iosched_init(&softc->cam_iosched, periph, disk,
-	    ndaschedule) != 0) {
-		printf("ndaregister: Unable to probe new device. "
-		       "Unable to allocate iosched memory\n");
-		free(softc, M_DEVBUF);
-		return(CAM_REQ_CMP_ERR);
-	}
+	cam_iosched_init(&softc->cam_iosched, periph, disk, ndaschedule);
 	cam_iosched_set_sort_queue(softc->cam_iosched, 0);
 
 	/*
@@ -1322,15 +1316,15 @@ ndadone(struct cam_periph *periph, union ccb *done_ccb)
 			 * routine, which in the case of sendfile can be quite
 			 * extensive.
 			 */
-			cam_iosched_bio_complete(softc->cam_iosched, bp, done_ccb);
+			cam_iosched_bio_update_stats(softc->cam_iosched, bp, done_ccb);
 			xpt_release_ccb(done_ccb);
 			ndaschedule(periph);
 			cam_periph_unlock(periph);
 			biodone(bp);
 		} else { /* state == NDA_CCB_TRIM */
 			struct nda_trim_request *trim;
-			struct bio *bp1, *bp2;
-			TAILQ_HEAD(, bio) queue;
+			struct bio *bp2;
+			struct bio_queue queue;
 
 			trim = nvmeio->ccb_trim;
 			TAILQ_INIT(&queue);
@@ -1342,28 +1336,14 @@ ndadone(struct cam_periph *periph, union ccb *done_ccb)
 			 * need to call this here.
 			 * cam_iosched_trim_done(softc->cam_iosched);
 			 */
-			/*
-			 * The the I/O scheduler that we're finishing the I/O
-			 * so we can keep book. The first one we pass in the CCB
-			 * which has the timing information. The rest we pass in NULL
-			 * so we can keep proper counts.
-			 */
-			bp1 = TAILQ_FIRST(&queue);
-			cam_iosched_bio_complete(softc->cam_iosched, bp1, done_ccb);
+			cam_iosched_bio_queue_update_stats(softc->cam_iosched,
+			    &queue, done_ccb, error);
 			xpt_release_ccb(done_ccb);
 			softc->outstanding_cmds--;
 			ndaschedule(periph);
 			cam_periph_unlock(periph);
 			while ((bp2 = TAILQ_FIRST(&queue)) != NULL) {
 				TAILQ_REMOVE(&queue, bp2, bio_queue);
-				bp2->bio_error = error;
-				if (error != 0) {
-					bp2->bio_flags |= BIO_ERROR;
-					bp2->bio_resid = bp1->bio_bcount;
-				} else
-					bp2->bio_resid = 0;
-				if (bp1 != bp2)
-					cam_iosched_bio_complete(softc->cam_iosched, bp2, NULL);
 				biodone(bp2);
 			}
 		}

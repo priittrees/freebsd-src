@@ -85,8 +85,10 @@ gve_rx_free_ring_dqo(struct gve_priv *priv, int i)
 		rx->dqo.bufs = NULL;
 	}
 
-	if (!gve_is_qpl(priv) && rx->dqo.buf_dmatag)
+	if (!gve_is_qpl(priv) && rx->dqo.buf_dmatag != NULL) {
 		bus_dma_tag_destroy(rx->dqo.buf_dmatag);
+		rx->dqo.buf_dmatag = NULL;
+	}
 
 	if (com->qpl != NULL) {
 		gve_free_qpl(priv, com->qpl);
@@ -103,7 +105,7 @@ gve_rx_alloc_ring_dqo(struct gve_priv *priv, int i)
 
 	err = gve_dma_alloc_coherent(priv,
 	    sizeof(struct gve_rx_desc_dqo) * priv->rx_desc_cnt,
-	    CACHE_LINE_SIZE, &rx->desc_ring_mem);
+	    PAGE_SIZE, &rx->desc_ring_mem);
 	if (err != 0) {
 		device_printf(priv->dev,
 		    "Failed to alloc desc ring for rx ring %d", i);
@@ -114,7 +116,7 @@ gve_rx_alloc_ring_dqo(struct gve_priv *priv, int i)
 
 	err = gve_dma_alloc_coherent(priv,
 	    sizeof(struct gve_rx_compl_desc_dqo) * priv->rx_desc_cnt,
-	    CACHE_LINE_SIZE, &rx->dqo.compl_ring_mem);
+	    PAGE_SIZE, &rx->dqo.compl_ring_mem);
 	if (err != 0) {
 		device_printf(priv->dev,
 		    "Failed to alloc compl ring for rx ring %d", i);

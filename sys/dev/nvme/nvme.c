@@ -44,8 +44,13 @@ int
 nvme_shutdown(device_t dev)
 {
 	struct nvme_controller	*ctrlr;
+	uint32_t		csts;
 
 	ctrlr = DEVICE2SOFTC(dev);
+
+	csts = nvme_mmio_read_4(ctrlr, csts);
+	if (ctrlr->is_initialized && !ctrlr->is_failed && csts != NVME_GONE)
+		nvme_ctrlr_delete_qpairs(ctrlr);
 	nvme_ctrlr_shutdown(ctrlr);
 
 	return (0);
@@ -80,9 +85,21 @@ nvme_detach(device_t dev)
 
 	config_intrhook_drain(&ctrlr->config_hook);
 
+	/*
+	 * The AER and reset tasks call into the children, so stop that before
+	 * detaching them.  Tasks that start from now on see is_detaching, and
+	 * draining waits for the ones already running.  The reset task can
+	 * still run during the detach, so that it fails the outstanding I/O
+	 * after a hot unplug.
+	 */
+	ctrlr->is_detaching = true;
+	taskqueue_drain_all(ctrlr->taskqueue);
+
 	error = bus_generic_detach(dev);
-	if (error)
+	if (error) {
+		ctrlr->is_detaching = false;
 		return (error);
+	}
 
 	nvme_ctrlr_destruct(ctrlr, dev);
 	return (0);
@@ -96,7 +113,8 @@ nvme_notify_async(struct nvme_controller *ctrlr,
 	device_t *children;
 	int n_children;
 
-	if (device_get_children(ctrlr->dev, &children, &n_children) != 0)
+	if (ctrlr->is_detaching ||
+	    device_get_children(ctrlr->dev, &children, &n_children) != 0)
 		return;
 
 	for (int i = 0; i < n_children; i++)
@@ -121,7 +139,8 @@ nvme_notify_fail(struct nvme_controller *ctrlr)
 	if (!ctrlr->is_initialized)
 		return;
 
-	if (device_get_children(ctrlr->dev, &children, &n_children) != 0)
+	if (ctrlr->is_detaching ||
+	    device_get_children(ctrlr->dev, &children, &n_children) != 0)
 		return;
 
 	for (int i = 0; i < n_children; i++)

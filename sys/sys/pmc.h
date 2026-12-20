@@ -141,7 +141,7 @@ enum pmc_cputype {
  */
 #define	__PMC_CLASSES()								\
     __PMC_CLASS(TSC,		0x00,	"CPU Timestamp counter")		\
-    __PMC_CLASS(K8,		0x02,	"AMD K8 performance counters")		\
+    __PMC_CLASS(AMD,		0x02,	"AMD performance counters")		\
     __PMC_CLASS(IBS,		0x03,	"AMD IBS performance counters")		\
     __PMC_CLASS(IAF,		0x06,	"Intel Core2/Atom, fixed function")	\
     __PMC_CLASS(IAP,		0x07,	"Intel Core...Atom, programmable")	\
@@ -167,7 +167,10 @@ enum pmc_class {
 };
 
 #define	PMC_CLASS_FIRST	PMC_CLASS_TSC
-#define	PMC_CLASS_LAST	PMC_CLASS_RAPL
+#define	PMC_CLASS_LAST	PMC_CLASS_PERF
+
+/* Compat for the old name. */
+#define	PMC_CLASS_K8	PMC_CLASS_AMD
 
 /*
  * A PMC can be in the following states:
@@ -386,6 +389,7 @@ enum pmc_ops {
 #define	PMC_F_ATTACHED_TO_OWNER	0x00010000 /*attached to owner*/
 #define	PMC_F_NEEDS_LOGFILE	0x00020000 /*needs log file */
 #define	PMC_F_ATTACH_DONE	0x00040000 /*attached at least once */
+#define	PMC_F_MERGE_EVENT	0x00080000 /*merge pair placeholder */
 
 #define	PMC_CALLCHAIN_DEPTH_MAX	512
 
@@ -1054,6 +1058,11 @@ struct pmc_classdep {
 	/* starting and stopping PMCs */
 	int (*pcd_start_pmc)(int _cpu, int _ri, struct pmc *_pm);
 	int (*pcd_stop_pmc)(int _cpu, int _ri, struct pmc *_pm);
+	/*
+	 * Optional context-switch batch operations.
+	 */
+	int (*pcd_start_all)(int _cpu);
+	int (*pcd_stop_all)(int _cpu);
 
 	/* description */
 	int (*pcd_describe)(int _cpu, int _ri, struct pmc_info *_pi,
@@ -1257,6 +1266,8 @@ MALLOC_DECLARE(M_PMC);
 struct pmc_mdep *pmc_md_initialize(void);	/* MD init function */
 void	pmc_md_finalize(struct pmc_mdep *_md);	/* MD fini function */
 int	pmc_getrowdisp(int _ri);
+void	pmc_markrowdisp(int _ri, enum pmc_mode _mode);
+void	pmc_unmarkrowdisp(int _ri, enum pmc_mode _mode);
 int	pmc_process_interrupt_mp(int _ring, struct pmc *_pm,
     struct trapframe *_tf, struct pmc_multipart *mp);
 int	pmc_process_interrupt(int _ring, struct pmc *_pm,

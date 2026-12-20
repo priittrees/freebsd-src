@@ -102,7 +102,7 @@ vendor CREATIVE		0x041e	Creative Labs
 vendor NOKIA		0x0421	Nokia
 vendor ADI		0x0422	ADI Systems
 vendor CATC		0x0423	Computer Access Technology
-vendor SMC2		0x0424	Microchip Technology
+vendor SMSC		0x0424	Microchip Technology (formerly SMSC)
 vendor MOTOROLA_HK	0x0425	Motorola HK
 vendor GRAVIS		0x0428	Advanced Gravis Computer
 vendor CIRRUSLOGIC	0x0429	Cirrus Logic
@@ -589,6 +589,7 @@ vendor KONTRON		0x0fe6	Kontron AG
 vendor DVICO		0x0fe9	DViCO
 vendor QUALCOMM		0x1004	Qualcomm
 vendor APACER		0x1005	Apacer
+vendor LUMANATE		0x1009	Lumanate
 vendor MOTOROLA4	0x100d	Motorola
 vendor HP3		0x103c	Hewlett Packard
 vendor AIRPLUS		0x1011  Airplus
@@ -745,6 +746,7 @@ vendor SUNPLUS		0x1bcf	Sunplus Innovation Technology Inc.
 vendor WAGO		0x1be3  WAGO Kontakttechnik GmbH.
 vendor TELIT		0x1bc7  Telit
 vendor IONICS		0x1c0c	Ionics PlugComputer
+vendor HUMANWARE	0x1c71	HumanWare
 vendor LONGCHEER	0x1c9e	Longcheer Holdings, Ltd.
 vendor MPMAN		0x1cae	MpMan
 vendor DRESDENELEKTRONIK 0x1cf1 dresden elektronik
@@ -1786,6 +1788,7 @@ product DLINK RTL8192CU_1	0x3307	RTL8192CU
 product DLINK RTL8188CU		0x3308	RTL8188CU
 product DLINK RTL8192CU_2	0x3309	RTL8192CU
 product DLINK RTL8192CU_3	0x330a	RTL8192CU
+product DLINK RTL8192FU     0x3328	RTL8192FU
 product DLINK DWA131B		0x330d	DWA-131 rev B
 product DLINK DWA125D1		0x330f	DWA-125 rev D1
 product DLINK DWA123D1		0x3310	DWA-123 rev D1
@@ -2643,6 +2646,9 @@ product HUAWEI E5573Cs322_ACM	0x1442	LTE AP modem ACM mode
 
 /* HUAWEI 3com products */
 product HUAWEI3COM WUB320G	0x0009	Aolynk WUB320g
+
+/* HumanWare products */
+product HUMANWARE APEX		0xc004	BrailleNote Apex
 
 /* IBM Corporation */
 product IBM USBCDROMDRIVE	0x4427	USB CD-ROM Drive
@@ -4134,6 +4140,7 @@ product RATOC REXUSB60F		0xb020	USB serial adapter REX-USB60F
 /* Green House and CompUSA OEM this part */
 product REALTEK USB20CRW	0x0158	USB20CRW Card Reader
 product REALTEK RTL8188ETV	0x0179	RTL8188ETV
+product REALTEK RTL8188FTV	0xf179	RTL8188FTV
 product REALTEK RTL8188CTV      0x018a  RTL8188CTV
 product REALTEK RTL8821AU_2	0x0811	RTL8821AU
 product REALTEK RTW8821CU_CD	0x1a2b	RTW8821CU_CD
@@ -4163,6 +4170,8 @@ product REALTEK RTL8187		0x8187	RTL8187 Wireless Adapter
 product REALTEK RTL8187B_0	0x8189	RTL8187B Wireless Adapter
 product REALTEK RTL8188CUS	0x818a	RTL8188CUS
 product REALTEK RTL8192EU	0x818b	RTL8192EU
+product REALTEK RTL8192FU	0xf192	RTL8192FU
+product REALTEK RTL8192FU_2	0x318b	RTL8192FU
 product REALTEK RTL8188CU_3	0x8191	RTL8188CU
 product REALTEK RTL8196EU	0x8196	RTL8196EU
 product REALTEK RTL8187B_1	0x8197	RTL8187B Wireless Adapter
@@ -4609,37 +4618,39 @@ product SMART2 G2MEMKEY		0x1700	G2 Memory Key
 product SMARTBRIDGES SMARTLINK	0x0001	SmartLink USB Ethernet
 product SMARTBRIDGES SMARTNIC	0x0003	smartNIC 2 PnP Ethernet
 
-/* Microchip Technology (formerly SMC) products */
+/* SMC products */
 product SMC 2102USB		0x0100	10Mbps Ethernet
 product SMC 2202USB		0x0200	10/100 Ethernet
 product SMC 2206USB		0x0201	EZ Connect USB Ethernet
 product SMC 2862WG		0xee13	EZ Connect Wireless Adapter
-product SMC2 2020HUB		0x2020	USB Hub
-product SMC2 2513HUB		0x2513	USB Hub
-product SMC2 2514HUB		0x2514	USB Hub
-product SMC2 2517HUB		0x2517	USB Hub
 product SMC3 2662WUSB		0xa002	2662W-AR Wireless
-product SMC2 LAN7800_ETH	0x7800	USB/Ethernet
-product SMC2 LAN7801_ETH	0x7801	USB/Ethernet
-product SMC2 LAN7850_ETH	0x7850	USB/Ethernet
-product SMC2 LAN9500_ETH	0x9500	USB/Ethernet
-product SMC2 LAN9505_ETH	0x9505	USB/Ethernet
-product SMC2 LAN9530_ETH	0x9530	USB/Ethernet
-product SMC2 LAN9730_ETH	0x9730	USB/Ethernet
-product SMC2 LAN9500_SAL10	0x9900	USB/Ethernet
-product SMC2 LAN9505_SAL10	0x9901	USB/Ethernet
-product SMC2 LAN9500A_SAL10	0x9902	USB/Ethernet
-product SMC2 LAN9505A_SAL10	0x9903	USB/Ethernet
-product SMC2 LAN9514_SAL10	0x9904	USB/Ethernet
-product SMC2 LAN9500A_HAL	0x9905	USB/Ethernet
-product SMC2 LAN9505A_HAL	0x9906	USB/Ethernet
-product SMC2 LAN9500_ETH_2	0x9907	USB/Ethernet
-product SMC2 LAN9500A_ETH_2	0x9908	USB/Ethernet
-product SMC2 LAN9514_ETH_2	0x9909	USB/Ethernet
-product SMC2 LAN9500A_ETH	0x9e00	USB/Ethernet
-product SMC2 LAN9505A_ETH	0x9e01	USB/Ethernet
-product SMC2 LAN89530_ETH	0x9e08	USB/Ethernet
-product SMC2 LAN9514_ETH	0xec00	USB/Ethernet
+
+/* Microchip Technology (formerly SMSC) products */
+product SMSC 2020HUB		0x2020	USB Hub
+product SMSC 2513HUB		0x2513	USB Hub
+product SMSC 2514HUB		0x2514	USB Hub
+product SMSC 2517HUB		0x2517	USB Hub
+product SMSC LAN7800_ETH	0x7800	USB/Ethernet
+product SMSC LAN7801_ETH	0x7801	USB/Ethernet
+product SMSC LAN7850_ETH	0x7850	USB/Ethernet
+product SMSC LAN9500_ETH	0x9500	USB/Ethernet
+product SMSC LAN9505_ETH	0x9505	USB/Ethernet
+product SMSC LAN9530_ETH	0x9530	USB/Ethernet
+product SMSC LAN9730_ETH	0x9730	USB/Ethernet
+product SMSC LAN9500_SAL10	0x9900	USB/Ethernet
+product SMSC LAN9505_SAL10	0x9901	USB/Ethernet
+product SMSC LAN9500A_SAL10	0x9902	USB/Ethernet
+product SMSC LAN9505A_SAL10	0x9903	USB/Ethernet
+product SMSC LAN9514_SAL10	0x9904	USB/Ethernet
+product SMSC LAN9500A_HAL	0x9905	USB/Ethernet
+product SMSC LAN9505A_HAL	0x9906	USB/Ethernet
+product SMSC LAN9500_ETH_2	0x9907	USB/Ethernet
+product SMSC LAN9500A_ETH_2	0x9908	USB/Ethernet
+product SMSC LAN9514_ETH_2	0x9909	USB/Ethernet
+product SMSC LAN9500A_ETH	0x9e00	USB/Ethernet
+product SMSC LAN9505A_ETH	0x9e01	USB/Ethernet
+product SMSC LAN89530_ETH	0x9e08	USB/Ethernet
+product SMSC LAN9514_ETH	0xec00	USB/Ethernet
 
 /* SOHOware products */
 product SOHOWARE NUB100		0x9100	10/100 USB Ethernet
@@ -4913,6 +4924,12 @@ product UBIQUAM UALL		0x3100	CDMA 1xRTT USB Modem (U-100/105/200/300/520)
 
 /* u-blox products */
 product UBLOX XPLR_M9		0x0501	M9 GNSS Explorer Kit
+product UBLOX LARA_L6_1		0x1341	LARA-L6
+product UBLOX LARA_L6_2		0x1342	LARA-L6
+product UBLOX LARA_L6_3		0x1343	LARA-L6
+product UBLOX LARA_L6_4		0x1349	LARA-L6
+product UBLOX LARA_L6_5		0x134A	LARA-L6
+product UBLOX LARA_L6_6		0x134B	LARA-L6
 
 /* Ultima products */
 product ULTIMA 1200UBPLUS	0x4002	1200 UB Plus scanner
@@ -5009,6 +5026,7 @@ product WCH2 CH9102SER		0x55d4	CH9102 USB Serial
 product WCH2 CH341SER_3		0x7522	CH341/CH340 USB-Serial Bridge
 product WCH2 CH341SER		0x7523	CH341/CH340 USB-Serial Bridge
 product WCH2 U2M		0x752d	CH345 USB2.0-MIDI
+product WCH2 WCHLINK		0x8010	WCH-Link Serial Bridge
 
 /* West Mountain Radio products */
 product WESTMOUNTAIN RIGBLASTER_ADVANTAGE	0x0003	RIGblaster Advantage

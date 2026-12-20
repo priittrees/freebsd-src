@@ -104,7 +104,8 @@ SDT_PROBE_DEFINE3(proc, , , signal__discard,
 
 static int	killpg1(struct thread *td, int sig, int pgid, int all,
 		    ksiginfo_t *ksi);
-static int	issignal(struct thread *td);
+#define	SIG_BOUNDARY	0x01	/* Handling a sig at the userspace boundary. */
+static int	issignal(struct thread *td, int flags);
 static void	reschedule_signals(struct proc *p, sigset_t block, int flags);
 static int	sigprop(int sig);
 static void	tdsigwakeup(struct thread *, int, sig_t, int);
@@ -264,7 +265,7 @@ static void
 ast_sig(struct thread *td, int tda)
 {
 	struct proc *p;
-	int old_boundary, sig;
+	int sig;
 	bool resched_sigs;
 
 	p = td->td_proc;
@@ -306,15 +307,12 @@ ast_sig(struct thread *td, int tda)
 	    !SIGISEMPTY(p->p_siglist)) {
 		sigfastblock_fetch(td);
 		PROC_LOCK(p);
-		old_boundary = ~TDB_BOUNDARY | (td->td_dbgflags & TDB_BOUNDARY);
-		td->td_dbgflags |= TDB_BOUNDARY;
 		mtx_lock(&p->p_sigacts->ps_mtx);
-		while ((sig = cursig(td)) != 0) {
+		while ((sig = cursig_ast(td)) != 0) {
 			KASSERT(sig >= 0, ("sig %d", sig));
 			postsig(sig);
 		}
 		mtx_unlock(&p->p_sigacts->ps_mtx);
-		td->td_dbgflags &= old_boundary;
 		PROC_UNLOCK(p);
 		resched_sigs = true;
 	} else {
@@ -706,13 +704,25 @@ sigqueue_delete_stopmask_proc(struct proc *p)
  * thread, 0 if none.  If there is a pending stop signal with default
  * action, the process stops in issignal().
  */
-int
-cursig(struct thread *td)
+static int
+_cursig(struct thread *td, int flags)
 {
 	PROC_LOCK_ASSERT(td->td_proc, MA_OWNED);
 	mtx_assert(&td->td_proc->p_sigacts->ps_mtx, MA_OWNED);
 	THREAD_LOCK_ASSERT(td, MA_NOTOWNED);
-	return (SIGPENDING(td) ? issignal(td) : 0);
+	return (SIGPENDING(td) ? issignal(td, flags) : 0);
+}
+
+int
+cursig(struct thread *td)
+{
+	return (_cursig(td, 0));
+}
+
+int
+cursig_ast(struct thread *td)
+{
+	return (_cursig(td, SIG_BOUNDARY));
 }
 
 /*
@@ -1028,14 +1038,12 @@ osigaction(struct thread *td, struct osigaction_args *uap)
 	return (error);
 }
 
-#if !defined(__i386__)
 /* Avoid replicating the same stub everywhere */
 int
 osigreturn(struct thread *td, struct osigreturn_args *uap)
 {
 	return (kern_nosys(td, 0));
 }
-#endif
 #endif /* COMPAT_43 */
 
 /*
@@ -1195,20 +1203,27 @@ struct sigprocmask_args {
 int
 sys_sigprocmask(struct thread *td, struct sigprocmask_args *uap)
 {
+	return (user_sigprocmask(td, uap->how, uap->set, uap->oset));
+}
+
+int
+user_sigprocmask(struct thread *td, int how, const sigset_t *uset,
+    sigset_t *uoset)
+{
 	sigset_t set, oset;
 	sigset_t *setp, *osetp;
 	int error;
 
-	setp = (uap->set != NULL) ? &set : NULL;
-	osetp = (uap->oset != NULL) ? &oset : NULL;
+	setp = (uset != NULL) ? &set : NULL;
+	osetp = (uoset != NULL) ? &oset : NULL;
 	if (setp) {
-		error = copyin(uap->set, setp, sizeof(set));
+		error = copyin(uset, setp, sizeof(set));
 		if (error)
 			return (error);
 	}
-	error = kern_sigprocmask(td, uap->how, setp, osetp, 0);
+	error = kern_sigprocmask(td, how, setp, osetp, 0);
 	if (osetp && !error) {
-		error = copyout(osetp, uap->oset, sizeof(oset));
+		error = copyout(osetp, uoset, sizeof(oset));
 	}
 	return (error);
 }
@@ -1236,11 +1251,17 @@ osigprocmask(struct thread *td, struct osigprocmask_args *uap)
 int
 sys_sigwait(struct thread *td, struct sigwait_args *uap)
 {
+	return (user_sigwait(td, uap->set, uap->sig));
+}
+
+int
+user_sigwait(struct thread *td, const sigset_t *uset, int *usig)
+{
 	ksiginfo_t ksi;
 	sigset_t set;
 	int error;
 
-	error = copyin(uap->set, &set, sizeof(set));
+	error = copyin(uset, &set, sizeof(set));
 	if (error) {
 		td->td_retval[0] = error;
 		return (0);
@@ -1261,13 +1282,27 @@ sys_sigwait(struct thread *td, struct sigwait_args *uap)
 		return (0);
 	}
 
-	error = copyout(&ksi.ksi_signo, uap->sig, sizeof(ksi.ksi_signo));
+	error = copyout(&ksi.ksi_signo, usig, sizeof(ksi.ksi_signo));
 	td->td_retval[0] = error;
 	return (0);
 }
 
+static int
+copyout_siginfo(const siginfo_t *si, void *info)
+{
+	return (copyout(si, info, sizeof(*si)));
+}
+
 int
 sys_sigtimedwait(struct thread *td, struct sigtimedwait_args *uap)
+{
+	return (user_sigtimedwait(td, uap->set, uap->info, uap->timeout,
+	    copyout_siginfo));
+}
+
+int
+user_sigtimedwait(struct thread *td, const sigset_t *uset, void *info,
+    const struct timespec *utimeout, copyout_siginfo_t *copyout_siginfop)
 {
 	struct timespec ts;
 	struct timespec *timeout;
@@ -1275,8 +1310,8 @@ sys_sigtimedwait(struct thread *td, struct sigtimedwait_args *uap)
 	ksiginfo_t ksi;
 	int error;
 
-	if (uap->timeout) {
-		error = copyin(uap->timeout, &ts, sizeof(ts));
+	if (utimeout) {
+		error = copyin(utimeout, &ts, sizeof(ts));
 		if (error)
 			return (error);
 
@@ -1284,7 +1319,7 @@ sys_sigtimedwait(struct thread *td, struct sigtimedwait_args *uap)
 	} else
 		timeout = NULL;
 
-	error = copyin(uap->set, &set, sizeof(set));
+	error = copyin(uset, &set, sizeof(set));
 	if (error)
 		return (error);
 
@@ -1292,8 +1327,8 @@ sys_sigtimedwait(struct thread *td, struct sigtimedwait_args *uap)
 	if (error)
 		return (error);
 
-	if (uap->info)
-		error = copyout(&ksi.ksi_info, uap->info, sizeof(siginfo_t));
+	if (info)
+		error = copyout_siginfop(&ksi.ksi_info, info);
 
 	if (error == 0)
 		td->td_retval[0] = ksi.ksi_signo;
@@ -1303,11 +1338,18 @@ sys_sigtimedwait(struct thread *td, struct sigtimedwait_args *uap)
 int
 sys_sigwaitinfo(struct thread *td, struct sigwaitinfo_args *uap)
 {
+	return (user_sigwaitinfo(td, uap->set, uap->info, copyout_siginfo));
+}
+
+int
+user_sigwaitinfo(struct thread *td, const sigset_t *uset, void *info,
+    copyout_siginfo_t *copyout_siginfop)
+{
 	ksiginfo_t ksi;
 	sigset_t set;
 	int error;
 
-	error = copyin(uap->set, &set, sizeof(set));
+	error = copyin(uset, &set, sizeof(set));
 	if (error)
 		return (error);
 
@@ -1315,8 +1357,8 @@ sys_sigwaitinfo(struct thread *td, struct sigwaitinfo_args *uap)
 	if (error)
 		return (error);
 
-	if (uap->info)
-		error = copyout(&ksi.ksi_info, uap->info, sizeof(siginfo_t));
+	if (info)
+		error = copyout_siginfop(&ksi.ksi_info, info);
 
 	if (error == 0)
 		td->td_retval[0] = ksi.ksi_signo;
@@ -1478,6 +1520,12 @@ struct sigpending_args {
 int
 sys_sigpending(struct thread *td, struct sigpending_args *uap)
 {
+	return (kern_sigpending(td, uap->set));
+}
+
+int
+kern_sigpending(struct thread *td, sigset_t *set)
+{
 	struct proc *p = td->td_proc;
 	sigset_t pending;
 
@@ -1485,7 +1533,7 @@ sys_sigpending(struct thread *td, struct sigpending_args *uap)
 	pending = p->p_sigqueue.sq_signals;
 	SIGSETOR(pending, td->td_sigqueue.sq_signals);
 	PROC_UNLOCK(p);
-	return (copyout(&pending, uap->set, sizeof(sigset_t)));
+	return (copyout(&pending, set, sizeof(sigset_t)));
 }
 
 #ifdef COMPAT_43	/* XXX - COMPAT_FBSD3 */
@@ -1600,10 +1648,16 @@ struct sigsuspend_args {
 int
 sys_sigsuspend(struct thread *td, struct sigsuspend_args *uap)
 {
+	return (user_sigsuspend(td, uap->sigmask));
+}
+
+int
+user_sigsuspend(struct thread *td, const sigset_t *sigmask)
+{
 	sigset_t mask;
 	int error;
 
-	error = copyin(uap->sigmask, &mask, sizeof(mask));
+	error = copyin(sigmask, &mask, sizeof(mask));
 	if (error)
 		return (error);
 	return (kern_sigsuspend(td, mask));
@@ -1642,7 +1696,7 @@ kern_sigsuspend(struct thread *td, sigset_t mask)
 		while (msleep(&p->p_sigacts, &p->p_mtx, PPAUSE | PCATCH,
 		    "sigsusp", 0) == 0)
 			/* void */;
-		thread_suspend_check(0);
+		thread_suspend_check(TSC_BOUNDARY);
 		mtx_lock(&p->p_sigacts->ps_mtx);
 		while ((sig = cursig(td)) != 0) {
 			KASSERT(sig >= 0, ("sig %d", sig));
@@ -2779,31 +2833,32 @@ static void
 ptrace_remotereq(struct thread *td, int flag)
 {
 	struct proc *p;
+	void *arg;
 
 	MPASS(td == curthread);
 	p = td->td_proc;
 	PROC_LOCK_ASSERT(p, MA_OWNED);
-	if ((td->td_dbgflags & flag) == 0)
-		return;
 	KASSERT((p->p_flag & P_STOPPED_TRACE) != 0, ("not stopped"));
 	KASSERT(td->td_remotereq != NULL, ("td_remotereq is NULL"));
 
+	arg = td->td_remotereq;
+	td->td_remotereq = NULL;
+
+	td->td_dbgflags |= TDB_INREMOTEREQ;
+	td->td_dbgflags &= ~flag;
 	PROC_UNLOCK(p);
 	switch (flag) {
 	case TDB_COREDUMPREQ:
-		ptrace_coredumpreq(td, p, td->td_remotereq);
+		ptrace_coredumpreq(td, p, arg);
 		break;
 	case TDB_SCREMOTEREQ:
-		ptrace_syscallreq(td, p, td->td_remotereq);
+		ptrace_syscallreq(td, p, arg);
 		break;
 	default:
-		__unreachable();
+		panic("unhandled request %#x", flag);
 	}
 	PROC_LOCK(p);
-
-	MPASS((td->td_dbgflags & flag) != 0);
-	td->td_dbgflags &= ~flag;
-	td->td_remotereq = NULL;
+	td->td_dbgflags &= ~TDB_INREMOTEREQ;
 	wakeup(p);
 }
 
@@ -2886,9 +2941,12 @@ sig_handle_first_stop(struct thread *td, struct proc *p, int sig)
  * debugger will be returned for handling. If si is NULL, this is some other
  * type of interesting event. The debugger may request a signal be delivered in
  * that case as well, however it will be deferred until it can be handled.
+ *
+ * If the SIG_BOUNDARY flag is set, then the debugger may invoke remote
+ * requests, otherwise this is disallowed.
  */
-int
-ptracestop(struct thread *td, int sig, ksiginfo_t *si)
+static int
+_ptracestop(struct thread *td, int sig, ksiginfo_t *si, int flags)
 {
 	struct proc *p = td->td_proc;
 	struct thread *td2;
@@ -2898,6 +2956,15 @@ ptracestop(struct thread *td, int sig, ksiginfo_t *si)
 	KASSERT(!(p->p_flag & P_WEXIT), ("Stopping exiting process"));
 	WITNESS_WARN(WARN_GIANTOK | WARN_SLEEPOK,
 	    &p->p_mtx.lock_object, "Stopping for traced signal");
+
+	/*
+	 * Don't report signals if we're in the middle of executing a debugger
+	 * request: that request might involve switching out portions of a
+	 * process, e.g., for execve, and handling that correctly in all cases
+	 * is too tricky.
+	 */
+	if ((td->td_dbgflags & TDB_INREMOTEREQ) != 0)
+		return (0);
 
 	td->td_xsig = sig;
 
@@ -2947,16 +3014,15 @@ ptracestop(struct thread *td, int sig, ksiginfo_t *si)
 			}
 stopme:
 			td->td_dbgflags |= TDB_SSWITCH;
+			if ((flags & SIG_BOUNDARY) != 0)
+				td->td_dbgflags |= TDB_BOUNDARY;
 			thread_suspend_switch(td, p);
-			td->td_dbgflags &= ~TDB_SSWITCH;
-			if ((td->td_dbgflags & (TDB_COREDUMPREQ |
-			    TDB_SCREMOTEREQ)) != 0) {
-				MPASS((td->td_dbgflags & (TDB_COREDUMPREQ |
-				    TDB_SCREMOTEREQ)) !=
-				    (TDB_COREDUMPREQ | TDB_SCREMOTEREQ));
+			td->td_dbgflags &= ~(TDB_SSWITCH | TDB_BOUNDARY);
+
+			if ((td->td_dbgflags & TDB_REMOTEREQ) != 0) {
 				PROC_SUNLOCK(p);
-				ptrace_remotereq(td, td->td_dbgflags &
-				    (TDB_COREDUMPREQ | TDB_SCREMOTEREQ));
+				ptrace_remotereq(td,
+				    td->td_dbgflags & TDB_REMOTEREQ);
 				PROC_SLOCK(p);
 				goto stopme;
 			}
@@ -2993,6 +3059,18 @@ stopme:
 	}
 
 	return (td->td_xsig);
+}
+
+int
+ptracestop(struct thread *td, int sig, ksiginfo_t *si)
+{
+	return (_ptracestop(td, sig, si, 0));
+}
+
+int
+ptracestop_boundary(struct thread *td, int sig, ksiginfo_t *si)
+{
+	return (_ptracestop(td, sig, si, SIG_BOUNDARY));
 }
 
 static void
@@ -3161,7 +3239,7 @@ enum sigstatus {
  *                permitted in the current context
  */
 static enum sigstatus
-sigprocess(struct thread *td, int sig)
+sigprocess(struct thread *td, int sig, int flags)
 {
 	struct proc *p;
 	struct sigacts *ps;
@@ -3213,7 +3291,12 @@ sigprocess(struct thread *td, int sig)
 		td->td_si = ksi.ksi_info;
 
 		mtx_unlock(&ps->ps_mtx);
-		sig = ptracestop(td, sig, &ksi);
+		sig = _ptracestop(td, sig, &ksi, flags);
+
+		/*
+		 * Signal actions may have been updated by execve, reload.
+		 */
+		ps = p->p_sigacts;
 		mtx_lock(&ps->ps_mtx);
 
 		td->td_si.si_signo = 0;
@@ -3343,7 +3426,7 @@ sigprocess(struct thread *td, int sig)
  *		postsig(sig);
  */
 static int
-issignal(struct thread *td)
+issignal(struct thread *td, int flags)
 {
 	struct proc *p;
 	sigset_t sigpending;
@@ -3351,6 +3434,13 @@ issignal(struct thread *td)
 
 	p = td->td_proc;
 	PROC_LOCK_ASSERT(p, MA_OWNED);
+
+	/*
+	 * Don't consume signals if we're handling a remote request, the
+	 * debugger will see them once the request is finished.
+	 */
+	if ((td->td_dbgflags & TDB_INREMOTEREQ) != 0)
+		return (0);
 
 	for (;;) {
 		sigpending = td->td_sigqueue.sq_signals;
@@ -3396,7 +3486,7 @@ issignal(struct thread *td)
 		}
 
 		SIG_FOREACH(sig, &sigpending) {
-			switch (sigprocess(td, sig)) {
+			switch (sigprocess(td, sig, flags)) {
 			case SIGSTATUS_HANDLE:
 				return (sig);
 			case SIGSTATUS_HANDLED:
@@ -3511,7 +3601,7 @@ postsig(int sig)
 }
 
 int
-sig_ast_checksusp(struct thread *td)
+sig_ast_checksusp(struct thread *td, int how)
 {
 	struct proc *p __diagused;
 	int ret;
@@ -3522,7 +3612,7 @@ sig_ast_checksusp(struct thread *td)
 	if (!td_ast_pending(td, TDA_SUSPEND))
 		return (0);
 
-	ret = thread_suspend_check(1);
+	ret = thread_suspend_check(how);
 	MPASS(ret == 0 || ret == EINTR || ret == ERESTART);
 	return (ret);
 }
@@ -3589,7 +3679,7 @@ sig_intr(void)
 	p = td->td_proc;
 
 	PROC_LOCK(p);
-	ret = sig_ast_checksusp(td);
+	ret = sig_ast_checksusp(td, TSC_NOSUSPEND);
 	if (ret == 0)
 		ret = sig_ast_needsigchk(td);
 	PROC_UNLOCK(p);
@@ -3974,24 +4064,30 @@ sigfastblock_resched(struct thread *td, bool resched)
 int
 sys_sigfastblock(struct thread *td, struct sigfastblock_args *uap)
 {
+	return (kern_sigfastblock(td, uap->cmd, uap->ptr));
+}
+
+int
+kern_sigfastblock(struct thread *td, int cmd, uint32_t *ptr)
+{
 	struct proc *p;
 	int error, res;
 	uint32_t oldval;
 
 	error = 0;
 	p = td->td_proc;
-	switch (uap->cmd) {
+	switch (cmd) {
 	case SIGFASTBLOCK_SETPTR:
 		if ((td->td_pflags & TDP_SIGFASTBLOCK) != 0) {
 			error = EBUSY;
 			break;
 		}
-		if (((uintptr_t)(uap->ptr) & (sizeof(uint32_t) - 1)) != 0) {
+		if (((uintptr_t)(ptr) & (sizeof(uint32_t) - 1)) != 0) {
 			error = EINVAL;
 			break;
 		}
 		td->td_pflags |= TDP_SIGFASTBLOCK;
-		td->td_sigblock_ptr = uap->ptr;
+		td->td_sigblock_ptr = ptr;
 		break;
 
 	case SIGFASTBLOCK_UNBLOCK:

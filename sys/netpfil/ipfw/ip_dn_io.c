@@ -159,16 +159,16 @@ static SYSCTL_NODE(_net_inet_ip, OID_AUTO, dummynet,
 /* parameters */
 
 SYSCTL_PROC(_net_inet_ip_dummynet, OID_AUTO, hash_size,
-    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_NEEDGIANT,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_VNET | CTLFLAG_NEEDGIANT,
     0, 0, sysctl_hash_size, "I",
     "Default hash table size");
 
 SYSCTL_PROC(_net_inet_ip_dummynet, OID_AUTO, pipe_slot_limit,
-    CTLTYPE_LONG | CTLFLAG_RW | CTLFLAG_NEEDGIANT,
+    CTLTYPE_LONG | CTLFLAG_RW | CTLFLAG_VNET | CTLFLAG_NEEDGIANT,
     0, 1, sysctl_limits, "L",
     "Upper limit in slots for pipe queue.");
 SYSCTL_PROC(_net_inet_ip_dummynet, OID_AUTO, pipe_byte_limit,
-    CTLTYPE_LONG | CTLFLAG_RW | CTLFLAG_NEEDGIANT,
+    CTLTYPE_LONG | CTLFLAG_RW | CTLFLAG_VNET | CTLFLAG_NEEDGIANT,
     0, 0, sysctl_limits, "L",
     "Upper limit in bytes for pipe queue.");
 SYSCTL_INT(_net_inet_ip_dummynet, OID_AUTO, io_fast,
@@ -256,34 +256,6 @@ dn_tag_get(struct mbuf *m)
 static inline void
 mq_append(struct mq *q, struct mbuf *m)
 {
-#ifdef USERSPACE
-	// buffers from netmap need to be copied
-	// XXX note that the routine is not expected to fail
-	ND("append %p to %p", m, q);
-	if (m->m_flags & M_STACK) {
-		struct mbuf *m_new;
-		void *p;
-		int l, ofs;
-
-		ofs = m->m_data - m->__m_extbuf;
-		// XXX allocate
-		MGETHDR(m_new, M_NOWAIT, MT_DATA);
-		ND("*** WARNING, volatile buf %p ext %p %d dofs %d m_new %p",
-			m, m->__m_extbuf, m->__m_extlen, ofs, m_new);
-		p = m_new->__m_extbuf;	/* new pointer */
-		l = m_new->__m_extlen;	/* new len */
-		if (l <= m->__m_extlen) {
-			panic("extlen too large");
-		}
-
-		*m_new = *m;	// copy
-		m_new->m_flags &= ~M_STACK;
-		m_new->__m_extbuf = p; // point to new buffer
-		_pkt_copy(m->__m_extbuf, p, m->__m_extlen);
-		m_new->m_data = p + ofs;
-		m = m_new;
-	}
-#endif /* USERSPACE */
 	if (q->head == NULL)
 		q->head = m;
 	else
@@ -841,8 +813,7 @@ dummynet_send(struct mbuf *m)
 			 * contiguous in the first mbuf header.
 			 * Insure this is true.
 			 */
-			if (m->m_len < ETHER_HDR_LEN &&
-			    (m = m_pullup(m, ETHER_HDR_LEN)) == NULL) {
+			if ((m = m_pullup(m, ETHER_HDR_LEN)) == NULL) {
 				printf("dummynet/ether: pullup failed, "
 				    "dropping packet\n");
 				break;

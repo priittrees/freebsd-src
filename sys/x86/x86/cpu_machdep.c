@@ -47,9 +47,6 @@
 #include "opt_kstack_pages.h"
 #include "opt_maxmem.h"
 #include "opt_platform.h"
-#ifdef __i386__
-#include "opt_apic.h"
-#endif
 
 #include <sys/param.h>
 #include <sys/proc.h>
@@ -74,18 +71,15 @@
 #include <machine/cpu.h>
 #include <machine/cpufunc.h>
 #include <machine/cputypes.h>
-#include <machine/specialreg.h>
+#include <machine/ifunc.h>
 #include <machine/md_var.h>
+#include <machine/specialreg.h>
 #include <machine/trap.h>
 #include <machine/tss.h>
 #ifdef SMP
 #include <machine/smp.h>
 #endif
-#ifdef CPU_ELAN
-#include <machine/elan_mmcr.h>
-#endif
 #include <x86/acpica_machdep.h>
-#include <x86/ifunc.h>
 
 #include <vm/vm.h>
 #include <vm/vm_extern.h>
@@ -429,10 +423,6 @@ cpu_est_clockrate(int cpu_id, uint64_t *rate)
 
 	if (pcpu_find(cpu_id) == NULL || rate == NULL)
 		return (EINVAL);
-#ifdef __i386__
-	if ((cpu_feature & CPUID_TSC) == 0)
-		return (EOPNOTSUPP);
-#endif
 
 	/*
 	 * If TSC is P-state invariant and APERF/MPERF MSRs do not exist,
@@ -505,18 +495,7 @@ cpu_reset_real(void)
 	int b;
 
 	disable_intr();
-#ifdef CPU_ELAN
-	if (elan_mmcr != NULL)
-		elan_mmcr->RESCFG = 1;
-#endif
-#ifdef __i386__
-	if (cpu == CPU_GEODE1100) {
-		/* Attempt Geode's own reset */
-		outl(0xcf8, 0x80009044ul);
-		outl(0xcfc, 0xf);
-	}
-#endif
-#if !defined(BROKEN_KEYBOARD_RESET)
+
 	/*
 	 * Attempt to do a CPU reset via the keyboard controller,
 	 * do not turn off GateA20, as any machine that fails
@@ -524,7 +503,6 @@ cpu_reset_real(void)
 	 */
 	outb(IO_KBD + 4, 0xFE);
 	DELAY(500000);	/* wait 0.5 sec to see if that did it */
-#endif
 
 	/*
 	 * Attempt to force a reset via the Reset Control register at
@@ -1073,6 +1051,60 @@ nmi_remove_handler(int (*handler)(struct trapframe *))
 	    __func__, handler);
 }
 
+/*
+ * A cpuctl(4) write to an IBS control MSR can clear the valid bit of a
+ * sample whose NMI is already raised, so no handler claims that NMI.
+ * Claim one such NMI per write if it arrives during the write or within
+ * IBS_CTL_WRITE_WINDOW_US after it; on Zen 4 it arrives within 2us.
+ */
+#define	IBS_CTL_WRITE_WINDOW_US	20
+
+#define	IBS_CTL_WRITE_IDLE	0
+#define	IBS_CTL_WRITE_BUSY	1
+#define	IBS_CTL_WRITE_DONE	2
+
+DPCPU_DEFINE_STATIC(u_int, ibs_ctl_write_state);
+DPCPU_DEFINE_STATIC(uint64_t, ibs_ctl_write_deadline);
+
+static u_long ibs_ctl_write_nmis;
+SYSCTL_ULONG(_machdep, OID_AUTO, ibs_ctl_write_nmis, CTLFLAG_RD,
+    &ibs_ctl_write_nmis, 0,
+    "NMIs claimed after an IBS control MSR write through cpuctl(4)");
+
+void
+x86_ibs_ctl_write_begin(void)
+{
+	MPASS(curthread->td_critnest > 0);
+	DPCPU_SET(ibs_ctl_write_state, IBS_CTL_WRITE_BUSY);
+}
+
+void
+x86_ibs_ctl_write_end(void)
+{
+	MPASS(curthread->td_critnest > 0);
+	DPCPU_SET(ibs_ctl_write_deadline, rdtsc() +
+	    tsc_freq / (1000000 / IBS_CTL_WRITE_WINDOW_US));
+	/* An NMI taken during the write may have used the claim already. */
+	atomic_cmpset_int(DPCPU_PTR(ibs_ctl_write_state), IBS_CTL_WRITE_BUSY,
+	    IBS_CTL_WRITE_DONE);
+}
+
+static bool
+x86_ibs_ctl_write_nmi(void)
+{
+	u_int state;
+
+	state = DPCPU_GET(ibs_ctl_write_state);
+	if (state == IBS_CTL_WRITE_IDLE)
+		return (false);
+	DPCPU_SET(ibs_ctl_write_state, IBS_CTL_WRITE_IDLE);
+	if (state == IBS_CTL_WRITE_DONE &&
+	    rdtsc() > DPCPU_GET(ibs_ctl_write_deadline))
+		return (false);
+	atomic_add_long(&ibs_ctl_write_nmis, 1);
+	return (true);
+}
+
 void
 nmi_handle_intr(struct trapframe *frame)
 {
@@ -1104,6 +1136,8 @@ nmi_handle_intr(struct trapframe *frame)
 		    (uintptr_t *)&hp->next);
 	}
 	if (handled)
+		return;
+	if (x86_ibs_ctl_write_nmi())
 		return;
 #ifdef SMP
 	if (nmi_is_broadcast) {

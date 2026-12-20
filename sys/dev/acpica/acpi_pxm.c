@@ -44,10 +44,6 @@
 #include <vm/vm_page.h>
 #include <vm/vm_phys.h>
 
-#include <contrib/dev/acpica/include/acpi.h>
-#include <contrib/dev/acpica/include/aclocal.h>
-#include <contrib/dev/acpica/include/actables.h>
-
 #include <machine/md_var.h>
 
 #include <dev/acpica/acpivar.h>
@@ -370,6 +366,7 @@ srat_parse_entry(ACPI_SUBTABLE_HEADER *entry, void *arg)
 				return;
 			}
 			slot = i;
+			break;
 		}
 		for (i = num_mem; i > slot; i--)
 			mem_info[i] = mem_info[i - 1];

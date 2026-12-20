@@ -20,6 +20,8 @@
 #ifndef RTL8192CU_H
 #define RTL8192CU_H
 
+#include <dev/rtwn/if_rtwnreg.h>
+
 #include <dev/rtwn/rtl8192c/r92c.h>
 
 /*
@@ -39,6 +41,7 @@ void	r92cu_init_intr(struct rtwn_softc *);
 void	r92cu_init_tx_agg(struct rtwn_softc *);
 void	r92cu_init_rx_agg(struct rtwn_softc *);
 void	r92cu_post_init(struct rtwn_softc *);
+int	r92cu_set_qmap(struct rtwn_softc *);
 
 /* r92cu_led.c */
 void	r92cu_set_led(struct rtwn_softc *, int, int);
@@ -48,5 +51,7 @@ int	r92cu_align_rx(int, int);
 
 /* r92cu_tx.c */
 void	r92cu_dump_tx_desc(struct rtwn_softc *, const void *);
+void	r92cu_set_tx_desc_own(struct rtwn_tx_desc_common *);
+void	r92cu_tx_checksum(struct rtwn_tx_desc_common *);
 
 #endif	/* RTL8192CU_H */

@@ -7,10 +7,6 @@
 /* Define to 1 to disable ZFS channel program support */
 /* #undef DISABLE_ZCP */
 
-/* Define to 1 if translation of program messages to the user's native
-   language is requested. */
-/* #undef ENABLE_NLS */
-
 /* __assign_str() has one arg */
 /* #undef HAVE_1ARG_ASSIGN_STR */
 
@@ -92,6 +88,9 @@
 /* bio_set_op_attrs is available */
 /* #undef HAVE_BIO_SET_OP_ATTRS */
 
+/* bdget_disk() and bd_mutex are available */
+/* #undef HAVE_BLKDEV_BD_MUTEX */
+
 /* blkdev_get_by_path() exists and takes 4 args */
 /* #undef HAVE_BLKDEV_GET_BY_PATH_4ARG */
 
@@ -121,6 +120,9 @@
 
 /* struct queue_limits has a features field */
 /* #undef HAVE_BLKDEV_QUEUE_LIMITS_FEATURES */
+
+/* struct queue_limits has max_hw_wzeroes_unmap_sectors */
+/* #undef HAVE_BLKDEV_QUEUE_LIMITS_WZEROES_UNMAP */
 
 /* blkdev_reread_part() exists */
 /* #undef HAVE_BLKDEV_REREAD_PART */
@@ -183,13 +185,8 @@
 /* Define if revalidate_disk() in block_device_operations */
 /* #undef HAVE_BLOCK_DEVICE_OPERATIONS_REVALIDATE_DISK */
 
-/* Define to 1 if you have the Mac OS X function
-   CFLocaleCopyPreferredLanguages in the CoreFoundation framework. */
-/* #undef HAVE_CFLOCALECOPYPREFERREDLANGUAGES */
-
-/* Define to 1 if you have the Mac OS X function CFPreferencesCopyAppValue in
-   the CoreFoundation framework. */
-/* #undef HAVE_CFPREFERENCESCOPYAPPVALUE */
+/* bvec_iter has bi_offset */
+/* #undef HAVE_BVEC_ITER_OFFSET */
 
 /* check_disk_change() exists */
 /* #undef HAVE_CHECK_DISK_CHANGE */
@@ -199,10 +196,6 @@
 
 /* cpu_has_feature() is GPL-only */
 /* #undef HAVE_CPU_HAS_FEATURE_GPL_ONLY */
-
-/* Define if the GNU dcgettext() function is already present or preinstalled.
-   */
-/* #undef HAVE_DCGETTEXT */
 
 /* DECLARE_EVENT_CLASS() is available */
 /* #undef HAVE_DECLARE_EVENT_CLASS */
@@ -288,9 +281,6 @@
 /* GENHD_FL_NO_PART flag is available */
 /* #undef HAVE_GENHD_FL_NO_PART */
 
-/* Define if the GNU gettext() function is already present or preinstalled. */
-/* #undef HAVE_GETTEXT */
-
 /* Define to 1 if you have the 'gettid' function. */
 /* #undef HAVE_GETTID */
 
@@ -306,11 +296,11 @@
 /* iattr->ia_vfsuid and iattr->ia_vfsgid exist */
 /* #undef HAVE_IATTR_VFSID */
 
-/* Define if you have the iconv() function and it works. */
-#define HAVE_ICONV 1
-
 /* id mapping mechanism is mnt_idmap */
 /* #undef HAVE_IDMAP_MNTIDMAP */
+
+/* id mapping mechanism is const mnt_idmap */
+/* #undef HAVE_IDMAP_MNTIDMAP_CONST */
 
 /* mnt_idmap does not have user_namespace */
 /* #undef HAVE_IDMAP_NO_USERNS */
@@ -393,6 +383,9 @@
 /* Define if kernel toolchain supports AVX512VL */
 /* #undef HAVE_KERNEL_AVX512VL */
 
+/* kernel crypto API is available */
+/* #undef HAVE_KERNEL_CRYPTO */
+
 /* kernel has kernel_fpu_* functions */
 /* #undef HAVE_KERNEL_FPU */
 
@@ -416,6 +409,9 @@
 
 /* kernel has kernel_neon_* functions */
 /* #undef HAVE_KERNEL_NEON */
+
+/* kernel_neon_* take a user_fpsimd_state */
+/* #undef HAVE_KERNEL_NEON_STATE */
 
 /* kernel does stack verification */
 /* #undef HAVE_KERNEL_OBJTOOL */
@@ -486,12 +482,6 @@
 /* building against unsupported kernel version */
 /* #undef HAVE_LINUX_EXPERIMENTAL */
 
-/* makedev() is declared in sys/mkdev.h */
-/* #undef HAVE_MAKEDEV_IN_MKDEV */
-
-/* makedev() is declared in sys/sysmacros.h */
-/* #undef HAVE_MAKEDEV_IN_SYSMACROS */
-
 /* Noting that make_request_fn() returns blk_qc_t */
 /* #undef HAVE_MAKE_REQUEST_FN_RET_QC */
 
@@ -507,11 +497,17 @@
 /* PG_error flag is available */
 /* #undef HAVE_MM_PAGE_FLAG_ERROR */
 
+/* PG_private flag is available */
+/* #undef HAVE_MM_PAGE_FLAG_PRIVATE */
+
 /* page_mapping() is available */
 /* #undef HAVE_MM_PAGE_MAPPING */
 
 /* page_size() is available */
 /* #undef HAVE_MM_PAGE_SIZE */
+
+/* PageWriteback() exists */
+/* #undef HAVE_MM_PAGE_WRITEBACK */
 
 /* mount_setattr() and struct mount_attr are available */
 /* #undef HAVE_MOUNT_SETATTR */
@@ -558,6 +554,9 @@
 /* qat is enabled and existed */
 /* #undef HAVE_QAT */
 
+/* super_block has s_qcop with qc_dqblk */
+/* #undef HAVE_QUOTACTL_OPS */
+
 /* struct reclaim_state has reclaimed */
 /* #undef HAVE_RECLAIM_STATE_RECLAIMED */
 
@@ -575,6 +574,9 @@
 
 /* revalidate_disk_size() is available */
 /* #undef HAVE_REVALIDATE_DISK_SIZE */
+
+/* rq_for_each_bvec() is available */
+/* #undef HAVE_RQ_FOR_EACH_BVEC */
 
 /* Define to 1 if you have the <security/pam_modules.h> header file. */
 #define HAVE_SECURITY_PAM_MODULES_H 1
@@ -633,6 +635,9 @@
 /* submit_bio is member of struct block_device_operations */
 /* #undef HAVE_SUBMIT_BIO_IN_BLOCK_DEVICE_OPERATIONS */
 
+/* super_block has s_quota_types */
+/* #undef HAVE_SUPER_BLOCK_S_QUOTA_TYPES */
+
 /* have super_block s_shrink */
 /* #undef HAVE_SUPER_BLOCK_S_SHRINK */
 
@@ -641,6 +646,9 @@
 
 /* have super_block s_wb_err */
 /* #undef HAVE_SUPER_BLOCK_S_WB_ERR */
+
+/* Define if super_set_uuid() is available */
+/* #undef HAVE_SUPER_SET_UUID */
 
 /* sync_blockdev() is declared in include/blkdev.h */
 /* #undef HAVE_SYNC_BLOCKDEV */
@@ -691,7 +699,7 @@
 /* Define if host toolchain supports SHA512EXT */
 #define HAVE_TOOLCHAIN_SHA512EXT 1
 
-#if defined(__amd64__) || defined(__i386__)
+#ifdef __amd64__
 /* Define if host toolchain supports SSE2 */
 #define HAVE_TOOLCHAIN_SSE2 1
 
@@ -700,9 +708,7 @@
 
 /* Define if host toolchain supports SSSE3 */
 #define HAVE_TOOLCHAIN_SSSE3 1
-#endif
 
-#ifdef __amd64__
 /* Define if host toolchain supports VAES */
 #define HAVE_TOOLCHAIN_VAES 1
 
@@ -728,11 +734,23 @@
 /* Define to 1 if you have the 'udev_device_get_is_initialized' function. */
 /* #undef HAVE_UDEV_DEVICE_GET_IS_INITIALIZED */
 
+/* Define to 1 if you have the 'udev_queue_get_udev_is_active' function. */
+/* #undef HAVE_UDEV_QUEUE_GET_UDEV_IS_ACTIVE */
+
+/* Define to 1 if you have the 'udev_queue_new' function. */
+/* #undef HAVE_UDEV_QUEUE_NEW */
+
+/* Define to 1 if you have the 'udev_queue_unref' function. */
+/* #undef HAVE_UDEV_QUEUE_UNREF */
+
 /* kernel has __kernel_fpu_* functions */
 /* #undef HAVE_UNDERSCORE_KERNEL_FPU */
 
 /* Define to 1 if you have the <unistd.h> header file. */
 #define HAVE_UNISTD_H 1
+
+/* Define to 1 if you have the <valgrind/valgrind.h> header file. */
+/* #undef HAVE_VALGRIND_VALGRIND_H */
 
 /* fops->clone_file_range() is available */
 /* #undef HAVE_VFS_CLONE_FILE_RANGE */
@@ -864,7 +882,7 @@
 /* #undef ZFS_DEVICE_MINOR */
 
 /* Define the project alias string. */
-#define ZFS_META_ALIAS "zfs-2.4.99-1069-FreeBSD.g02b5baf13"
+#define ZFS_META_ALIAS "zfs-2.4.99-1777-FreeBSD.g17d376863"
 
 /* Define the project author. */
 #define ZFS_META_AUTHOR "OpenZFS"
@@ -873,7 +891,7 @@
 /* #undef ZFS_META_DATA */
 
 /* Define the maximum compatible kernel version. */
-#define ZFS_META_KVER_MAX "7.2"
+#define ZFS_META_KVER_MAX "7.3"
 
 /* Define the minimum compatible kernel version. */
 #define ZFS_META_KVER_MIN "4.18"
@@ -894,7 +912,7 @@
 #define ZFS_META_NAME "zfs"
 
 /* Define the project release. */
-#define ZFS_META_RELEASE "1069-FreeBSD.g02b5baf13"
+#define ZFS_META_RELEASE "1777-FreeBSD.g17d376863"
 
 /* Define the project version. */
 #define ZFS_META_VERSION "2.4.99"

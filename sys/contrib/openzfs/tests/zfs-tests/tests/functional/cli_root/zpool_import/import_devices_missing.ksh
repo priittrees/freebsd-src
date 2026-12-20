@@ -43,7 +43,6 @@ function custom_cleanup
 	log_must set_spa_load_verify_metadata 1
 	log_must set_spa_load_verify_data 1
 	log_must set_zfs_max_missing_tvds 0
-	log_must rm -rf $BACKUP_DEVICE_DIR
 	# Highly damaged pools may fail to be destroyed, so we export them.
 	poolexists $TESTPOOL1 && log_must zpool export $TESTPOOL1
 	cleanup
@@ -86,7 +85,7 @@ function test_devices_missing
 	    "get suspended."
 	verify_data_hashsums $MD5FILE >/dev/null 2>&1
 
-	log_must_busy zpool export $TESTPOOL1
+	log_must zpool export $TESTPOOL1
 
 	typeset newpaths=$(echo "$missingvdevs" | \
 		sed "s:$DEVICE_DIR:$BACKUP_DEVICE_DIR:g")

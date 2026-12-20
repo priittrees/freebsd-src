@@ -52,8 +52,6 @@
 #include <vm/vm_page.h>
 #include <vm/vm_pageout.h>
 #include <vm/vm_pager.h>
-#include <contrib/dev/acpica/include/acpi.h>
-#include <contrib/dev/acpica/include/accommon.h>
 #include <dev/acpica/acpivar.h>
 #include <dev/pci/pcireg.h>
 #include <dev/pci/pcivar.h>
@@ -484,6 +482,8 @@ amdiommu_attach(device_t dev)
 	error = pci_find_cap(dev, PCIY_SECDEV, &sc->seccap_reg);
 	if (error != 0 || sc->seccap_reg == 0)
 		return (ENXIO);
+	sc->cap_hdr = pci_read_config(dev, sc->seccap_reg +
+	    PCIR_AMDIOMMU_CAP_HEADER, 4);
 
 	base_low = pci_read_config(dev, sc->seccap_reg +
 	    PCIR_AMDIOMMU_BASE_LOW, 4);

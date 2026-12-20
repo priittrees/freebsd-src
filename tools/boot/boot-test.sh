@@ -20,7 +20,9 @@
 #   -a ARCH	Architecture to test; repeat -a to test several
 #		(default: host arch)
 #		Supported: amd64, aarch64, armv7, riscv64, powerpc, powerpc64,
-#		powerpc64le
+#		powerpc64le, loongarch64
+#		(loongarch64 is disabled/excluded from -A until the LoongArch
+#		port lands in-tree; usable directly via -a once it has)
 #   -A		Test every supported architecture
 #   -b		Skip build/install phase (reuse existing tree)
 #   -B		Skip build/install and image creation (reuse existing images)
@@ -49,6 +51,7 @@ pkg_for() {
     *ipxe*)		echo sysutils/ipxe ;;
     *syslinux*|*memdisk*) echo sysutils/syslinux ;;
     *edk2*)		echo emulators/qemu ;;	# edk2-*.fd ship with qemu
+    python3)		echo lang/python3 ;;
     *)			echo "" ;;		# makefs/mkimg etc. = base
     esac
 }
@@ -81,6 +84,9 @@ have_file() {
 # --------------------------------------------------------------------------
 
 # Test whether the current arch declares a capability, e.g. "has efi".
+# "no_release" is special: it means the arch has never had a FreeBSD
+# release, so there's no ISO to pull a minimal userland from -- see
+# install_minimal_userland_world().
 has() {
     case " ${ARCH_CAPS} " in
 	*" $1 "*) return 0 ;;
@@ -138,9 +144,9 @@ TIMEOUT_OVERRIDE=""	# from -T; else each arch's param timeout
 ARCHES=""		# from -a (repeatable) / -A; defaults to $(uname -p)
 ALL=false
 
-# State shared by tap(4)/dnsmasq netboot networking (see netboot_network_setup /
-# netboot_helper below). Key off user's ID to allow multiple people to
-# run the script at the same time.
+# State shared by tap(4)/dnsmasq netboot networking. While state files are
+# separate per UID, vmnet and subnets numbers are not, so only 1 user at a time
+# can test.
 NETBOOT_STATE_DIR=${TMPDIR:-/tmp}/boot-test-net.${SUDO_UID:-$(id -u)}
 
 # --netboot-helper/--netboot-teardown are internal entry points used to run
@@ -197,6 +203,10 @@ fi
 
 # The smallest FAT32 filesystem is 33292 KB
 espsize=33292
+
+# GPT attribute bit that marks the partition to boot, from
+# sys/sys/disk/gpt.h (GPT_ENT_ATTR_BOOTME).  Used for the A/B test.
+GPT_ATTR_BOOTME=59
 
 # Linux kernel version for linuxboot tests
 LINUX_VERSION=6.18.2
@@ -263,7 +273,7 @@ qemu_netboot() {
     netif=$1
     fw=""
     [ "$2" = efi ] && fw="$(qemu_efi_firmware)"
-    qemu_base "${fw} -netdev tap,id=net0,ifname=${netif},script=no,downscript=no -device $(param netboot_nic),netdev=net0 -boot n"
+    qemu_base "${fw} -netdev tap,id=net0,ifname=${netif},script=no,downscript=no -device $(param netboot_nic),netdev=net0,mac=__NETBOOT_MAC__ -boot n"
 }
 
 # RAM-disk netboot (x86 EFI).  Boots iPXE from -hda (edk2's own PXE is disabled
@@ -277,14 +287,38 @@ qemu_netboot() {
 # we don't use the ipxe USB path we use here. We use that because Tianocore
 # expects http/https booting when the obvious '-boot n' sort of things
 # are used.
+#
+# -device virtio-rng-pci: EDK II's network stack has required an RNG
+# device since CVE-2023-45237.
 qemu_netboot_ramdisk() {
     netif=$1
     echo "$(param qemu_bin) -M q35 -cpu max -m 2g \
 	-drive if=pflash,format=raw,readonly=on,file=$(param efi_firmware) \
 	-drive if=pflash,format=raw,file=${OUTDIR}/netboot-vars.fd \
 	-hda ${OUTDIR}/netboot-ipxe.img \
-	-device virtio-net,netdev=net0 \
+	-device virtio-net,netdev=net0,mac=__NETBOOT_MAC__ \
 	-netdev tap,id=net0,ifname=${netif},script=no,downscript=no \
+	-device virtio-rng-pci \
+	-fw_cfg name=opt/org.tianocore/IPv4PXESupport,string=no \
+	-fw_cfg name=opt/org.tianocore/IPv6PXESupport,string=no \
+	-nographic -monitor none -serial stdio"
+}
+
+# Like qemu_netboot_ramdisk, but with a private decoy NIC on a network
+# nothing answers DHCP on, wired up as net0, ahead of the real,
+# served NIC ($1) as net1.  Reproduces a box where the NIC that answers DHCP
+# isn't the one the firmware enumerates first (see netboot-initmd-2nic).
+qemu_netboot_ramdisk_2nic() {
+    netif=$1
+    echo "$(param qemu_bin) -M q35 -cpu max -m 2g \
+	-drive if=pflash,format=raw,readonly=on,file=$(param efi_firmware) \
+	-drive if=pflash,format=raw,file=${OUTDIR}/netboot-vars.fd \
+	-hda ${OUTDIR}/netboot-ipxe.img \
+	-device virtio-net,netdev=net0,mac=52:54:00:de:c0:00 \
+	-netdev tap,id=net0,ifname=__NETBOOT_DECOY__,script=no,downscript=no \
+	-device virtio-net,netdev=net1,mac=__NETBOOT_MAC__ \
+	-netdev tap,id=net1,ifname=${netif},script=no,downscript=no \
+	-device virtio-rng-pci \
 	-fw_cfg name=opt/org.tianocore/IPv4PXESupport,string=no \
 	-fw_cfg name=opt/org.tianocore/IPv6PXESupport,string=no \
 	-nographic -monitor none -serial stdio"
@@ -308,39 +342,81 @@ find_iso() {
     die "No ISO found for ${ARCH}: ${isoname} not found"
 }
 
-install_minimal_userland() {
+# Paths (binaries + their libraries + rtld) to pull into DESTDIR for a minimal
+# userland. Library *names* are discovered via ldd on the HOST's own copies of
+# USERLAND_BINS: those paths (e.g. /lib/libc.so.7) are the same across
+# architectures, only the file contents differ, so this works even when the
+# files themselves are about to come from a foreign-arch source.
+userland_extract_list() {
+    local host_bins=""
+    for b in ${USERLAND_BINS}; do
+	host_bins="${host_bins} /${b}"
+    done
+    local lib_paths=$(ldd ${host_bins} 2>/dev/null \
+	| awk 'NF == 4 { print $3 }' | sort -u)
+
+    local list=""
+    for b in ${USERLAND_BINS}; do
+	list="${list} ./${b}"
+    done
+    for l in ${lib_paths}; do
+	list="${list} .${l}"
+    done
+    list="${list} ./libexec/ld-elf.so.1"
+
+    # Some architectures (e.g., armv7) need libgcc_s.so.1 even though the host
+    # binaries don't. Always try to extract it. We'll ignore it if not there.
+    list="${list} ./lib/libgcc_s.so.1"
+    echo "${list}"
+}
+
+# Extract the minimal userland from a release ISO -- the normal path for any
+# arch that has actually shipped a FreeBSD release.
+install_minimal_userland_iso() {
     # Split the declaration from the assignment: `local iso=$(find_iso)` would
     # swallow find_iso's exit status (local returns 0), so its die() -- which
     # runs in the $() subshell -- would not stop this script.
     local iso
     iso=$(find_iso) || exit 1
     echo "  Extracting minimal userland from release ISO ${iso}..."
-
-    # Determine library paths from host equivalents of our binaries
-    local host_bins=""
-    for b in ${USERLAND_BINS}; do
-	host_bins="${host_bins} /${b}"
-    done
-    lib_paths=$(ldd ${host_bins} 2>/dev/null \
-	| awk 'NF == 4 { print $3 }' | sort -u)
-
-    # Build the list of paths to extract: binaries + libraries + rtld
-    local extract_list=""
-    for b in ${USERLAND_BINS}; do
-	extract_list="${extract_list} ./${b}"
-    done
-    for l in ${lib_paths}; do
-	extract_list="${extract_list} .${l}"
-    done
-    extract_list="${extract_list} ./libexec/ld-elf.so.1"
-
-    # Some architectures (e.g., armv7) need libgcc_s.so.1 even though the host
-    # binaries don't. Always try to extract it. We'll ignore it if not there.
-    extract_list="${extract_list} ./lib/libgcc_s.so.1"
-
-    # Extract the files from the tarball.
-    tar -C ${DESTDIR} -xf ${iso} ${extract_list} \
+    tar -C ${DESTDIR} -xf ${iso} $(userland_extract_list) \
 	>> ${LOGDIR}/installuserland.log 2>&1 || true
+}
+
+# Cross-build the minimal userland via installworld instead of an ISO -- for
+# architectures that have never had a FreeBSD release (no_release cap), so no
+# ISO exists or ever will for the current version. Assumes buildworld has
+# already been done for TARGET/TARGET_ARCH, same precondition build_tree
+# already has for buildkernel.
+install_minimal_userland_world() {
+    echo "  Cross-installing minimal userland via installworld (no release for ${ARCH})..."
+    local worlddir=${OUTDIR}/world
+    rm -rf ${worlddir}
+    mkdir -p ${worlddir}
+    (cd ${SRCTOP} && ${MK} installworld \
+	DESTDIR=${worlddir} \
+	MK_MAN=no \
+	MK_TESTS=no \
+	MK_DEBUG_FILES=no \
+	MK_INSTALL_AS_USER=yes) > ${LOGDIR}/installworld.log 2>&1 \
+	|| die "installworld failed (see ${LOGDIR}/installworld.log)"
+
+    local item src
+    for item in $(userland_extract_list); do
+	src=${worlddir}/${item#.}
+	[ -f "${src}" ] || continue
+	mkdir -p ${DESTDIR}/$(dirname ${item#.})
+	cp -p ${src} ${DESTDIR}/${item#.}
+    done
+    rm -rf ${worlddir}
+}
+
+install_minimal_userland() {
+    if has no_release; then
+	install_minimal_userland_world
+    else
+	install_minimal_userland_iso
+    fi
 }
 
 # --------------------------------------------------------------------------
@@ -443,6 +519,37 @@ EOF
 # passed as a second source to makefs.
 # --------------------------------------------------------------------------
 
+# The simple interpreter cannot process the installed Forth loader.rc or
+# loader.conf. Give its images native commands to load the kernel and the
+# filesystem module (including dependencies) before starting autoboot.
+make_simple_loader_tree() {
+    local fs=$1 tree rc
+
+    tree=$(mktemp -d ${OUTDIR}/simple-tree.XXXXXX) || return 1
+    # Share file contents with the installed tree, but replace loader.rc
+    # without modifying its hard-linked original.
+    cp -al ${DESTDIR}/. ${tree} || return 1
+    rc=${tree}/boot/loader.rc
+    rm -f ${rc} || return 1
+
+    cat > ${rc} <<EOF || return 1
+set boot_serial=YES
+set module_path=/boot/kernel
+EOF
+    if has bios; then
+	cat >> ${rc} <<EOF || return 1
+set comconsole_speed=115200
+set console=comconsole
+EOF
+    fi
+    cat >> ${rc} <<EOF || return 1
+load /boot/kernel/kernel
+load /boot/kernel/${fs}.ko
+autoboot 1
+EOF
+    echo "${tree}"
+}
+
 # Create a UFS image with a specific loader variant via mtree overlay
 make_one_ufs() {
     variant=$1
@@ -461,8 +568,14 @@ make_one_ufs() {
     if has efi; then
 	echo "./boot/loader.efi type=file mode=0755 contents=${DESTDIR}/boot/loader_${variant}.efi" >> ${mt}
     fi
+    tree=${DESTDIR}
+    if [ "${variant}" = simp ]; then
+	tree=$(make_simple_loader_tree ufs) || die "Cannot stage simple loader tree"
+    fi
     makefs -t ffs -B $(param byte_order) -M 10m -o label=root -o version=2 \
-	${img} ${mt} ${DESTDIR} >> ${LOGDIR}/imagebuild.log 2>&1
+	${img} ${mt} ${tree} >> ${LOGDIR}/imagebuild.log 2>&1 \
+	|| die "Cannot create ${img} (see ${LOGDIR}/imagebuild.log)"
+    [ "${tree}" = "${DESTDIR}" ] || rm -rf ${tree}
     rm -f ${mt}
 }
 
@@ -484,9 +597,94 @@ make_one_zfs() {
     if has efi; then
 	echo "./boot/loader.efi type=file mode=0755 contents=${DESTDIR}/boot/loader_${variant}.efi" >> ${mt}
     fi
+    tree=${DESTDIR}
+    if [ "${variant}" = simp ]; then
+	tree=$(make_simple_loader_tree zfs) || die "Cannot stage simple loader tree"
+    fi
     makefs -t zfs -s 100m \
 	-o poolname=ztestroot -o bootfs=ztestroot -o rootpath=/ \
+	${zfs_options} \
+	${img} ${mt} ${tree} >> ${LOGDIR}/imagebuild.log 2>&1 \
+	|| die "Cannot create ${img} (see ${LOGDIR}/imagebuild.log)"
+    [ "${tree}" = "${DESTDIR}" ] || rm -rf ${tree}
+    rm -f ${mt}
+}
+
+# --------------------------------------------------------------------------
+# A/B (dual root) images
+#
+# gptboot.efi is the only FreeBSD EFI component that reads the GPT bootme
+# attribute, so it is the only way to test that the loader it chainloads
+# honours the partition that was selected for it, rather than picking a root
+# of its own.
+#
+# The failure being tested for is "boots fine, wrong root", not "fails to
+# boot": a loader that ignores the selected partition still reaches /etc/rc
+# and still looks healthy.  So the two roots have to differ in what they
+# print, and only the bootme one may print the string run_one_test greps for.
+# Two identical roots (what mkimg writes if handed the same image twice)
+# would make this test permanently green.
+# --------------------------------------------------------------------------
+
+# Create one of the two A/B root images.  ${1} is the slice letter: each slice
+# gets its own UFS label, an fstab pointing at that label, and an /etc/rc that
+# names the slice it booted from.  Only slice B -- the one set bootme in
+# assemble_efi_gpt_ab -- prints SUCCESS; booting A prints WRONG SLICE instead
+# and the test fails on timeout.
+make_one_ufs_ab() {
+    slice=$1
+    img=${IMGDIR}/bootable-ufs-ab-${slice}.img
+    mt=$(mktemp ${OUTDIR}/ufs-ab-mtree.XXXXXX)
+    fstab=${OUTDIR}/fstab.ufs.ab-${slice}
+    rc=${OUTDIR}/rc.ab-${slice}
+
+    echo "  Creating UFS image for A/B slice ${slice}..."
+    echo "/dev/ufs/root${slice}	/	ufs	rw	1	1" > ${fstab}
+
+    # Both roots report which one got mounted, so a failing log says what
+    # happened; only B counts as a pass.  vfs.root.mountfrom is the direct
+    # readout of the loader's choice.
+    if [ "${slice}" = "B" ]; then
+	verdict='echo "RC COMMAND RUNNING -- SUCCESS!!!!!"'
+    else
+	verdict='echo "WRONG SLICE -- booted A, expected B"'
+    fi
+    cat > ${rc} <<RCEOF
+#!/bin/sh
+
+sysctl machdep.bootmethod
+kenv vfs.root.mountfrom
+${verdict}
+halt -p
+RCEOF
+
+    echo "./etc/fstab type=file mode=0644 contents=${fstab}" > ${mt}
+    echo "./etc/rc type=file mode=0755 contents=${rc}" >> ${mt}
+    echo "./boot/loader.efi type=file mode=0755 contents=${DESTDIR}/boot/loader_lua.efi" >> ${mt}
+    makefs -t ffs -B $(param byte_order) -M 10m -o label=root${slice} -o version=2 \
 	${img} ${mt} ${DESTDIR} >> ${LOGDIR}/imagebuild.log 2>&1
+    rm -f ${mt}
+}
+
+# Create an ESP holding gptboot.efi rather than a loader variant.  gptboot.efi
+# is a boot1 flavour: it reads the GPT, picks the bootme partition, and
+# chainloads /boot/loader.efi from it.
+make_gptboot_esp() {
+    esp=${IMGDIR}/gptboot.esp
+    mt=$(mktemp ${OUTDIR}/esp-mtree.XXXXXX)
+
+    echo "  Creating ESP with gptboot.efi..."
+    cat > ${mt} <<EOF
+./efi type=dir uname=root gname=wheel mode=0755
+./efi/boot type=dir uname=root gname=wheel mode=0755
+./efi/boot/$(param efi_bootname).efi type=file uname=root gname=wheel mode=0755 contents=${DESTDIR}/boot/gptboot.efi
+EOF
+    makefs -t msdos \
+	-o fat_type=32 \
+	-o sectors_per_cluster=1 \
+	-o volume_label=EFISYS \
+	-s ${espsize}k \
+	${esp} ${mt} >> ${LOGDIR}/imagebuild.log 2>&1
     rm -f ${mt}
 }
 
@@ -635,25 +833,27 @@ EOF
 make_base_images() {
     echo "=== Phase 2: Creating base filesystem images ==="
 
-    # UFS images - one per BIOS loader variant, plus one for EFI (uses lua)
-    if [ -n "$(param bios_loaders)" ]; then
-	for v in $(param bios_loaders); do
-	    make_one_ufs $v
-	done
-    else
-	# EFI-only arches still need one UFS image
-	make_one_ufs lua
-    fi
+    # BIOS needs each loader variant. EFI normally shares the Lua image,
+    # but the simple interpreter needs its own startup script on disk.
+    variants=$(param bios_loaders)
+    [ -n "${variants}" ] || variants=lua
+    case " $(param efi_loaders) " in
+    *" loader_simp "*)
+	case " ${variants} " in
+	*" simp "*) ;;
+	*) variants="${variants} simp" ;;
+	esac
+	;;
+    esac
+    for v in ${variants}; do
+	make_one_ufs $v
+    done
 
     # ZFS images (if supported)
     if has zfs; then
-	if [ -n "$(param bios_loaders)" ]; then
-	    for v in $(param bios_loaders); do
-		make_one_zfs $v
-	    done
-	else
-	    make_one_zfs lua
-	fi
+	for v in ${variants}; do
+	    make_one_zfs $v
+	done
     fi
 
     # ESP images (if EFI is supported)
@@ -661,6 +861,12 @@ make_base_images() {
 	for l in $(param efi_loaders); do
 	    make_one_esp $l
 	done
+	# A/B: gptboot.efi on the ESP, plus two tellable-apart roots.
+	if [ -f "${DESTDIR}/boot/gptboot.efi" ]; then
+	    make_gptboot_esp
+	    make_one_ufs_ab A
+	    make_one_ufs_ab B
+	fi
     fi
 
     # Linuxboot initrd + ESP (if supported and Linux kernel is available)
@@ -704,17 +910,21 @@ register_test() {
 # see Main.  $5 optionally names a different command builder than the default
 # qemu_netboot (e.g. qemu_netboot_ramdisk) -- it's always called as
 # "builder __NETBOOT_TAP__ ${fw}", so a non-default builder that doesn't need
-# ${fw} just ignores its second arg.
+# ${fw} just ignores its second arg.  $6 optionally names a path (e.g.
+# /boot/initmd.img) that netboot_helper should advertise via the
+# FREEBSD_VI_INITMD DHCP vendor option (see netboot-initmd-2nic); omit it
+# ("-") for tests that don't need that option.
 register_netboot_test() {
     name=$1
     tftpdir=$2
     bootfile=$3
     fw=$4
     builder=${5:-qemu_netboot}
+    initmd=${6:--}
     cmdfile=${OUTDIR}/test-cmd-${name}.sh
     echo "$(${builder} __NETBOOT_TAP__ ${fw})" > ${cmdfile}
     echo "${name}" >> ${TESTLIST}
-    echo "${cmdfile} ${tftpdir} ${bootfile}" >> ${NETBOOT_PLAN}
+    echo "${cmdfile} ${tftpdir} ${bootfile} ${initmd}" >> ${NETBOOT_PLAN}
 }
 
 assemble_efi_gpt() {
@@ -727,10 +937,12 @@ assemble_efi_gpt() {
 	    name="efi-gpt-${fs}-${loader}"
 	    img=${IMGDIR}/${name}.img
 
-	    # For EFI, the stage-3 in the filesystem doesn't matter, use lua variant
+	    # The simple interpreter needs its own loader.rc in the filesystem.
+	    variant=lua
+	    [ "${loader}" != loader_simp ] || variant=simp
 	    case ${fs} in
-		ufs) fsimg=${IMGDIR}/bootable-ufs-lua.img; ptype="freebsd-ufs" ;;
-		zfs) fsimg=${IMGDIR}/bootable-zfs-lua.img; ptype="freebsd-zfs" ;;
+		ufs) fsimg=${IMGDIR}/bootable-ufs-${variant}.img; ptype="freebsd-ufs" ;;
+		zfs) fsimg=${IMGDIR}/bootable-zfs-${variant}.img; ptype="freebsd-zfs" ;;
 	    esac
 
 	    mkimg -s gpt \
@@ -743,13 +955,39 @@ assemble_efi_gpt() {
     done
 }
 
+# Build the A/B disk and register its test.  Layout mirrors an A/B upgrade
+# scheme: one ESP holding gptboot.efi, then two interchangeable root slices.
+#
+# bootme is set on p3 (slice B, the second root) on purpose.  With no bootme
+# anywhere gptboot.efi falls back to the first UFS partition, which is slice
+# A, so marking p2 instead would pass even if the attribute were ignored
+# entirely.  Marking the second root means only a loader that honours the
+# selected partition can reach slice B and print SUCCESS.
+assemble_efi_gpt_ab() {
+    echo "  Assembling EFI+GPT A/B image..."
+    name="efi-gpt-ufs-ab"
+    img=${IMGDIR}/${name}.img
+
+    mkimg -s gpt \
+	-p efi:=${IMGDIR}/gptboot.esp \
+	-p freebsd-ufs:=${IMGDIR}/bootable-ufs-ab-A.img \
+	-p freebsd-ufs:=${IMGDIR}/bootable-ufs-ab-B.img \
+	-o ${img} >> ${LOGDIR}/imagebuild.log 2>&1
+
+    ${GPTATTR} ${img} 3 ${GPT_ATTR_BOOTME} >> ${LOGDIR}/imagebuild.log 2>&1
+
+    register_test ${name} $(qemu_efi ${img})
+}
+
 assemble_efi_mbr() {
     echo "  Assembling EFI+MBR images..."
     for loader in $(param efi_loaders); do
 	esp=${IMGDIR}/${loader}.esp
 	name="efi-mbr-ufs-${loader}"
 	img=${IMGDIR}/${name}.img
-	ufs=${IMGDIR}/bootable-ufs-lua.img
+	variant=lua
+	[ "${loader}" != loader_simp ] || variant=simp
+	ufs=${IMGDIR}/bootable-ufs-${variant}.img
 
 	mkimg -s bsd -p freebsd-ufs:=${ufs} -o ${img}.s2 >> ${LOGDIR}/imagebuild.log 2>&1
 	mkimg -a 1 -s mbr -p efi:=${esp} -p freebsd:=${img}.s2 -o ${img} >> ${LOGDIR}/imagebuild.log 2>&1
@@ -823,12 +1061,12 @@ assemble_both_gpt() {
 
 	    case ${fs} in
 		ufs)
-		    fsimg=${IMGDIR}/bootable-ufs-lua.img
+		    fsimg=${IMGDIR}/bootable-ufs-${l}.img
 		    ptype="freebsd-ufs"
 		    bootblk=${DESTDIR}/boot/gptboot
 		    ;;
 		zfs)
-		    fsimg=${IMGDIR}/bootable-zfs-lua.img
+		    fsimg=${IMGDIR}/bootable-zfs-${l}.img
 		    ptype="freebsd-zfs"
 		    bootblk=${DESTDIR}/boot/gptzfsboot
 		    ;;
@@ -854,7 +1092,7 @@ assemble_both_mbr() {
 	esp=${IMGDIR}/${loader}.esp
 	name_base="both-mbr-ufs-${loader}"
 	img=${IMGDIR}/${name_base}.img
-	ufs=${IMGDIR}/bootable-ufs-lua.img
+	ufs=${IMGDIR}/bootable-ufs-${l}.img
 
 	mkimg -s bsd -b ${DESTDIR}/boot/boot \
 	    -p freebsd-ufs:=${ufs} -o ${img}.s2 >> ${LOGDIR}/imagebuild.log 2>&1
@@ -1193,6 +1431,52 @@ EOF
 chain tftp://\${next-server}/loader.efi
 EOF
 	    register_netboot_test netboot-efi ${tftp} /boot-efi.ipxe "" qemu_netboot_ramdisk
+
+	    # Same as netboot-efi, but over the decoy+served two-NIC topology
+	    # (see qemu_netboot_ramdisk_2nic) with no initmd option involved at
+	    # all -- isolates "does an ordinary netboot over a non-zero unit
+	    # work" from netboot-initmd-2nic's "does the DHCP-triggered initmd
+	    # fetch pick the right unit". Reuses netboot-efi's own tftp tree and
+	    # ipxe script unchanged; only the NIC topology differs.
+	    register_netboot_test netboot-efi-2nic ${tftp} /boot-efi.ipxe "" \
+		qemu_netboot_ramdisk_2nic
+
+	    # Same idea as netboot-efi, but rootdev= forces currdev to an
+	    # http:// URL so the root fetch exercises the loader's own EFI
+	    # HTTP devspec (efi/libefi/efihttp.c) instead of tftp/NFS.
+	    cat > ${tftp}/boot-http.ipxe <<EOF
+#!ipxe
+chain tftp://\${next-server}/loader.efi rootdev=http://\${next-server}/
+EOF
+	    register_netboot_test netboot-http-efi ${tftp} /boot-http.ipxe "" qemu_netboot_ramdisk
+
+	    # Regression test for maybe_download_initmd() assuming unit 0 is
+	    # always the boot NIC (efi/loader/memdisk.c): a second, unserved
+	    # NIC (the private decoy wired up by qemu_netboot_ramdisk_2nic)
+	    # enumerates first as net0/unit0; the real, served NIC is net1/unit1.
+	    # iPXE itself falls back from net0 to net1 to chain loader.efi (a few
+	    # seconds' extra delay -- expected), so loader.efi always *boots*
+	    # over the served NIC. maybe_download_initmd() has to independently
+	    # rediscover that NIC to fetch the DHCP-advertised initmd
+	    # (FREEBSD_VI_INITMD): pick unit 0 instead and it retries DHCP on the
+	    # decoy, which nothing ever answers -- libsa's sendrecv() (libsa/net.c)
+	    # only gives up after MAXWAIT (up to 300s), reliably blowing through
+	    # this suite's timeout. This tree sets no mdroot_load and no
+	    # memdisk=, so /dev/md0 -- and thus SUCCESS -- can only come from
+	    # that fetch succeeding over the right NIC.
+	    tftp2=${OUTDIR}/tftp-initmd-2nic
+	    rm -rf ${tftp2}
+	    mkdir -p ${tftp2}/boot
+	    cp ${DESTDIR}/boot/loader.conf ${tftp2}/boot/loader.conf
+	    echo 'vfs.root.mountfrom="ufs:/dev/md0"' >> ${tftp2}/boot/loader.conf
+	    cp ${IMGDIR}/bootable-ufs-lua.img ${tftp2}/boot/initmd.img
+	    cp ${DESTDIR}/boot/loader_lua.efi ${tftp2}/loader.efi
+	    cat > ${tftp2}/boot-2nic.ipxe <<EOF
+#!ipxe
+chain tftp://\${next-server}/loader.efi
+EOF
+	    register_netboot_test netboot-initmd-2nic ${tftp2} /boot-2nic.ipxe "" \
+		qemu_netboot_ramdisk_2nic /boot/initmd.img
 	fi
 
 	cat > ${tftp}/boot.ipxe <<EOF
@@ -1292,12 +1576,24 @@ netboot_network_setup() {
     resolved=${NETBOOT_STATE_DIR}/plan.new
     : > "${resolved}"
     idx=0
-    while read cmdfile tftpdir bootfile; do
+    while read cmdfile tftpdir bootfile initmd; do
 	vmnet="vmnet$((100 + idx))"	# offset away from any operator-managed vmnets
 	set -- $(netboot_subnet_for ${idx})
 	gw=$1
 	client=$2
-	echo "${vmnet} ${gw} ${client} 30 ${tftpdir} ${bootfile} ${cmdfile}" >> "${resolved}"
+	# Every test's QEMU NIC otherwise defaults to the same MAC (no test
+	# builder sets one), which collides across the parallel QEMU
+	# instances all this test's tests run as -- with one shared dnsmasq
+	# lease database behind them all, that's real contention, not just
+	# untidiness. Vary the low byte per test instead.
+	mac=$(printf '52:54:00:12:34:%02x' $((0x56 + idx)))
+	# A tap device can only be opened by one QEMU at a time. Give each
+	# two-NIC test its own unserved decoy, including in parallel runs.
+	decoy=-
+	if grep -q __NETBOOT_DECOY__ "${cmdfile}"; then
+	    decoy="vmnet$((150 + idx))"
+	fi
+	echo "${vmnet} ${gw} ${client} 30 ${tftpdir} ${bootfile} ${cmdfile} ${initmd} ${mac} ${decoy}" >> "${resolved}"
 	idx=$((idx + 1))
     done < "${NETBOOT_PLAN}"
 
@@ -1313,9 +1609,27 @@ netboot_network_setup() {
     if [ "${newhash}" = "${oldhash}" ] && [ -s "${NETBOOT_STATE_DIR}/dnsmasq.pid" ] \
 	    && ps -p "$(cat ${NETBOOT_STATE_DIR}/dnsmasq.pid)" > /dev/null 2>&1; then
 	converged=true
-	while read vmnet gw client prefix tftpdir bootfile cmdfile; do
+	while read vmnet gw client prefix tftpdir bootfile cmdfile initmd mac decoy; do
 	    ifconfig "${vmnet}" > /dev/null 2>&1 || { converged=false; break; }
+	    if [ "${decoy}" != "-" ]; then
+		ifconfig "${decoy}" > /dev/null 2>&1 || { converged=false; break; }
+	    fi
 	done < "${resolved}"
+    fi
+
+    # Each vmnet also gets its own python3 http.server (see netboot_helper),
+    # so http:// fetches (netboot-http-efi) have something to hit at
+    # ${next-server} alongside dnsmasq's tftp-root. Confirm the pid count
+    # still matches the plan and every one of them is still alive.
+    if ${converged}; then
+	if [ -s "${NETBOOT_STATE_DIR}/httpd.pids" ] && \
+		[ "$(wc -l < "${NETBOOT_STATE_DIR}/httpd.pids")" -eq "$(wc -l < "${resolved}")" ]; then
+	    while read pid; do
+		ps -p "${pid}" > /dev/null 2>&1 || { converged=false; break; }
+	    done < "${NETBOOT_STATE_DIR}/httpd.pids"
+	else
+	    converged=false
+	fi
     fi
 
     if ${converged}; then
@@ -1327,17 +1641,21 @@ netboot_network_setup() {
 	    || die "netboot vmnet(4)/dnsmasq setup (sudo) failed"
     fi
 
-    while read vmnet gw client prefix tftpdir bootfile cmdfile; do
-	sed -i '' "s/__NETBOOT_TAP__/${vmnet}/" "${cmdfile}"
+    while read vmnet gw client prefix tftpdir bootfile cmdfile initmd mac decoy; do
+	sed -i '' -e "s/__NETBOOT_TAP__/${vmnet}/" -e "s/__NETBOOT_MAC__/${mac}/" \
+	    -e "s/__NETBOOT_DECOY__/${decoy}/" "${cmdfile}"
     done < "${resolved}"
 }
 
 # Root-side setup, only reached via `sudo "$0" --netboot-helper <planfile>`
 # (see netboot_network_setup). ${1} has the same "vmnet gw client prefix
-# tftpdir bootfile cmdfile" lines as netboot_network_setup's resolved plan.
+# tftpdir bootfile cmdfile initmd mac decoy" lines as netboot_network_setup's
+# resolved plan (mac isn't used here -- it's baked into each test's own
+# cmdfile -- but the field has to be named to keep the columns aligned).
 netboot_helper() {
     planfile=$1
     [ -r "${planfile}" ] || die "netboot helper: cannot read plan ${planfile}"
+    need_cmd python3
     invoker=${SUDO_UID:-$(id -u)}
     mkdir -p "${NETBOOT_STATE_DIR}"
 
@@ -1347,6 +1665,12 @@ netboot_helper() {
 	kill "$(cat ${NETBOOT_STATE_DIR}/dnsmasq.pid)" 2>/dev/null || true
 	rm -f "${NETBOOT_STATE_DIR}/dnsmasq.pid"
     fi
+    if [ -s "${NETBOOT_STATE_DIR}/httpd.pids" ]; then
+	while read pid; do
+	    kill "${pid}" 2>/dev/null || true
+	done < "${NETBOOT_STATE_DIR}/httpd.pids"
+    fi
+    : > "${NETBOOT_STATE_DIR}/httpd.pids"
     for vmnet in $(ifconfig -g boot-test 2>/dev/null); do
 	ifconfig "${vmnet}" destroy
     done
@@ -1372,10 +1696,27 @@ dhcp-leasefile=${NETBOOT_STATE_DIR}/dnsmasq.leases
 dhcp-vendorclass=set:ipxerom,PXEClient:Arch
 EOF
 
-    while read vmnet gw client prefix tftpdir bootfile cmdfile; do
+    while read vmnet gw client prefix tftpdir bootfile cmdfile initmd mac decoy; do
 	ifconfig "${vmnet}" create group boot-test
 	ifconfig "${vmnet}" inet "${gw}/${prefix}" up
 	chown "${invoker}" "/dev/${vmnet}"
+
+	# No address or dnsmasq stanza: DHCP on this NIC goes unanswered.
+	if [ "${decoy}" != "-" ]; then
+	    ifconfig "${decoy}" create group boot-test
+	    ifconfig "${decoy}" up
+	    chown "${invoker}" "/dev/${decoy}"
+	fi
+
+	# One http.server per subnet, bound only to that subnet's own gw
+	# address (not 0.0.0.0), so concurrently-running tests never collide
+	# on port 80. Serves the exact same tree as dnsmasq's tftp-root above
+	# -- http:// and tftp:// fetches of the same path see identical bytes.
+	# Harmless for tests that never issue an http:// fetch; only
+	# netboot-http-efi actually relies on it today.
+	python3 -m http.server 80 --bind "${gw}" --directory "${tftpdir}" \
+	    > "${NETBOOT_STATE_DIR}/httpd-${vmnet}.log" 2>&1 &
+	echo $! >> "${NETBOOT_STATE_DIR}/httpd.pids"
 
 	# dnsmasq's dhcp-boot only sets DHCP option 67 (bootfile-name), never
 	# the classic fixed-length BOOTP "file" field -- confirmed by comparing
@@ -1399,6 +1740,16 @@ dhcp-option=tag:${vmnet},tag:ipxerom,encap:43,6,8
 dhcp-option=tag:${vmnet},tag:!ipxerom,17,"tftp://${gw}/"
 tftp-root=${tftpdir},${vmnet}
 EOF
+
+	# FREEBSD_VI_INITMD (stand/libsa/bootp.h): a vendor-identifying
+	# vendor option (RFC 3925, enterprise 2238, sub-option 1) carrying the
+	# URL maybe_download_initmd() should fetch. Only emitted for tests
+	# that asked for it (see register_netboot_test's $6 / netboot-initmd-2nic).
+	if [ "${initmd}" != "-" ]; then
+	    cat >> "${conf}" <<EOF
+dhcp-option=tag:${vmnet},vi-encap:2238,1,"tftp://${gw}${initmd}"
+EOF
+	fi
     done < "${planfile}"
 
     dnsmasq --conf-file="${conf}"
@@ -1413,7 +1764,8 @@ EOF
 
     md5 -q "${planfile}" > "${NETBOOT_STATE_DIR}/state.hash"
     chown "${invoker}" "${NETBOOT_STATE_DIR}" "${conf}" "${planfile}" \
-	"${NETBOOT_STATE_DIR}/dnsmasq.pid" "${NETBOOT_STATE_DIR}/state.hash"
+	"${NETBOOT_STATE_DIR}/dnsmasq.pid" "${NETBOOT_STATE_DIR}/state.hash" \
+	"${NETBOOT_STATE_DIR}"/httpd.pids "${NETBOOT_STATE_DIR}"/httpd-*.log
 }
 
 # Manual cleanup: `sudo sh boot-test.sh --netboot-teardown`. Not run
@@ -1422,6 +1774,11 @@ EOF
 netboot_teardown() {
     if [ -s "${NETBOOT_STATE_DIR}/dnsmasq.pid" ]; then
 	kill "$(cat ${NETBOOT_STATE_DIR}/dnsmasq.pid)" 2>/dev/null || true
+    fi
+    if [ -s "${NETBOOT_STATE_DIR}/httpd.pids" ]; then
+	while read pid; do
+	    kill "${pid}" 2>/dev/null || true
+	done < "${NETBOOT_STATE_DIR}/httpd.pids"
     fi
     for vmnet in $(ifconfig -g boot-test 2>/dev/null); do
 	ifconfig "${vmnet}" destroy
@@ -1436,6 +1793,9 @@ assemble_all_images() {
     if has efi; then
 	if [ -r "$(param efi_firmware)" ]; then
 	    assemble_efi_gpt
+	    if [ -f "${IMGDIR}/gptboot.esp" ]; then
+		assemble_efi_gpt_ab
+	    fi
 	    if has mbr; then
 		assemble_efi_mbr
 	    fi
@@ -1641,9 +2001,17 @@ case "${NETBOOT_MODE}" in
 esac
 
 # Preflight: universal tools (per-arch qemu binaries are checked in build_all).
-for prog in jq expect makefs mkimg; do
+for prog in jq expect makefs mkimg cc; do
     need_cmd "${prog}"
 done
+
+# gptattr sets the GPT bootme attribute for the A/B test; see
+# assemble_efi_gpt_ab.  It is a host tool and independent of the target
+# architecture, so build it once here rather than per-arch.
+GPTATTR=$(mktemp -t boot-test-gptattr)
+if ! cc -o ${GPTATTR} ${SRCTOP}/tools/boot/gptattr.c -lz 2>/dev/null; then
+    die "Failed to build ${SRCTOP}/tools/boot/gptattr.c"
+fi
 
 echo "FreeBSD boot loader test suite: ${ARCHES}"
 echo ""

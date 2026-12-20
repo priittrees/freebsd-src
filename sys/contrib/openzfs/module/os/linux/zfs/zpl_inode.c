@@ -27,6 +27,7 @@
 #include <sys/vfs.h>
 #include <sys/zpl.h>
 #include <sys/file.h>
+#include <sys/u8_textprep.h>
 
 static struct dentry *
 zpl_lookup(struct inode *dir, struct dentry *dentry, unsigned int flags)
@@ -67,10 +68,12 @@ zpl_lookup(struct inode *dir, struct dentry *dentry, unsigned int flags)
 	crhold(cr);
 	cookie = spl_fstrans_mark();
 
-	/* If we are a case insensitive fs, we need the real name */
-	if (zfsvfs->z_case == ZFS_CASE_INSENSITIVE) {
+	/* Cache the stored name for case folding and normalization. */
+	if (zfsvfs->z_case == ZFS_CASE_INSENSITIVE)
 		zfs_flags = FIGNORECASE;
+	if (zfs_flags || (zfsvfs->z_norm & ~U8_TEXTPREP_TOUPPER)) {
 		pn_alloc(&pn);
+		(void) strlcpy(pn.pn_buf, dname(dentry), pn.pn_bufsize);
 		ppn = &pn;
 	}
 
@@ -86,8 +89,8 @@ zpl_lookup(struct inode *dir, struct dentry *dentry, unsigned int flags)
 
 	if (error) {
 		/*
-		 * If we have a case sensitive fs, we do not want to
-		 * insert negative entries, so return NULL for ENOENT.
+		 * Normalizing lookups must not cache negative entries,
+		 * so return NULL for ENOENT.
 		 * Fall through if the error is not ENOENT. Also free memory.
 		 */
 		if (ppn) {
@@ -104,8 +107,7 @@ zpl_lookup(struct inode *dir, struct dentry *dentry, unsigned int flags)
 	ip = ZTOI(zp);
 
 	/*
-	 * If we are case insensitive, call the correct function
-	 * to install the name.
+	 * Install the stored name for normalizing lookups.
 	 */
 	if (ppn) {
 		struct dentry *new_dentry;
@@ -127,7 +129,7 @@ zpl_lookup(struct inode *dir, struct dentry *dentry, unsigned int flags)
 
 void
 zpl_vap_init(vattr_t *vap, struct inode *dir, umode_t mode, cred_t *cr,
-    zidmap_t *idmap)
+    const zidmap_t *idmap)
 {
 	vap->va_mask = ATTR_MODE;
 	vap->va_mode = mode;
@@ -192,6 +194,12 @@ ZPL_IDMAP_IOP_DEFINE(int, zpl_create, 4,
 		} else {
 			d_instantiate(dentry, ZTOI(zp));
 		}
+	} else {
+		/*
+		 * The entry may exist despite the error, e.g. after a
+		 * failed zil_commit().
+		 */
+		d_drop(dentry);
 	}
 
 	spl_fstrans_unmark(cookie);
@@ -242,6 +250,12 @@ ZPL_IDMAP_IOP_DEFINE(int, zpl_mknod, 4,
 		} else {
 			d_instantiate(dentry, ZTOI(zp));
 		}
+	} else {
+		/*
+		 * The entry may exist despite the error, e.g. after a
+		 * failed zil_commit().
+		 */
+		d_drop(dentry);
 	}
 
 	spl_fstrans_unmark(cookie);
@@ -374,6 +388,12 @@ ZPL_IDMAP_IOP_DEFINE(int, zpl_mkdir, 3,
 		} else {
 			d_instantiate(dentry, ZTOI(zp));
 		}
+	} else {
+		/*
+		 * The entry may exist despite the error, e.g. after a
+		 * failed zil_commit().
+		 */
+		d_drop(dentry);
 	}
 
 	spl_fstrans_unmark(cookie);
@@ -431,41 +451,6 @@ ZPL_IDMAP_IOP_DEFINE(int, zpl_getattr, 4,
 	 */
 
 	error = -zfs_getattr_fast(idmap, request_mask, ip, stat);
-
-#ifdef STATX_BTIME
-	if (request_mask & STATX_BTIME) {
-		stat->btime = zp->z_btime;
-		stat->result_mask |= STATX_BTIME;
-	}
-#endif
-
-#ifdef STATX_CHANGE_COOKIE
-	if (request_mask & STATX_CHANGE_COOKIE) {
-		/*
-		 * knfsd uses the STATX_CHANGE_COOKIE to surface to clients
-		 * change_info4 data, which is used to implement NFS client
-		 * name caching (see RFC 8881 Section 10.8). This number
-		 * should always increase with changes and should not be
-		 * reused. We cannot simply present ctime here because
-		 * ZFS uses a coarse timer to set them, which may cause
-		 * clients to fail to detect changes and invalidate cache.
-		 *
-		 * z_seq is a per-file 64-bit counter bumped on every change
-		 * and persisted across znode eviction, so it is presented
-		 * directly as a monotonic change cookie. Files that predate
-		 * persistence are seeded from ctime on load so the cookie
-		 * never moves backward across the upgrade.
-		 *
-		 * STATX_ATTR_CHANGE_MONOTONIC is advertised
-		 * to prevent knfsd from generating the change cookie
-		 * based on ctime. C.f. nfsd4_change_attribute in
-		 * fs/nfsd/nfsfh.c.
-		 */
-		stat->change_cookie = atomic_load_64(&zp->z_seq);
-		stat->attributes |= STATX_ATTR_CHANGE_MONOTONIC;
-		stat->result_mask |= STATX_CHANGE_COOKIE;
-	}
-#endif
 
 #ifdef STATX_DIOALIGN
 	if (request_mask & STATX_DIOALIGN) {
@@ -616,6 +601,12 @@ ZPL_IDMAP_IOP_DEFINE(int, zpl_symlink, 3,
 		} else {
 			d_instantiate(dentry, ZTOI(zp));
 		}
+	} else {
+		/*
+		 * The entry may exist despite the error, e.g. after a
+		 * failed zil_commit().
+		 */
+		d_drop(dentry);
 	}
 
 	spl_fstrans_unmark(cookie);
@@ -705,6 +696,7 @@ zpl_link(struct dentry *old_dentry, struct inode *dir, struct dentry *dentry)
 	error = -zfs_link(ITOZ(dir), ITOZ(ip), dname(dentry), cr, 0);
 	if (error) {
 		iput(ip);
+		d_drop(dentry);
 		goto out;
 	}
 

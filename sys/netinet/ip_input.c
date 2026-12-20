@@ -501,12 +501,9 @@ ip_input(struct mbuf *m)
 	if (__predict_false(m->m_pkthdr.len < sizeof(struct ip)))
 		goto tooshort;
 
-	if (m->m_len < sizeof(struct ip)) {
-		m = m_pullup(m, sizeof(struct ip));
-		if (__predict_false(m == NULL)) {
-			IPSTAT_INC(ips_toosmall);
-			return;
-		}
+	if ((m = m_pullup(m, sizeof(struct ip))) == NULL) {
+		IPSTAT_INC(ips_toosmall);
+		return;
 	}
 	ip = mtod(m, struct ip *);
 
@@ -520,14 +517,11 @@ ip_input(struct mbuf *m)
 		IPSTAT_INC(ips_badhlen);
 		goto bad;
 	}
-	if (hlen > m->m_len) {
-		m = m_pullup(m, hlen);
-		if (__predict_false(m == NULL)) {
-			IPSTAT_INC(ips_badhlen);
-			return;
-		}
-		ip = mtod(m, struct ip *);
+	if ((m = m_pullup(m, hlen)) == NULL) {
+		IPSTAT_INC(ips_badhlen);
+		return;
 	}
+	ip = mtod(m, struct ip *);
 
 	IP_PROBE(receive, NULL, NULL, ip, m->m_pkthdr.rcvif, ip, NULL);
 
@@ -970,17 +964,23 @@ ip_forward(struct mbuf *m, int srcrt)
 	sin->sin_len = sizeof(*sin);
 	sin->sin_addr = ip->ip_dst;
 	flowid = m->m_pkthdr.flowid;
-	ro.ro_nh = fib4_lookup(M_GETFIB(m), ip->ip_dst, 0, NHR_REF, flowid);
+	/*
+	 * The nexthop is not referenced: nexthops are destroyed through
+	 * NET_EPOCH_CALL(), so this one stays valid until we return, and
+	 * the route does not outlive this function.  With RT_NH_NOREF
+	 * ip_output() does not reference or release a nexthop of this
+	 * route either.
+	 */
+	ro.ro_flags = RT_NH_NOREF;
+	ro.ro_nh = fib4_lookup(M_GETFIB(m), ip->ip_dst, 0, NHR_NONE, flowid);
 	if (ro.ro_nh != NULL) {
 		if (ro.ro_nh->nh_flags & (NHF_BLACKHOLE | NHF_BROADCAST)) {
 			IPSTAT_INC(ips_cantforward);
 			m_freem(m);
-			NH_FREE(ro.ro_nh);
 			return;
 		}
 		if (ro.ro_nh->nh_flags & NHF_REJECT) {
 			IPSTAT_INC(ips_cantforward);
-			NH_FREE(ro.ro_nh);
 			icmp_error(m, ICMP_UNREACH, ICMP_UNREACH_HOST, 0, 0);
 			return;
 		}
@@ -1017,7 +1017,7 @@ ip_forward(struct mbuf *m, int srcrt)
 	if (mcopy != NULL) {
 		mcopy->m_len = min(ntohs(ip->ip_len), M_TRAILINGSPACE(mcopy));
 		mcopy->m_pkthdr.len = mcopy->m_len;
-		m_copydata(m, 0, mcopy->m_len, mtod(mcopy, caddr_t));
+		m_copydata(m, 0, mcopy->m_len, mtod(mcopy, void *));
 	}
 #ifdef IPSTEALTH
 	if (V_ipstealth == 0)
@@ -1027,7 +1027,6 @@ ip_forward(struct mbuf *m, int srcrt)
 	if (IPSEC_ENABLED(ipv4)) {
 		if ((error = IPSEC_FORWARD(ipv4, m)) != 0) {
 			/* mbuf consumed by IPsec */
-			RO_NHFREE(&ro);
 			m_freem(mcopy);
 			if (error != EINPROGRESS)
 				IPSTAT_INC(ips_cantforward);
@@ -1075,7 +1074,6 @@ ip_forward(struct mbuf *m, int srcrt)
 
 	if (error == EMSGSIZE && ro.ro_nh)
 		mtu = ro.ro_nh->nh_mtu;
-	RO_NHFREE(&ro);
 
 	if (error)
 		IPSTAT_INC(ips_cantforward);
@@ -1182,7 +1180,7 @@ ip_savecontrol(struct inpcb *inp, struct mbuf **mp, struct ip *ip,
 		} else {
 			microtime(&tv);
 		}
-		*mp = sbcreatecontrol((caddr_t)&tv, sizeof(tv), SCM_TIMESTAMP,
+		*mp = sbcreatecontrol(&tv, sizeof(tv), SCM_TIMESTAMP,
 		    SOL_SOCKET, M_NOWAIT);
 		if (*mp != NULL) {
 			mp = &(*mp)->m_next;

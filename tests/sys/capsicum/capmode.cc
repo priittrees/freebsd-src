@@ -10,6 +10,8 @@
 #include <sys/wait.h>
 #include <sys/time.h>
 #include <sys/resource.h>
+#include <sys/rtprio.h>
+#include <sys/thr.h>
 #include <sys/ptrace.h>
 #include <dirent.h>
 #include <net/if.h>
@@ -158,7 +160,7 @@ FORK_TEST_F(WithFiles, AllowedSocketSyscalls) {
   if (rc < 0) {
     EXPECT_EQ(EAGAIN, errno);
   }
-  char ch;
+  char ch = 'a';
   EXPECT_OK(write(fd_file_, &ch, sizeof(ch)));
 
   // These calls will fail for lack of e.g. a proper name to send to,
@@ -219,6 +221,91 @@ FORK_TEST_F(WithFiles, AllowedSocketSyscallsIfRoot) {
   free(req.ifcr_buffer);
 #endif
 #endif
+}
+
+// listen(2) on an unbound socket implicitly binds it to the wildcard address
+// and an ephemeral port, so it is not permitted in capability mode.
+static void CheckListenUnbound(int fd) {
+  EXPECT_CAPMODE(listen(fd, 1));
+  // Make sure that the first failure didn't leave the socket in a bad state.
+  EXPECT_CAPMODE(listen(fd, 1));
+
+  // The socket must not have been bound or made into a listening socket.
+  struct sockaddr_storage ss;
+  socklen_t len = sizeof(ss);
+  EXPECT_OK(getsockname(fd, (struct sockaddr *)&ss, &len));
+  if (ss.ss_family == AF_INET)
+    EXPECT_EQ(0, ((struct sockaddr_in *)&ss)->sin_port);
+  else
+    EXPECT_EQ(0, ((struct sockaddr_in6 *)&ss)->sin6_port);
+  int val;
+  len = sizeof(val);
+  EXPECT_OK(getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &val, &len));
+  EXPECT_EQ(0, val);
+}
+
+FORK_TEST(Capmode, DisallowedListenUnbound) {
+  int fd4 = socket(AF_INET, SOCK_STREAM, 0);
+  EXPECT_OK(fd4);
+  int fd6 = socket(AF_INET6, SOCK_STREAM, 0);
+  EXPECT_OK(fd6);
+
+  EXPECT_OK(cap_enter());  // Enter capability mode.
+
+  // Sockets created before entering capability mode.
+  CheckListenUnbound(fd4);
+  CheckListenUnbound(fd6);
+  close(fd4);
+  close(fd6);
+
+  // Sockets created in capability mode.
+  fd4 = socket(AF_INET, SOCK_STREAM, 0);
+  EXPECT_OK(fd4);
+  fd6 = socket(AF_INET6, SOCK_STREAM, 0);
+  EXPECT_OK(fd6);
+  CheckListenUnbound(fd4);
+  CheckListenUnbound(fd6);
+  close(fd4);
+  close(fd6);
+}
+
+// listen(2) is permitted on a socket bound before entering capability mode.
+static void CheckListenBound(int fd) {
+  EXPECT_OK(listen(fd, 1));
+  // Updating the backlog of a listening socket is also permitted.
+  EXPECT_OK(listen(fd, 5));
+
+  int val;
+  socklen_t len = sizeof(val);
+  EXPECT_OK(getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &val, &len));
+  EXPECT_NE(0, val);
+}
+
+FORK_TEST(Capmode, AllowedListenBound) {
+  struct sockaddr_in sin;
+  memset(&sin, 0, sizeof(sin));
+  sin.sin_family = AF_INET;
+  sin.sin_port = htons(0);
+  sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  int fd4 = socket(AF_INET, SOCK_STREAM, 0);
+  EXPECT_OK(fd4);
+  EXPECT_OK(bind(fd4, (sockaddr*)&sin, sizeof(sin)));
+
+  struct sockaddr_in6 sin6;
+  memset(&sin6, 0, sizeof(sin6));
+  sin6.sin6_family = AF_INET6;
+  sin6.sin6_port = htons(0);
+  sin6.sin6_addr = in6addr_loopback;
+  int fd6 = socket(AF_INET6, SOCK_STREAM, 0);
+  EXPECT_OK(fd6);
+  EXPECT_OK(bind(fd6, (sockaddr*)&sin6, sizeof(sin6)));
+
+  EXPECT_OK(cap_enter());  // Enter capability mode.
+
+  CheckListenBound(fd4);
+  CheckListenBound(fd6);
+  close(fd4);
+  close(fd6);
 }
 
 #ifdef HAVE_SEND_RECV_MMSG
@@ -731,4 +818,47 @@ FORK_TEST(Capmode, SelfKill) {
   EXPECT_EQ(2, signal_cnt);
 
   signal(SIGUSR1, original);
+}
+
+FORK_TEST(Capmode, SelfSched) {
+  pid_t me = getpid();
+  long my_tid, child_tid;
+  int pipefds[2];
+
+  EXPECT_OK(thr_self(&my_tid));
+  EXPECT_OK(pipe(pipefds));
+  pid_t child = fork();
+  if (child == 0) {
+    // Child: report thread ID, sleep and exit
+    thr_self(&child_tid);
+    write(pipefds[1], &child_tid, sizeof(child_tid));
+    sleep(1);
+    exit(0);
+  }
+  EXPECT_EQ((ssize_t)sizeof(child_tid),
+            read(pipefds[0], &child_tid, sizeof(child_tid)));
+
+  EXPECT_OK(cap_enter());  // Enter capability mode.
+
+  // Can only query or modify scheduling parameters of own pid.
+  struct sched_param sp;
+  EXPECT_CAPMODE(sched_getparam(child, &sp));
+  EXPECT_OK(sched_getparam(me, &sp));
+  EXPECT_CAPMODE(sched_setparam(child, &sp));
+  EXPECT_CAPMODE(sched_getscheduler(child));
+  int policy = sched_getscheduler(me);
+  EXPECT_OK(policy);
+  EXPECT_CAPMODE(sched_setscheduler(child, policy, &sp));
+  struct timespec ts;
+  EXPECT_CAPMODE(sched_rr_get_interval(child, &ts));
+  EXPECT_OK(sched_rr_get_interval(me, &ts));
+
+  struct rtprio rtp;
+  EXPECT_CAPMODE(rtprio(RTP_LOOKUP, child, &rtp));
+  EXPECT_OK(rtprio(RTP_LOOKUP, me, &rtp));
+  EXPECT_CAPMODE(rtprio_thread(RTP_LOOKUP, child_tid, &rtp));
+  EXPECT_OK(rtprio_thread(RTP_LOOKUP, my_tid, &rtp));
+
+  close(pipefds[0]);
+  close(pipefds[1]);
 }

@@ -541,14 +541,20 @@ freebsd10_pipe(struct thread *td, struct freebsd10_pipe_args *uap __unused)
 int
 sys_pipe2(struct thread *td, struct pipe2_args *uap)
 {
+	return (kern_pipe2(td, uap->fildes, uap->flags));
+}
+
+int
+kern_pipe2(struct thread *td, int *ufildes, int flags)
+{
 	int error, fildes[2];
 
-	if ((uap->flags & ~(O_CLOEXEC | O_CLOFORK | O_NONBLOCK)) != 0)
+	if ((flags & ~(O_CLOEXEC | O_CLOFORK | O_NONBLOCK)) != 0)
 		return (EINVAL);
-	error = kern_pipe(td, fildes, uap->flags, NULL, NULL);
+	error = kern_pipe(td, fildes, flags, NULL, NULL);
 	if (error)
 		return (error);
-	error = copyout(fildes, uap->fildes, 2 * sizeof(int));
+	error = copyout(fildes, ufildes, 2 * sizeof(int));
 	if (error) {
 		(void)kern_close(td, fildes[0]);
 		(void)kern_close(td, fildes[1]);
@@ -993,7 +999,7 @@ pipe_build_write_buffer(struct pipe *wpipe, struct uio *uio)
 }
 
 /*
- * Unwire the process buffer.
+ * Unwire the process buffer and end the direct write.
  */
 static void
 pipe_destroy_write_buffer(struct pipe *wpipe)
@@ -1008,6 +1014,12 @@ pipe_destroy_write_buffer(struct pipe *wpipe)
 	wpipe->pipe_state &= ~PIPE_DIRECTW;
 	vm_page_unhold_pages(wpipe->pipe_pages.ms, wpipe->pipe_pages.npages);
 	wpipe->pipe_pages.npages = 0;
+
+	/* Wake up writers waiting for PIPE_DIRECTW to clear. */
+	if ((wpipe->pipe_state & PIPE_WANTW) != 0) {
+		wpipe->pipe_state &= ~PIPE_WANTW;
+		wakeup(wpipe);
+	}
 }
 
 /*
@@ -1026,6 +1038,8 @@ pipe_clone_write_buffer(struct pipe *wpipe)
 	PIPE_LOCK_ASSERT(wpipe, MA_OWNED);
 	KASSERT((wpipe->pipe_state & PIPE_DIRECTW) != 0,
 	    ("%s: PIPE_DIRECTW not set on %p", __func__, wpipe));
+	KASSERT(wpipe->pipe_buffer.cnt == 0,
+	    ("%s: pipe buffer for %p is not empty", __func__, wpipe));
 
 	size = wpipe->pipe_pages.cnt;
 	pos = wpipe->pipe_pages.pos;
@@ -1125,10 +1139,12 @@ retry:
 		pipe_destroy_write_buffer(wpipe);
 		pipeselwakeup(wpipe);
 		error = EPIPE;
-	} else if (error == EINTR || error == ERESTART) {
+	} else if ((error == EINTR || error == ERESTART) &&
+	    wpipe->pipe_pages.cnt != 0) {
 		pipe_clone_write_buffer(wpipe);
 	} else {
 		pipe_destroy_write_buffer(wpipe);
+		pipeselwakeup(wpipe);
 	}
 	KASSERT((wpipe->pipe_state & PIPE_DIRECTW) == 0,
 	    ("pipe %p leaked PIPE_DIRECTW", wpipe));

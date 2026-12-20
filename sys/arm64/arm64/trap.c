@@ -249,6 +249,11 @@ external_abort(struct thread *td, struct trapframe *frame, uint64_t esr,
 		return;
 	}
 
+	if (td->td_intr_nesting_level == 0 && td->td_pcb->pcb_onfault != 0) {
+		frame->tf_elr = td->td_pcb->pcb_onfault;
+		return;
+	}
+
 	/*
 	 * Try to handle synchronous external aborts caused by
 	 * bus_space_peek() and/or bus_space_poke() functions.
@@ -327,6 +332,14 @@ data_abort(struct thread *td, struct trapframe *frame, uint64_t esr,
 
 	fault_va = far;
 	if (lower) {
+		/*
+		 * Don't allow user-mode faults in the kernel address space.
+		 */
+		if (__predict_false(ADDR_IS_KERNEL(far))) {
+			call_trapsignal(td, SIGSEGV, SEGV_MAPERR, (void *)far,
+			    ESR_ELx_EXCEPTION(esr));
+			return;
+		}
 		map = &td->td_proc->p_vmspace->vm_map;
 		if ((td->td_proc->p_md.md_tcr & TCR_TBI0) != 0)
 			fault_va = ADDR_MAKE_CANONICAL(far);

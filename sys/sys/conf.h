@@ -130,7 +130,8 @@ typedef int dumper_t(
 	void *_virtual,		/* Virtual (mapped) address. */
 	off_t _offset,		/* Byte-offset to write at. */
 	size_t _length);	/* Number of bytes to dump. */
-typedef int dumper_start_t(struct dumperinfo *di, void *key, uint32_t keysize);
+typedef int dumper_start_t(struct dumperinfo *di, struct kerneldumpheader *kdh,
+    void *key, uint32_t keysize);
 typedef int dumper_hdr_t(struct dumperinfo *di, struct kerneldumpheader *kdh);
 
 #endif /* _KERNEL */
@@ -177,6 +178,8 @@ typedef int dumper_hdr_t(struct dumperinfo *di, struct kerneldumpheader *kdh);
 #define	D_GIANTOK	0x00200000	/* suppress warning about using Giant */
 #define	D_NEEDGIANT	0x00400000	/* driver want Giant */
 #define	D_NEEDMINOR	0x00800000	/* driver uses clone_create() */
+#define	D_NONPASSABLE	0x01000000	/* file is not passable with
+					   SCM_RIGHTS or fork(2) */
 
 /*
  * Version numbers.

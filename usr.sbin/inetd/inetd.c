@@ -1470,7 +1470,8 @@ close_sep(struct servtab *sep)
 static int
 matchservent(const char *name1, const char *name2, const char *proto)
 {
-	char **alias, *p;
+	char **alias;
+	const char *p;
 	struct servent *se;
 
 	if (strcmp(proto, "unix") == 0) {
@@ -2094,9 +2095,9 @@ inetd_setproctitle(const char *a, int s)
 	if (getpeername(s, (struct sockaddr *)&ss, &size) == 0) {
 		getnameinfo((struct sockaddr *)&ss, size, pbuf, sizeof(pbuf),
 			    NULL, 0, NI_NUMERICHOST);
-		(void) sprintf(buf, "%s [%s]", a, pbuf);
+		(void) snprintf(buf, sizeof(buf), "%s [%s]", a, pbuf);
 	} else
-		(void) sprintf(buf, "%s", a);
+		(void) snprintf(buf, sizeof(buf), "%s", a);
 	setproctitle("%s", buf);
 }
 

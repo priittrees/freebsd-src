@@ -182,6 +182,8 @@ copy_thread(struct thread *td1, struct thread *td2)
 	/* Setup to release spin count in fork_exit(). */
 	td2->td_md.md_spinlock_count = 1;
 	td2->td_md.md_saved_flags = PSL_KERNEL | PSL_I;
+	td2->td_md.md_td_flags = td1->td_md.md_td_flags &
+	    TDF_MD_SPLITLOCK_AC;
 	pmap_thread_init_invl_gen(td2);
 
 	/*
@@ -509,9 +511,15 @@ cpu_procctl(struct thread *td, int idtype, id_t id, int com, void *data)
 			error = EINVAL;
 			break;
 		}
-		error = pget(id, PGET_CANSEE | PGET_NOTWEXIT | PGET_NOTID, &p);
-		if (error != 0)
-			break;
+		if (id == 0) {
+			p = curproc;
+			PROC_LOCK(p);
+		} else {
+			error = pget(id, PGET_CANSEE | PGET_NOTWEXIT |
+			    PGET_NOTID, &p);
+			if (error != 0)
+				break;
+		}
 		switch (com) {
 		case PROC_KPTI_CTL:
 			cpu_procctl_kpti_ctl(p, val);

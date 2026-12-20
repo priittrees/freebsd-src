@@ -48,7 +48,6 @@
 #endif
 
 #ifdef DEV_ACPI
-#include <contrib/dev/acpica/include/acpi.h>
 #include <dev/acpica/acpivar.h>
 #endif
 
@@ -626,7 +625,7 @@ static int
 gicv5_iwb_acpi_attach(device_t dev)
 {
 	struct gicv5_iwb_acpi_softc *sc;
-	u_int xref;
+	intptr_t xref;
 	int its_id;
 	int error;
 	int pxm;

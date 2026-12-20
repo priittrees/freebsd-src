@@ -1,30 +1,8 @@
 #! /bin/sh
 #
+# Copyright (c) 2010 Gordon Tetlow
+#
 # SPDX-License-Identifier: BSD-2-Clause
-#
-#  Copyright (c) 2010 Gordon Tetlow
-#  All rights reserved.
-#
-#  Redistribution and use in source and binary forms, with or without
-#  modification, are permitted provided that the following conditions
-#  are met:
-#  1. Redistributions of source code must retain the above copyright
-#     notice, this list of conditions and the following disclaimer.
-#  2. Redistributions in binary form must reproduce the above copyright
-#     notice, this list of conditions and the following disclaimer in the
-#     documentation and/or other materials provided with the distribution.
-#
-#  THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
-#  ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-#  IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-#  ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
-#  FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
-#  DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
-#  OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
-#  HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
-#  LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
-#  OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
-#  SUCH DAMAGE.
 #
 
 # Rendering a manual page is fast. Even a manual page several 100k in size
@@ -330,7 +308,7 @@ man_check_for_so() {
 		case "$line" in
                '.so /'*) break ;; # ignore absolute path
                '.so '*) trim "${line#.so}"
-			decho "$manpage includes $tstri level=$counter_so"
+			decho "$manpage includes $tstr level=$counter_so"
 
 			# Glob and check for the file.
 			if ! check_man "$1/$tstr" ""; then
@@ -616,7 +594,8 @@ man_parse_opts() {
 		K)	Kflag=Kflag
 			REGEXP=$OPTARG ;;
 		M)	MANPATH=$OPTARG ;;
-		P)	MANPAGER=$OPTARG ;;
+		P)	MANPAGER=$OPTARG
+			Pflag=Pflag ;;
 		S)	MANSECT=$OPTARG ;;
 		a)	aflag=aflag ;;
 		d)	debug=$(( $debug + 1 )) ;;
@@ -747,7 +726,7 @@ man_setup_locale() {
 				man_country="${lang_cc#*_}"
 				man_charset="${locstr#*.}"
 				locpaths="$locstr"
-				locpaths="$locpaths:$man_lang.$man_charset"
+				locpaths="$locpaths:$man_lang.$man_charset:$man_lang"
 				if [ "$man_lang" != "en" ]; then
 					locpaths="$locpaths:en.$man_charset"
 				fi
@@ -963,7 +942,9 @@ setup_cattool() {
 # Correctly sets $MANPAGER
 setup_pager() {
 	# Setup pager.
-	if [ -z "$MANPAGER" ]; then
+	if [ -z "$Pflag" ] && [ ! -t 1 ]; then
+		MANPAGER=cat
+	elif [ -z "$MANPAGER" ]; then
 		if [ -n "$MANCOLOR" ]; then
 			MANPAGER="less -sR"
 		else

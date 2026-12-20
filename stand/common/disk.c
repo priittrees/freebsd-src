@@ -419,15 +419,17 @@ disk_parsedev(struct devdesc **idev, const char *devspec, const char **path)
 
 	/*
 	 * disk names look approximately like:
-	 *	v?disk([0-9]+(p[0-9]+|s[a-z])?)?:
-	 * so skip over the initial bit. We don't have access to the devsw
-	 * to check the name.
+	 *	<name>([0-9]+(p[0-9]+|s[a-z])?)?:
+	 * so skip over the alphabetic device name -- we don't have access to
+	 * the devsw to check it against dv_name, and hardcoding "disk"/
+	 * "vdisk" here means devformat()'s "%s%d" (or disk_fmtdev()'s own
+	 * output) for any other disk_parsedev-using devsw can't be parsed
+	 * back.
 	 */
-	if (strncmp(devspec, "disk", 4) == 0)
-		np = devspec + 4;
-	else if (strncmp(devspec, "vdisk", 5) == 0)
-		np = devspec + 5;
-	else
+	np = devspec;
+	while (isalpha(*np))
+		np++;
+	if (np == devspec)
 		return (EINVAL);
 	unit = -1;
 	/*

@@ -60,14 +60,8 @@ OLD_FILES+=etc/devd/power_profile.conf
 .endif
 
 .if ${MK_APM} == no
-OLD_FILES+=etc/rc.d/apm
-OLD_FILES+=etc/rc.d/apmd
-OLD_FILES+=etc/apmd.conf
 OLD_FILES+=usr/sbin/apm
-OLD_FILES+=usr/share/examples/etc/apmd.conf
-.elif ${TARGET_ARCH} != "i386"
-OLD_FILES+=etc/rc.d/apm
-OLD_FILES+=etc/rc.d/apmd
+OLD_FILES+=usr/share/man/man8/apm.8.gz
 .endif
 
 .if ${MK_AT} == no
@@ -166,6 +160,9 @@ OLD_FILES+=usr/share/examples/bhyve/vmrun.sh
 OLD_FILES+=usr/share/man/man8/bhyve.8.gz
 OLD_FILES+=usr/share/man/man8/bhyveload.8.gz
 OLD_DIRS+=usr/share/examples/bhyve
+OLD_FILES+=usr/tests/usr.sbin/bhyve/Kyuafile
+OLD_FILES+=usr/tests/usr.sbin/bhyve/bhyve_test
+OLD_DIRS+=usr/tests/usr.sbin/bhyve
 .endif
 
 .if ${MK_BLOCKLIST} == no
@@ -1436,6 +1433,22 @@ OLD_FILES+=usr/share/man/man1/llvm-pdbutil.1.gz
 OLD_FILES+=usr/share/man/man1/opt.1.gz
 .endif
 
+.if ${MK_CDDL} == no
+CDDL_TEST_DIRS=	cddl
+. for d in ${CDDL_TEST_DIRS}
+.  if exists(${DESTDIR}${TESTSBASE}/${d}/)
+# Bug 299650: do not prune empty directories created by
+# `etc/mtree/BSD.tests.dist`.
+#
+# Read https://reviews.freebsd.org/D60928 for more details.
+#TESTS_DIRS!=find ${DESTDIR}${TESTSBASE}/${d}/ -type d | sed -e 's,^${DESTDIR}/,,'; echo
+#OLD_DIRS+=${TESTS_DIRS}
+TESTS_FILES!=find ${DESTDIR}${TESTSBASE}/${d}/ -type f | sed -e 's,^${DESTDIR}/,,'; echo
+OLD_FILES+=${TESTS_FILES}
+.  endif
+. endfor
+.endif
+
 .if ${MK_CLANG_EXTRAS} == no && ${MK_CLANG_FORMAT} == no
 OLD_FILES+=usr/bin/clang-format
 .endif
@@ -1670,6 +1683,32 @@ OLD_DIRS+=usr/lib${libcompat}/dtrace
 OLD_DIRS+=usr/libexec/dwatch
 OLD_DIRS+=usr/share/dtrace/toolkit
 OLD_DIRS+=usr/share/dtrace
+
+CTFCONVERT_TEST_DIRS=	cddl/usr.bin/ctfconvert
+. for d in ${CTFCONVERT_TEST_DIRS}
+.  if exists(${DESTDIR}${TESTSBASE}/${d}/)
+TESTS_DIRS!=find ${DESTDIR}${TESTSBASE}/${d}/ -type d | sed -e 's,^${DESTDIR}/,,'; echo
+OLD_DIRS+=${TESTS_DIRS}
+TESTS_FILES!=find ${DESTDIR}${TESTSBASE}/${d}/ -type f | sed -e 's,^${DESTDIR}/,,'; echo
+OLD_FILES+=${TESTS_FILES}
+.  endif
+. endfor
+.endif
+
+.if ${MK_DTRACE_TESTS} == no
+DTRACE_TEST_DIRS=	cddl/usr.sbin/dtrace
+. for d in ${DTRACE_TEST_DIRS}
+.  if exists(${DESTDIR}${TESTSBASE}/${d}/)
+# Bug 299650: do not prune empty directories created by
+# `etc/mtree/BSD.tests.dist`.
+#
+# Read https://reviews.freebsd.org/D60928 for more details.
+#TESTS_DIRS!=find ${DESTDIR}${TESTSBASE}/${d}/ -type d | sed -e 's,^${DESTDIR}/,,'; echo
+#OLD_DIRS+=${TESTS_DIRS}
+TESTS_FILES!=find ${DESTDIR}${TESTSBASE}/${d}/ -type f | sed -e 's,^${DESTDIR}/,,'; echo
+OLD_FILES+=${TESTS_FILES}
+.  endif
+. endfor
 .endif
 
 .if ${MK_EE} == no
@@ -1693,9 +1732,11 @@ OLD_FILES+=usr/share/nls/uk_UA.KOI8-U/ee.cat
 .if ${MK_EFI} == no
 OLD_FILES+=usr/sbin/efibootmgr
 OLD_FILES+=usr/sbin/efidp
+OLD_FILES+=usr/sbin/efisign
 OLD_FILES+=usr/sbin/efivar
 OLD_FILES+=usr/sbin/uefisign
-OLD_FILES+=usr/share/examples/uefisign/uefikeys
+OLD_FILES+=usr/share/examples/efisign/uefikeys
+OLD_DIRS+=usr/share/examples/efisign
 .endif
 
 .if ${MK_EXAMPLES} == no
@@ -1791,8 +1832,6 @@ OLD_FILES+=usr/share/examples/ipfw/change_rules.sh
 OLD_FILES+=usr/share/examples/jails/README
 OLD_FILES+=usr/share/examples/jails/VIMAGE
 OLD_FILES+=usr/share/examples/jails/jail.xxx.conf
-OLD_FILES+=usr/share/examples/jails/jib
-OLD_FILES+=usr/share/examples/jails/jng
 OLD_FILES+=usr/share/examples/jails/rc.conf.jails
 OLD_FILES+=usr/share/examples/jails/rcjail.xxx.conf
 OLD_FILES+=usr/share/examples/kld/Makefile
@@ -1967,9 +2006,9 @@ OLD_FILES+=usr/tests/share/examples/tests/tap/cp_test
 OLD_FILES+=usr/tests/share/examples/tests/tap/file1
 OLD_FILES+=usr/tests/share/examples/tests/tap/printf_test
 OLD_FILES+=usr/tests/share/examples/tests/Kyuafile
+OLD_FILES+=usr/share/examples/efisign/uefikeys
 OLD_FILES+=usr/share/examples/tcsh/complete.tcsh
 OLD_FILES+=usr/share/examples/tcsh/csh-mode.el
-OLD_FILES+=usr/share/examples/uefisign/uefikeys
 OLD_FILES+=usr/share/examples/ypldap/ypldap.conf
 OLD_DIRS+=usr/share/examples
 OLD_DIRS+=usr/share/examples/BSD_daemon
@@ -1982,6 +2021,7 @@ OLD_DIRS+=usr/share/examples/csh
 OLD_DIRS+=usr/share/examples/diskless
 OLD_DIRS+=usr/share/examples/dma
 OLD_DIRS+=usr/share/examples/dwatch
+OLD_DIRS+=usr/share/examples/efisign
 OLD_DIRS+=usr/share/examples/etc
 OLD_DIRS+=usr/share/examples/etc/defaults
 OLD_DIRS+=usr/share/examples/find_interface
@@ -2032,7 +2072,6 @@ OLD_DIRS+=usr/share/examples/sunrpc/dir
 OLD_DIRS+=usr/share/examples/sunrpc/msg
 OLD_DIRS+=usr/share/examples/sunrpc/sort
 OLD_DIRS+=usr/share/examples/tcsh
-OLD_DIRS+=usr/share/examples/uefisign
 OLD_DIRS+=usr/share/examples/ypldap
 OLD_DIRS+=usr/tests/share/examples/tests/atf
 OLD_DIRS+=usr/tests/share/examples/tests/plain
@@ -2711,11 +2750,15 @@ OLD_FILES+=usr/share/man/man8/iscsid.8.gz
 OLD_FILES+=etc/rc.d/jail
 OLD_FILES+=usr/sbin/jail
 OLD_FILES+=usr/sbin/jexec
+OLD_FILES+=usr/sbin/jib
 OLD_FILES+=usr/sbin/jls
+OLD_FILES+=usr/sbin/jng
 OLD_FILES+=usr/share/man/man5/jail.conf.5.gz
 OLD_FILES+=usr/share/man/man8/jail.8.gz
 OLD_FILES+=usr/share/man/man8/jexec.8.gz
+OLD_FILES+=usr/share/man/man8/jib.8.gz
 OLD_FILES+=usr/share/man/man8/jls.8.gz
+OLD_FILES+=usr/share/man/man8/jng.8.gz
 .endif
 
 .if ${MK_KDUMP} == no
@@ -3935,13 +3978,6 @@ OLD_FILES+=usr/share/man/man1/llvm-profdata.1.gz
 .endif
 
 .if ${MK_LOCALES} == no
-OLD_DIRS+=usr/share/locale/af_ZA.ISO8859-15
-OLD_FILES+=usr/share/locale/af_ZA.ISO8859-15/LC_COLLATE
-OLD_FILES+=usr/share/locale/af_ZA.ISO8859-15/LC_CTYPE
-OLD_FILES+=usr/share/locale/af_ZA.ISO8859-15/LC_MESSAGES
-OLD_FILES+=usr/share/locale/af_ZA.ISO8859-15/LC_MONETARY
-OLD_FILES+=usr/share/locale/af_ZA.ISO8859-15/LC_NUMERIC
-OLD_FILES+=usr/share/locale/af_ZA.ISO8859-15/LC_TIME
 OLD_DIRS+=usr/share/locale/af_ZA.ISO8859-1
 OLD_FILES+=usr/share/locale/af_ZA.ISO8859-1/LC_COLLATE
 OLD_FILES+=usr/share/locale/af_ZA.ISO8859-1/LC_CTYPE
@@ -3949,6 +3985,13 @@ OLD_FILES+=usr/share/locale/af_ZA.ISO8859-1/LC_MESSAGES
 OLD_FILES+=usr/share/locale/af_ZA.ISO8859-1/LC_MONETARY
 OLD_FILES+=usr/share/locale/af_ZA.ISO8859-1/LC_NUMERIC
 OLD_FILES+=usr/share/locale/af_ZA.ISO8859-1/LC_TIME
+OLD_DIRS+=usr/share/locale/af_ZA.ISO8859-15
+OLD_FILES+=usr/share/locale/af_ZA.ISO8859-15/LC_COLLATE
+OLD_FILES+=usr/share/locale/af_ZA.ISO8859-15/LC_CTYPE
+OLD_FILES+=usr/share/locale/af_ZA.ISO8859-15/LC_MESSAGES
+OLD_FILES+=usr/share/locale/af_ZA.ISO8859-15/LC_MONETARY
+OLD_FILES+=usr/share/locale/af_ZA.ISO8859-15/LC_NUMERIC
+OLD_FILES+=usr/share/locale/af_ZA.ISO8859-15/LC_TIME
 OLD_DIRS+=usr/share/locale/af_ZA.UTF-8
 OLD_FILES+=usr/share/locale/af_ZA.UTF-8/LC_COLLATE
 OLD_FILES+=usr/share/locale/af_ZA.UTF-8/LC_CTYPE
@@ -4565,6 +4608,20 @@ OLD_FILES+=usr/share/locale/eu_ES.UTF-8/LC_MESSAGES
 OLD_FILES+=usr/share/locale/eu_ES.UTF-8/LC_MONETARY
 OLD_FILES+=usr/share/locale/eu_ES.UTF-8/LC_NUMERIC
 OLD_FILES+=usr/share/locale/eu_ES.UTF-8/LC_TIME
+OLD_DIRS+=usr/share/locale/fa_AF.UTF-8
+OLD_FILES+=usr/share/locale/fa_AF.UTF-8/LC_COLLATE
+OLD_FILES+=usr/share/locale/fa_AF.UTF-8/LC_CTYPE
+OLD_FILES+=usr/share/locale/fa_AF.UTF-8/LC_MESSAGES
+OLD_FILES+=usr/share/locale/fa_AF.UTF-8/LC_MONETARY
+OLD_FILES+=usr/share/locale/fa_AF.UTF-8/LC_NUMERIC
+OLD_FILES+=usr/share/locale/fa_AF.UTF-8/LC_TIME
+OLD_DIRS+=usr/share/locale/fa_IR.UTF-8
+OLD_FILES+=usr/share/locale/fa_IR.UTF-8/LC_COLLATE
+OLD_FILES+=usr/share/locale/fa_IR.UTF-8/LC_CTYPE
+OLD_FILES+=usr/share/locale/fa_IR.UTF-8/LC_MESSAGES
+OLD_FILES+=usr/share/locale/fa_IR.UTF-8/LC_MONETARY
+OLD_FILES+=usr/share/locale/fa_IR.UTF-8/LC_NUMERIC
+OLD_FILES+=usr/share/locale/fa_IR.UTF-8/LC_TIME
 OLD_DIRS+=usr/share/locale/fi_FI.ISO8859-1
 OLD_FILES+=usr/share/locale/fi_FI.ISO8859-1/LC_COLLATE
 OLD_FILES+=usr/share/locale/fi_FI.ISO8859-1/LC_CTYPE
@@ -4670,6 +4727,13 @@ OLD_FILES+=usr/share/locale/fr_FR.UTF-8/LC_MESSAGES
 OLD_FILES+=usr/share/locale/fr_FR.UTF-8/LC_MONETARY
 OLD_FILES+=usr/share/locale/fr_FR.UTF-8/LC_NUMERIC
 OLD_FILES+=usr/share/locale/fr_FR.UTF-8/LC_TIME
+OLD_DIRS+=usr/share/locale/ga_IE.UTF-8
+OLD_FILES+=usr/share/locale/ga_IE.UTF-8/LC_COLLATE
+OLD_FILES+=usr/share/locale/ga_IE.UTF-8/LC_CTYPE
+OLD_FILES+=usr/share/locale/ga_IE.UTF-8/LC_MESSAGES
+OLD_FILES+=usr/share/locale/ga_IE.UTF-8/LC_MONETARY
+OLD_FILES+=usr/share/locale/ga_IE.UTF-8/LC_NUMERIC
+OLD_FILES+=usr/share/locale/ga_IE.UTF-8/LC_TIME
 OLD_DIRS+=usr/share/locale/he_IL.UTF-8
 OLD_FILES+=usr/share/locale/he_IL.UTF-8/LC_COLLATE
 OLD_FILES+=usr/share/locale/he_IL.UTF-8/LC_CTYPE
@@ -4694,7 +4758,6 @@ OLD_FILES+=usr/share/locale/hi_IN.UTF-8/LC_TIME
 OLD_DIRS+=usr/share/locale/hr_HR.ISO8859-2
 OLD_FILES+=usr/share/locale/hr_HR.ISO8859-2/LC_COLLATE
 OLD_FILES+=usr/share/locale/hr_HR.ISO8859-2/LC_CTYPE
-OLD_FILES+=usr/share/locale/hr_HR.ISO8859-2/LC_MESSAGES
 OLD_FILES+=usr/share/locale/hr_HR.ISO8859-2/LC_MONETARY
 OLD_FILES+=usr/share/locale/hr_HR.ISO8859-2/LC_NUMERIC
 OLD_FILES+=usr/share/locale/hr_HR.ISO8859-2/LC_TIME
@@ -4904,14 +4967,12 @@ OLD_FILES+=usr/share/locale/nb_NO.UTF-8/LC_TIME
 OLD_DIRS+=usr/share/locale/nl_BE.ISO8859-1
 OLD_FILES+=usr/share/locale/nl_BE.ISO8859-1/LC_COLLATE
 OLD_FILES+=usr/share/locale/nl_BE.ISO8859-1/LC_CTYPE
-OLD_FILES+=usr/share/locale/nl_BE.ISO8859-1/LC_MESSAGES
 OLD_FILES+=usr/share/locale/nl_BE.ISO8859-1/LC_MONETARY
 OLD_FILES+=usr/share/locale/nl_BE.ISO8859-1/LC_NUMERIC
 OLD_FILES+=usr/share/locale/nl_BE.ISO8859-1/LC_TIME
 OLD_DIRS+=usr/share/locale/nl_BE.ISO8859-15
 OLD_FILES+=usr/share/locale/nl_BE.ISO8859-15/LC_COLLATE
 OLD_FILES+=usr/share/locale/nl_BE.ISO8859-15/LC_CTYPE
-OLD_FILES+=usr/share/locale/nl_BE.ISO8859-15/LC_MESSAGES
 OLD_FILES+=usr/share/locale/nl_BE.ISO8859-15/LC_MONETARY
 OLD_FILES+=usr/share/locale/nl_BE.ISO8859-15/LC_NUMERIC
 OLD_FILES+=usr/share/locale/nl_BE.ISO8859-15/LC_TIME
@@ -5104,6 +5165,12 @@ OLD_FILES+=usr/share/locale/sl_SI.UTF-8/LC_MESSAGES
 OLD_FILES+=usr/share/locale/sl_SI.UTF-8/LC_MONETARY
 OLD_FILES+=usr/share/locale/sl_SI.UTF-8/LC_NUMERIC
 OLD_FILES+=usr/share/locale/sl_SI.UTF-8/LC_TIME
+OLD_DIRS+=usr/share/locale/sr_RS.ISO8859-2
+OLD_FILES+=usr/share/locale/sr_RS.ISO8859-2/LC_COLLATE
+OLD_FILES+=usr/share/locale/sr_RS.ISO8859-2/LC_CTYPE
+OLD_FILES+=usr/share/locale/sr_RS.ISO8859-2/LC_MONETARY
+OLD_FILES+=usr/share/locale/sr_RS.ISO8859-2/LC_NUMERIC
+OLD_FILES+=usr/share/locale/sr_RS.ISO8859-2/LC_TIME
 OLD_DIRS+=usr/share/locale/sr_RS.ISO8859-5
 OLD_FILES+=usr/share/locale/sr_RS.ISO8859-5/LC_COLLATE
 OLD_FILES+=usr/share/locale/sr_RS.ISO8859-5/LC_CTYPE
@@ -5118,13 +5185,6 @@ OLD_FILES+=usr/share/locale/sr_RS.UTF-8/LC_MESSAGES
 OLD_FILES+=usr/share/locale/sr_RS.UTF-8/LC_MONETARY
 OLD_FILES+=usr/share/locale/sr_RS.UTF-8/LC_NUMERIC
 OLD_FILES+=usr/share/locale/sr_RS.UTF-8/LC_TIME
-OLD_DIRS+=usr/share/locale/sr_RS.ISO8859-2
-OLD_FILES+=usr/share/locale/sr_RS.ISO8859-2/LC_COLLATE
-OLD_FILES+=usr/share/locale/sr_RS.ISO8859-2/LC_CTYPE
-OLD_FILES+=usr/share/locale/sr_RS.ISO8859-2/LC_MESSAGES
-OLD_FILES+=usr/share/locale/sr_RS.ISO8859-2/LC_MONETARY
-OLD_FILES+=usr/share/locale/sr_RS.ISO8859-2/LC_NUMERIC
-OLD_FILES+=usr/share/locale/sr_RS.ISO8859-2/LC_TIME
 OLD_DIRS+=usr/share/locale/sr_RS.UTF-8@latin
 OLD_FILES+=usr/share/locale/sr_RS.UTF-8@latin/LC_COLLATE
 OLD_FILES+=usr/share/locale/sr_RS.UTF-8@latin/LC_CTYPE
@@ -5263,7 +5323,6 @@ OLD_FILES+=usr/share/locale/zh_TW.Big5/LC_COLLATE
 OLD_FILES+=usr/share/locale/zh_TW.Big5/LC_CTYPE
 OLD_FILES+=usr/share/locale/zh_TW.Big5/LC_MESSAGES
 OLD_FILES+=usr/share/locale/zh_TW.Big5/LC_MONETARY
-OLD_FILES+=usr/share/locale/zh_TW.Big5/LC_NUMERIC
 OLD_FILES+=usr/share/locale/zh_TW.Big5/LC_TIME
 OLD_DIRS+=usr/share/locale/zh_TW.UTF-8
 OLD_FILES+=usr/share/locale/zh_TW.UTF-8/LC_COLLATE
@@ -6968,6 +7027,9 @@ OLD_FILES+=usr/share/man/man8/pkg-serve.8.gz
 .if ${MK_PKGBOOTSTRAP} == no
 OLD_FILES+=usr/sbin/pkg
 OLD_FILES+=usr/share/man/man7/pkg.7.gz
+OLD_FILES+=usr/tests/usr.sbin/pkg/Kyuafile
+OLD_FILES+=usr/tests/usr.sbin/pkg/pkg_test
+OLD_DIRS+=usr/tests/usr.sbin/pkg
 .endif
 
 .if ${MK_PMC} == no
@@ -9436,6 +9498,23 @@ OLD_FILES+=usr/share/zfs/compatibility.d/zol-0.7
 OLD_FILES+=usr/share/zfs/compatibility.d/zol-0.8
 OLD_DIRS+=usr/share/zfs/compatibility.d
 OLD_DIRS+=usr/share/zfs
+.endif
+
+.if ${MK_ZFS_TESTS} == no
+ZFS_TEST_DIRS=	cddl/usr.bin/ztest
+ZFS_TEST_DIRS+=	cddl/usr.sbin/zfsd
+. for d in ${ZFS_TEST_DIRS}
+.  if exists(${DESTDIR}${TESTSBASE}/${d}/)
+# Bug 299650: do not prune empty directories created by
+# `etc/mtree/BSD.tests.dist`.
+#
+# Read https://reviews.freebsd.org/D60928 for more details.
+#TESTS_DIRS!=find ${DESTDIR}${TESTSBASE}/${d}/ -type d | sed -e 's,^${DESTDIR}/,,'; echo
+#OLD_DIRS+=${TESTS_DIRS}
+TESTS_FILES!=find ${DESTDIR}${TESTSBASE}/${d}/ -type f | sed -e 's,^${DESTDIR}/,,'; echo
+OLD_FILES+=${TESTS_FILES}
+.  endif
+. endfor
 .endif
 
 .if ${MK_ZONEINFO} == no

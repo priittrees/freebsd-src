@@ -26,6 +26,9 @@
 # should be listed in /usr/src/tools/build/mk/OptionalObsoleteFiles.inc
 # instead of in this file.
 #
+# Kernel modules should not be listed here as their paths vary and they
+# are automatically rotated out by installkernel.
+#
 # Before you commit changes to this file please check if any entries in
 # tools/build/mk/OptionalObsoleteFiles.inc can be removed. The following
 # command tells which files are listed more than once regardless of some
@@ -51,7 +54,167 @@
 #   xargs -n1 | sort | uniq -d;
 # done
 
+# 20261213: Move jib and jng from share/examples/jails to usr.sbin
+OLD_FILES+=usr/share/examples/jails/jib
+OLD_FILES+=usr/share/examples/jails/jng
+
+# 20261211: Convert subr_unit test to an ATF test
+OLD_FILES+=usr/tests/sys/kern/subr_unit_test
+
+# 20261211: fwe(4) removed
+OLD_FILES+=usr/share/man/man4/fwe.4.gz
+OLD_FILES+=usr/share/man/man4/if_fwe.4.gz
+
+# 20261207: Removal of iflib mp_ring
+OLD_FILES+=usr/include/net/mp_ring.h
+
+# 20261201: mbuf_test removed
+OLD_FILES+=usr/tests/sys/sys/mbuf_test
+
+# 20261201: Removal of pnpinfo(8)
+OLD_FILES+=usr/share/man/man8/pnpinfo.8.gz
+OLD_FILES+=usr/sbin/pnpinfo
+
+# 20261201: Removal of i386 kernel and i386-only drivers
+.if ${MACHINE} == "i386"
+OLD_FILES+=usr/include/machine/acpica_machdep.h
+OLD_FILES+=usr/include/machine/apm_segments.h
+OLD_FILES+=usr/include/machine/bus.h
+OLD_FILES+=usr/include/machine/bus_dma.h
+OLD_FILES+=usr/include/machine/clock.h
+OLD_FILES+=usr/include/machine/cputypes.h
+OLD_FILES+=usr/include/machine/db_machdep.h
+OLD_FILES+=usr/include/machine/dump.h
+OLD_FILES+=usr/include/machine/elan_mmcr.h
+OLD_FILES+=usr/include/machine/fdt.h
+OLD_FILES+=usr/include/machine/fpu.h
+OLD_FILES+=usr/include/machine/frame.h
+OLD_FILES+=usr/include/machine/gdb_machdep.h
+OLD_FILES+=usr/include/machine/in_cksum.h
+OLD_FILES+=usr/include/machine/intr_machdep.h
+OLD_FILES+=usr/include/machine/iodev.h
+OLD_FILES+=usr/include/machine/iommu.h
+OLD_FILES+=usr/include/machine/kdb.h
+OLD_FILES+=usr/include/machine/kexec.h
+OLD_FILES+=usr/include/machine/md_var.h
+OLD_FILES+=usr/include/machine/memdev.h
+OLD_FILES+=usr/include/machine/nexusvar.h
+OLD_FILES+=usr/include/machine/ofw_machdep.h
+OLD_FILES+=usr/include/machine/pcb_ext.h
+OLD_FILES+=usr/include/machine/pci_cfgreg.h
+OLD_FILES+=usr/include/machine/pmap_base.h
+OLD_FILES+=usr/include/machine/pmap_nopae.h
+OLD_FILES+=usr/include/machine/resource.h
+OLD_FILES+=usr/include/machine/sf_buf.h
+OLD_FILES+=usr/include/machine/smapi.h
+OLD_FILES+=usr/include/machine/smp.h
+OLD_FILES+=usr/include/machine/tss.h
+.endif
+OLD_FILES+=usr/include/i386/md_var.h
+OLD_FILES+=usr/share/man/man4/i386/CPU_ELAN.4.gz
+OLD_FILES+=usr/share/man/man4/i386/CPU_SOEKRIS.4.gz
+OLD_FILES+=usr/share/man/man4/i386/PAE.4.gz
+OLD_FILES+=usr/share/man/man4/i386/longrun.4.gz
+OLD_FILES+=usr/share/man/man4/i386/npx.4.gz
+OLD_FILES+=usr/share/man/man4/i386/pae.4.gz
+OLD_FILES+=usr/share/man/man4/i386/pnp.4.gz
+OLD_FILES+=usr/share/man/man4/i386/pnpbios.4.gz
+OLD_FILES+=usr/share/man/man4/i386/smapi.4.gz
+OLD_DIRS+=usr/share/man/man4/i386
+OLD_FILES+=usr/share/man/man4/CPU_ELAN.4.gz
+OLD_FILES+=usr/share/man/man4/CPU_SOEKRIS.4.gz
+OLD_FILES+=usr/share/man/man4/PAE.4.gz
+OLD_FILES+=usr/share/man/man4/longrun.4.gz
+OLD_FILES+=usr/share/man/man4/npx.4.gz
+OLD_FILES+=usr/share/man/man4/pae.4.gz
+OLD_FILES+=usr/share/man/man4/pnp.4.gz
+OLD_FILES+=usr/share/man/man4/pnpbios.4.gz
+OLD_FILES+=usr/share/man/man4/smapi.4.gz
+
+# 20261201: Retire glxsb(4)
+OLD_FILES+=usr/share/man/man4/i386/glxsb.4.gz
+OLD_FILES+=usr/share/man/man4/glxsb.4.gz
+
+# 20261201: Retire glxiic(4)
+OLD_FILES+=usr/share/man/man4/i386/glxiic.4.gz
+OLD_FILES+=usr/share/man/man4/glxiic.4.gz
+
+# 20261201: Retire vte(4)
+OLD_FILES+=usr/share/man/man4/vte.4.gz
+OLD_FILES+=usr/share/man/man4/if_vte.4.gz
+
+# 20261201: Retire vpd(4)
+OLD_FILES+=usr/share/man/man4/i386/vpd.4.gz
+OLD_FILES+=usr/share/man/man4/vpd.4.gz
+
+# 20261201: Retire sbni(4)
+OLD_FILES+=usr/share/man/man4/i386/if_sbni.4.gz
+OLD_FILES+=usr/share/man/man4/i386/sbni.4.gz
+OLD_FILES+=usr/share/man/man4/if_sbni.4.gz
+OLD_FILES+=usr/share/man/man4/sbni.4.gz
+
+# 20261201: Retire pst(4)
+OLD_FILES+=usr/share/man/man4/pst.4.gz
+
+# 20261201: Retire pcf(4)
+OLD_FILES+=usr/share/man/man4/pcf.4.gz
+
+# 20261201: Retire pbio(4)
+OLD_FILES+=usr/include/dev/pbio/pbioio.h
+OLD_DIRS+=usr/include/dev/pbio
+OLD_FILES+=usr/share/man/man4/i386/pbio.4.gz
+OLD_FILES+=usr/share/man/man4/pbio.4.gz
+
+# 20261201: Retire tdfx(4)
+OLD_FILES+=usr/share/man/man4/tdfx.4.gz
+OLD_FILES+=usr/share/man/man4/tdfx_linux.4.gz
+
+# 20261120: uefisign(8) -> efisign(8) collateral damage
+OLD_FILES+=usr/share/examples/uefisign/uefikeys
+OLD_DIRS+=usr/share/examples/uefisign
+
+# 20261020: Regenerate trust store
+OLD_FILES+=usr/share/certs/trusted/Atos_TrustedRoot_2011.pem
+OLD_FILES+=usr/share/certs/trusted/SecureSign_Root_CA12.pem
+OLD_FILES+=usr/share/certs/trusted/ePKI_Root_Certification_Authority.pem
+OLD_FILES+=usr/share/certs/trusted/emSign_ECC_Root_CA_-_C3.pem
+OLD_FILES+=usr/share/certs/trusted/emSign_ECC_Root_CA_-_G3.pem
+OLD_FILES+=usr/share/certs/trusted/emSign_Root_CA_-_C1.pem
+OLD_FILES+=usr/share/certs/untrusted/Entrust_Root_Certification_Authority.pem
+
+# 20261012: Removed <sys/kpilite.h>
+OLD_FILES+=usr/include/sys/kpilite.h
+
+# 20261008: replaced with ATF test
+OLD_FILES+=usr/tests/usr.bin/ncal/legacy_test
+OLD_FILES+=usr/tests/usr.bin/ncal/regress.sh
+
+# 20260930: apm(8) only displays ACPI status
+OLD_FILES+=etc/rc.d/apm
+
+# 20260930: apm(4) not i386-specific
+OLD_FILES+=usr/share/man/man4/i386/apm.4.gz
+
+# 20260930: apmd(8) removed
+OLD_FILES+=etc/apmd.conf
+OLD_FILES+=etc/rc.d/apmd
+OLD_FILES+=usr/share/examples/etc/apmd.conf
+OLD_FILES+=usr/share/man/man8/apmd.8.gz
+OLD_FILES+=usr/sbin/apmd
+
+# 20260918: lesskey(1) removed, lesskey(5) man page added
+OLD_FILES+=usr/bin/lesskey
+OLD_FILES+=usr/share/man/man1/lesskey.1.gz
+
+# 20260921: atf-0.26 release
+OLD_FILES+=usr/share/doc/atf/README
+
+# 20260903: vm_page_try_to_free(9) removed
+OLD_FILES+=usr/share/man/man9/vm_page_try_to_free.9.gz
+
 # 20260813: lib9p.so becomes a private library
+OLD_FILES+=usr/lib/lib9p.a
+OLD_FILES+=usr/lib/lib9p.so
 OLD_LIBS+=usr/lib/lib9p.so.1
 
 # 20260811: libusb symbol versioning, shared library bumped to version 4
@@ -60,6 +223,10 @@ OLD_LIBS+=usr/lib/libusb.so.3
 # 20260810: test removed
 OLD_FILES+=usr/tests/sys/netinet6/frag6/frag6_01
 OLD_FILES+=usr/tests/sys/netinet6/frag6/frag6_01.py
+
+# 20260809: fwcamctl(8) removed
+OLD_FILES+=usr/sbin/fwcamctl
+OLD_FILES+=usr/share/man/man8/fwcamctl.8.gz
 
 # 20260707: Move sendfile_helper to tests/sys/common
 OLD_FILES+=usr/tests/sys/kern/sendfile_helper
@@ -622,6 +789,9 @@ OLD_FILES+=usr/lib/clang/19/share/cfi_ignorelist.txt
 OLD_FILES+=usr/lib/clang/19/share/msan_ignorelist.txt
 OLD_DIRS+=usr/lib/clang/19/share
 OLD_DIRS+=usr/lib/clang/19
+OLD_LIBS+=usr/lib/libprivateclang.so.19
+OLD_LIBS+=usr/lib/libprivatelldb.so.19
+OLD_LIBS+=usr/lib/libprivatellvm.so.19
 
 # 20260425: new libc++ import which bumps version from 19 to 21
 OLD_FILES+=usr/include/c++/v1/__algorithm/fold.h
@@ -648,7 +818,7 @@ OLD_FILES+=usr/include/c++/v1/experimental/__config
 OLD_FILES+=usr/include/c++/v1/locale.h
 
 # 20260420: remove perfmon
-OLD_FILES+=boot/kernel/perfmon.ko
+OLD_FILES+=usr/share/man/man4/i386/perfmon.4.gz
 OLD_FILES+=usr/share/man/man4/perfmon.4.gz
 OLD_FILES+=usr/share/examples/perfmon/Makefile
 OLD_FILES+=usr/share/examples/perfmon/README
@@ -686,6 +856,7 @@ OLD_LIBS+=usr/lib/krb5/plugins/preauth/test.so.121
 OLD_LIBS+=usr/lib/krb5/plugins/tls/k5tls.so.121
 
 # 20260120: Made libkrb5profile INTERNALLIB
+OLD_FILES+=usr/lib/libkrb5profile.a
 OLD_LIBS+=usr/lib/libkrb5profile.so.122
 OLD_FILES+=usr/lib/libkrb5profile.so
 
@@ -1708,7 +1879,6 @@ OLD_FILES+=usr/share/man/man7/ffs.7.gz
 OLD_DIRS+=var/db/portsnap
 
 # 20240507: remove gbde
-OLD_FILES+=boot/kernel/geom_bde.ko
 OLD_FILES+=etc/rc.d/gbde
 OLD_FILES+=rescue/gbde
 OLD_FILES+=sbin/gbde
@@ -3714,6 +3884,8 @@ OLD_FILES+=usr/include/netinet/tcp_debug.h
 OLD_FILES+=sbin/sconfig
 OLD_FILES+=usr/share/man/man4/ce.4.gz
 OLD_FILES+=usr/share/man/man4/cp.4.gz
+OLD_FILES+=usr/share/man/man4/i386/ce.4.gz
+OLD_FILES+=usr/share/man/man4/i386/cp.4.gz
 OLD_FILES+=usr/share/man/man8/sconfig.8.gz
 
 # 20221202: remove trpt(8)

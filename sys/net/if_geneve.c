@@ -68,6 +68,7 @@
 #include <netinet/in_var.h>
 #include <netinet/in_pcb.h>
 #include <netinet/ip.h>
+#include <netinet/ip_encap.h>
 #include <netinet/ip_var.h>
 #include <netinet/ip6.h>
 #include <netinet6/ip6_var.h>
@@ -122,7 +123,6 @@ struct geneve_socket_mc_info {
 #define GENEVE_BASIC_IFCAPS (IFCAP_LINKSTATE | IFCAP_JUMBO_MTU | IFCAP_NV)
 
 #define GENEVE_VERSION	0
-#define GENEVE_VNI_MASK	(GENEVE_VNI_MAX - 1)
 
 #define GENEVE_HDR_VNI_SHIFT	8
 
@@ -1527,7 +1527,6 @@ geneve_valid_init_config(struct geneve_softc *sc)
 	const char *reason;
 
 	if (sc->gnv_vni >= GENEVE_VNI_MAX) {
-		if_printf(sc->gnv_ifp, "%u", sc->gnv_vni);
 		reason = "invalid virtual network identifier specified";
 		goto fail;
 	}
@@ -1554,8 +1553,8 @@ geneve_valid_init_config(struct geneve_softc *sc)
 	}
 
 	if (geneve_sockaddr_in_any(&sc->gnv_src_addr) == 0) {
-		if (&sc->gnv_src_addr.sa.sa_family ==
-		    &sc->gnv_dst_addr.sa.sa_family) {
+		if (sc->gnv_src_addr.sa.sa_family !=
+		    sc->gnv_dst_addr.sa.sa_family) {
 			reason = "source and destination address must both be either IPv4 or IPv6";
 			goto fail;
 		}
@@ -1583,7 +1582,6 @@ geneve_init_complete(struct geneve_softc *sc)
 {
 
 	GENEVE_WLOCK(sc);
-	sc->gnv_flags |= GENEVE_FLAG_RUNNING;
 	sc->gnv_flags &= ~GENEVE_FLAG_INIT;
 	wakeup(sc);
 	GENEVE_WUNLOCK(sc);
@@ -1624,6 +1622,9 @@ geneve_init(void *xsc)
 		    geneve_timer, sc);
 		GENEVE_WUNLOCK(sc);
 	}
+	GENEVE_WLOCK(sc);
+	sc->gnv_flags |= GENEVE_FLAG_RUNNING;
+	GENEVE_WUNLOCK(sc);
 	ifp->if_drv_flags |= IFF_DRV_RUNNING;
 	if_link_state_change(ifp, LINK_STATE_UP);
 
@@ -2488,7 +2489,7 @@ geneve_inherit_l3_hdr(struct mbuf *m, struct geneve_softc *sc, uint16_t proto,
 	switch (proto) {
 	case ETHERTYPE_IP:
 		if (__predict_false(m->m_len < offset + sizeof(struct ip))) {
-			m_copydata(m, offset, sizeof(struct ip), (caddr_t)&iphdr);
+			m_copydata(m, offset, sizeof(struct ip), &iphdr);
 			ip_inner = &iphdr;
 		} else
 			ip_inner = mtodo(m, offset);
@@ -2502,7 +2503,7 @@ geneve_inherit_l3_hdr(struct mbuf *m, struct geneve_softc *sc, uint16_t proto,
 
 	case ETHERTYPE_IPV6:
 		if (__predict_false(m->m_len < offset + sizeof(struct ip6_hdr))) {
-			m_copydata(m, offset, sizeof(struct ip6_hdr), (caddr_t)&ip6hdr);
+			m_copydata(m, offset, sizeof(struct ip6_hdr), &ip6hdr);
 			ip6_inner = &ip6hdr;
 		} else
 			ip6_inner = mtodo(m, offset);
@@ -2586,6 +2587,7 @@ geneve_encap4(struct geneve_softc *sc, const union sockaddr_union *funsa,
 		 */
 		memset(&route, 0, sizeof(route));
 		ro = &route;
+		ro->ro_flags = RT_NH_NOREF;
 		sin = (struct sockaddr_in *)&ro->ro_dst;
 		sin->sin_family = AF_INET;
 		sin->sin_len = sizeof(*sin);
@@ -2721,6 +2723,7 @@ geneve_encap6(struct geneve_softc *sc, const union sockaddr_union *funsa,
 		 */
 		memset(&route, 0, sizeof(route));
 		ro = &route;
+		ro->ro_flags = RT_NH_NOREF;
 		sin6 = (struct sockaddr_in6 *)&ro->ro_dst;
 		sin6->sin6_family = AF_INET6;
 		sin6->sin6_len = sizeof(*sin6);
@@ -2983,11 +2986,11 @@ geneve_udp_input(struct mbuf *m, int offset, struct inpcb *inpcb,
 	memset(&info, 0, sizeof(info));
 	info.ethertype = geneve_get_ethertype(m);
 	if (info.ethertype == ETHERTYPE_IP) {
-		iphdr = mtodo(m, offset - sizeof(struct ip));
+		iphdr = mtod(m, struct ip *);
 		info.ecn = (iphdr->ip_tos & IPTOS_ECN_MASK);
 		info.ttl = iphdr->ip_ttl;
 	} else if (info.ethertype == ETHERTYPE_IPV6) {
-		ip6hdr = mtodo(m, offset - sizeof(struct ip6_hdr));
+		ip6hdr = mtod(m, struct ip6_hdr *);
 		info.ecn = IPV6_ECN(ip6hdr);
 		info.ttl = ip6hdr->ip6_hlim;
 	}
@@ -2995,7 +2998,7 @@ geneve_udp_input(struct mbuf *m, int offset, struct inpcb *inpcb,
 	/* Get geneve header */
 	offset += sizeof(struct udphdr);
 	if (__predict_false(m->m_len < offset + sizeof(struct genevehdr))) {
-		m_copydata(m, offset, sizeof(struct genevehdr), (caddr_t)&gnvhdr);
+		m_copydata(m, offset, sizeof(struct genevehdr), &gnvhdr);
 		gnvh = &gnvhdr;
 	} else
 		gnvh = mtodo(m, offset);
@@ -3004,15 +3007,14 @@ geneve_udp_input(struct mbuf *m, int offset, struct inpcb *inpcb,
 	 * Drop if there is a reserved bit or unknown version set in the header.
 	 * As defined in RFC 8926 3.4
 	 */
-	if (gnvh->geneve_ver != htons(GENEVE_VERSION) ||
-	    gnvh->geneve_vni & ~GENEVE_VNI_MASK)
+	if (gnvh->geneve_ver != GENEVE_VERSION)
 		return (false);
 
 	/*
 	 * The length of the option fields, expressed in 4-byte multiples, not
 	 * including the 8-byte fixed tunnel header.
 	 */
-	optlen = ntohs(gnvh->geneve_optlen) * 4;
+	optlen = gnvh->geneve_optlen * 4;
 	error = geneve_next_option(gnvso, gnvh, &m);
 	if (error != 0)
 		return (false);
@@ -3063,6 +3065,8 @@ geneve_udp_input(struct mbuf *m, int offset, struct inpcb *inpcb,
 	if (proto == GENEVE_PROTO_ETHER)
 		(*ifp->if_input)(ifp, m);
 	else {
+		if (V_encap_hash_inbound)
+			encap_set_flowid(m, af);
 		BPF_MTAP2(ifp, &af, sizeof(af), m);
 		netisr_dispatch_src(info.isr, (uintptr_t)xgnvso, m);
 	}
@@ -3093,18 +3097,14 @@ geneve_input_ether(struct geneve_softc *sc, struct mbuf **m0,
 	if (m->m_pkthdr.len < ETHER_HDR_LEN)
 		return (EINVAL);
 
-	if (m->m_len < ETHER_HDR_LEN &&
-	    (m = m_pullup(m, ETHER_HDR_LEN)) == NULL) {
-		*m0 = NULL;
+	if ((*m0 = m = m_pullup(m, ETHER_HDR_LEN)) == NULL)
 		return (ENOBUFS);
-	}
 
 	eh = mtod(m, struct ether_header *);
 	info->ethertype = ntohs(eh->ether_type);
 	if (sc->gnv_flags & GENEVE_FLAG_LEARN)
 		geneve_ftable_learn(sc, sa, eh->ether_shost);
 
-	*m0 = m;
 	return (0);
 }
 
@@ -3125,8 +3125,7 @@ geneve_input_inherit(struct geneve_softc *sc, struct mbuf **m0,
 		if (m->m_pkthdr.len < offset)
 			return (EINVAL);
 
-		if (m->m_len < offset &&
-		    (*m0 = m = m_pullup(m, offset)) == NULL)
+		if ((*m0 = m = m_pullup(m, offset)) == NULL)
 			return (ENOBUFS);
 		iphdr = mtodo(m, offset - sizeof(struct ip));
 
@@ -3144,8 +3143,7 @@ geneve_input_inherit(struct geneve_softc *sc, struct mbuf **m0,
 		if (m->m_pkthdr.len < offset)
 			return (EINVAL);
 
-		if (m->m_len < offset &&
-		    (*m0 = m = m_pullup(m, offset)) == NULL)
+		if ((*m0 = m = m_pullup(m, offset)) == NULL)
 			return (ENOBUFS);
 		ip6hdr = mtodo(m, offset - sizeof(struct ip6_hdr));
 
@@ -3168,8 +3166,7 @@ geneve_input_inherit(struct geneve_softc *sc, struct mbuf **m0,
 		if (m->m_pkthdr.len < offset)
 			return (EINVAL);
 
-		if (m->m_len < offset &&
-		    (*m0 = m = m_pullup(m, offset)) == NULL)
+		if ((*m0 = m = m_pullup(m, offset)) == NULL)
 			return (ENOBUFS);
 		info->isr = NETISR_ARP;
 		break;

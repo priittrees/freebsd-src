@@ -31,8 +31,8 @@
 
 #ifdef _KERNEL
 
-#include "acpi_if.h"
-#include "bus_if.h"
+#include "opt_acpi.h"
+
 #include <sys/_eventhandler.h>
 #ifdef INTRNG
 #include <sys/intr.h>
@@ -48,7 +48,19 @@
 #include <machine/bus.h>
 #include <machine/resource.h>
 
-struct apm_clone_data;
+#include <contrib/dev/acpica/include/acpi.h>
+#ifdef ACPI_DEBUG_OUTPUT
+/*
+ * A lot of our implementation files use the internal ACPICA tracing facility
+ * for convenience (ACPI_FUNCTION_TRACE(), return_VOID, return_*(), etc.).  We
+ * may want to fix that at some point to avoid too much pollution.
+ */
+#include <contrib/dev/acpica/include/accommon.h>
+#endif
+
+#include "acpi_if.h"
+#include "bus_if.h"
+
 struct acpi_softc {
     device_t		acpi_dev;
     struct cdev		*acpi_dev_t;
@@ -80,8 +92,6 @@ struct acpi_softc {
     vm_paddr_t		acpi_wakephys;
 
     enum power_stype	acpi_next_stype;	/* Next suspend sleep type. */
-    struct apm_clone_data *acpi_clone;		/* Pseudo-dev for devd(8). */
-    STAILQ_HEAD(,apm_clone_data) apm_cdevs;	/* All apm/apmctl/acpi cdevs. */
     struct callout	susp_force_to;		/* Force suspend if no acks. */
 
     /* System Resources */
@@ -112,22 +122,6 @@ struct intr_map_data_acpi {
 };
 
 #endif
-
-/* Track device (/dev/{apm,apmctl} and /dev/acpi) notification status. */
-struct apm_clone_data {
-    STAILQ_ENTRY(apm_clone_data) entries;
-    struct cdev 	*cdev;
-    int			flags;
-#define	ACPI_EVF_NONE	0	/* /dev/apm semantics */
-#define	ACPI_EVF_DEVD	1	/* /dev/acpi is handled via devd(8) */
-#define	ACPI_EVF_WRITE	2	/* Device instance is opened writable. */
-    int			notify_status;
-#define	APM_EV_NONE	0	/* Device not yet aware of pending sleep. */
-#define	APM_EV_NOTIFIED	1	/* Device saw next sleep state. */
-#define	APM_EV_ACKED	2	/* Device agreed sleep can occur. */
-    struct acpi_softc	*acpi_sc;
-    struct selinfo	sel_read;
-};
 
 #define ACPI_PRW_MAX_POWERRES	8
 
@@ -250,7 +244,7 @@ extern int	acpi_quirks;
 #define ACPI_Q_CLEAR_PME_ON_DETACH	(1 << 4)
 #define ACPI_Q_DELAY_BEFORE_EJECT_RESCAN	(1 << 5)
 
-#if defined(__amd64__) || defined(__i386__)
+#if defined(__amd64__)
 /*
  * Certain Intel BIOSes have buggy AML that specify an IRQ that is
  * edge-sensitive and active-lo.  Normally, edge-sensitive IRQs should
@@ -398,7 +392,6 @@ ACPI_STATUS	acpi_EvaluateOSC(ACPI_HANDLE handle, uint8_t *uuid,
 ACPI_STATUS	acpi_OverrideInterruptLevel(UINT32 InterruptNumber);
 ACPI_STATUS	acpi_SetIntrModel(int model);
 int		acpi_ReqSleepState(struct acpi_softc *sc, enum power_stype stype);
-int		acpi_AckSleepState(struct apm_clone_data *clone, int error);
 ACPI_STATUS	acpi_SetSleepState(struct acpi_softc *sc, int state);
 int		acpi_wake_set_enable(device_t dev, int enable);
 int		acpi_parse_prw(ACPI_HANDLE h, struct acpi_prw_data *prw);
@@ -458,9 +451,9 @@ ACPI_STATUS	acpi_parse_resources(device_t dev, ACPI_HANDLE handle,
 		    struct acpi_parse_resource_set *set, void *arg);
 
 /* ACPI event handling */
-UINT32		acpi_event_power_button_sleep(struct acpi_softc *sc);
+UINT32		acpi_event_power_button_press(struct acpi_softc *sc);
 UINT32		acpi_event_power_button_wake(struct acpi_softc *sc);
-UINT32		acpi_event_sleep_button_sleep(struct acpi_softc *sc);
+UINT32		acpi_event_sleep_button_press(struct acpi_softc *sc);
 UINT32		acpi_event_sleep_button_wake(struct acpi_softc *sc);
 
 #define ACPI_EVENT_PRI_FIRST      0
@@ -475,6 +468,11 @@ EVENTHANDLER_DECLARE(acpi_acad_event, acpi_event_handler_t);
 EVENTHANDLER_DECLARE(acpi_video_event, acpi_event_handler_t);
 EVENTHANDLER_DECLARE(acpi_post_dev_suspend, acpi_event_handler_t);
 EVENTHANDLER_DECLARE(acpi_pre_dev_resume, acpi_event_handler_t);
+
+/* Lid state changes.  The int argument is 1 for open, 0 for closed. */
+typedef void (*acpi_lid_event_handler_t)(void *, int);
+
+EVENTHANDLER_DECLARE(acpi_lid_event, acpi_lid_event_handler_t);
 
 void		acpi_invoke_sleep_eventhandler(const enum power_stype *stype);
 void		acpi_invoke_wake_eventhandler(const enum power_stype *stype);
@@ -523,6 +521,9 @@ acpi_d_state_to_str(int state)
 char		*acpi_name(ACPI_HANDLE handle);
 int		acpi_avoid(ACPI_HANDLE handle);
 int		acpi_disabled(char *subsys);
+ssize_t		acpi_ad_get_property(struct acpi_device *ad,
+		    const char *propname, void *propvalue, size_t size,
+		    device_property_type_t type);
 int		acpi_get_acpi_device_path(device_t bus, device_t child,
 		    const char *locator, struct sbuf *sb);
 int		acpi_machdep_init(device_t dev);
@@ -632,11 +633,12 @@ acpi_set_prepare_sleep(
 /*
  * ARM specific ACPI interfaces, relating to IORT table.
  */
-int	acpi_iort_map_pci_msi(u_int seg, u_int rid, u_int *xref, u_int *devid);
+int	acpi_iort_map_pci_msi(u_int seg, u_int rid, intptr_t *xref,
+	    u_int *devid);
 int	acpi_iort_map_pci_smmuv3(u_int seg, u_int rid, uint64_t *xref,
 	    u_int *devid);
-int	acpi_iort_its_lookup(u_int its_id, u_int *xref, int *pxm);
-int	acpi_iort_map_named_msi(const char *devname, u_int rid, u_int *xref,
+int	acpi_iort_its_lookup(u_int its_id, intptr_t *xref, int *pxm);
+int	acpi_iort_map_named_msi(const char *devname, u_int rid, intptr_t *xref,
 	    u_int *devid);
 int	acpi_iort_map_named_smmuv3(const char *devname, u_int rid,
 	    uint64_t *xref, u_int *devid);
@@ -645,5 +647,11 @@ device_t	acpi_iort_get_iwb_dev(int iwb_id);
 int	acpi_iort_lookup_pci_id(device_t bus, device_t child, uintptr_t *devid);
 int	acpi_iort_alloc_msi(device_t bus, device_t child, int *count);
 #endif
+
+int acpi_get_pld_info(struct sbuf *sb, uint8_t *pldbuf, size_t len);
+size_t acpi_add_pld_sysctl(ACPI_HANDLE ah, struct sysctl_ctx_list *ctx,
+			   struct sysctl_oid_list *tree, uint8_t *port_pld);
+ACPI_STATUS acpi_find_child_by_adr(ACPI_HANDLE pah, ACPI_HANDLE *cah, ACPI_INTEGER adr);
+
 #endif /* _KERNEL */
 #endif /* !_ACPIVAR_H_ */

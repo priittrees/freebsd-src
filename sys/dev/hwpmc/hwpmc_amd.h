@@ -36,6 +36,7 @@
 #define	EXTPERFMON_CORE_PMCS(x)	((x) & 0x0F)
 #define	EXTPERFMON_DF_PMCS(x)	(((x) >> 10) & 0x3F)
 #define	EXTPERFMON_UMC_PMCS(x)	(((x) >> 16) & 0xFF)
+#define	EXTPERFMON_PERFMONV2(x)	((x) & 0x1)
 
 /* AMD K8 PMCs */
 #define	AMD_PMC_EVSEL_0		0xC0010000
@@ -59,9 +60,24 @@
  */
 
 /* CORE */
-#define	AMD_PMC_CORE_BASE	0xC0010200
-#define	AMD_PMC_CORE_DEFAULT	6
-#define	AMD_PMC_CORE_MAX	16
+#define	AMD_PMC_CORE_BASE			0xC0010200
+#define	AMD_PMC_CORE_DEFAULT			6
+#define	AMD_PMC_CORE_MAX			16
+
+/* MergeEvent Support */
+#define	AMD_PMC_FPRETSSSEAVXOPS			3	/* needs a merge pair */
+#define	AMD_PMC_MERGE_EVENT			0xfff	/* MergeEvent */
+#define	AMD_PMC_MERGE_EVENT_PRELOAD_SAMPLING	0xffff	/* odd ctr preload */
+
+/*
+ * These are the PerfMonV2 global-control MSRs (Fam 19h Zen3+ / 1Ah).
+ * They control core counters only.  L3 and DF counters keep the
+ * classic per-counter path.
+ */
+#define	AMD_PMC_GLOBAL_STATUS		0xC0000300	/* RO  */
+#define	AMD_PMC_GLOBAL_CTL		0xC0000301	/* RW  */
+#define	AMD_PMC_GLOBAL_STATUS_CLR	0xC0000302	/* WO  */
+/* A future LBR v2 change adds GLOBAL_STATUS.LBRS_FROZEN (bit 58) here. */
 
 #define	AMD_PMC_COUNTERMASK	0xFF000000
 #define AMD_PMC_PRECISERETIRE	(1ULL << 43) /* Only valid for PERF_CTL2 */
@@ -147,8 +163,8 @@
 	PMC_CAP_QUALIFIER | PMC_CAP_DOMWIDE)
 
 /*
- * DF counters change their encoding between Family 19h and Family 1Ah
- * processors.
+ * DF counters change their encoding between Family 19h processors without
+ * PerfMonV2 and later processors.
  *
  * Refer to the same documents as the L3 counters.
  */
@@ -197,7 +213,8 @@
 #define	AMD_PMC_UMC_TO_RDWRMASK(x)	(((x) << 8) & AMD_PMC_UMC_RDWRMASK)
 
 #define	AMD_NPMCS_K8		4
-#define AMD_NPMCS_MAX		(AMD_PMC_CORE_MAX + AMD_PMC_L3_MAX + \
+/* Compile-time upper bound; npmcs_total must not exceed this. */
+#define	AMD_NPMCS_MAX		(AMD_PMC_CORE_MAX + AMD_PMC_L3_MAX + \
 				 AMD_PMC_DF_MAX + AMD_PMC_UMC_MAX)
 
 #define AMD_PMC_IS_STOPPED(evsel) ((rdmsr((evsel)) & AMD_PMC_ENABLE) == 0)
@@ -223,6 +240,8 @@ struct pmc_md_amd_op_pmcallocate {
 /* MD extension for 'struct pmc' */
 struct pmc_md_amd_pmc {
 	uint64_t	pm_amd_evsel;
+	struct		pmc *pmc_merge_event;	/* its placeholder */
+	struct		pmc *pmc_merge_parent;	/* its merge PMC */
 };
 
 #endif /* _KERNEL */

@@ -104,7 +104,7 @@ reset_vm_el2_regs(void *vcpu)
 	}
 
 	/* Set the Extended Hypervisor Configuration Register */
-	hypctx_write_sys_reg(el2ctx, HOST_HCRX_EL2, 0);
+	hypctx_write_sys_reg(el2ctx, HOST_HCRX_EL2, HCRX_MSCEn);
 	/* TODO: Trap all extensions we don't support */
 	hypctx_write_sys_reg(el2ctx, HOST_MDCR_EL2,
 	    MDCR_EL2_TDOSA | MDCR_EL2_TDRA | MDCR_EL2_TPMS | MDCR_EL2_TTRF);
@@ -120,10 +120,10 @@ reset_vm_el2_regs(void *vcpu)
 	 * Generate the guest MPIDR value. We only support 16 CPUs at affinity
 	 * level 0 to simplify the vgicv3 driver (see writing sgi1r_el1).
 	 */
-	cpu_aff = (vcpuid & 0xf) << MPIDR_AFF0_SHIFT |
-	    ((vcpuid >> 4) & 0xff) << MPIDR_AFF1_SHIFT |
-	    ((vcpuid >> 12) & 0xff) << MPIDR_AFF2_SHIFT |
-	    ((vcpuid >> 20) & 0xff) << MPIDR_AFF3_SHIFT;
+	cpu_aff = (vcpuid & 0xf) << MPIDR_Aff0_SHIFT |
+	    ((vcpuid >> 4) & 0xff) << MPIDR_Aff1_SHIFT |
+	    ((vcpuid >> 12) & 0xff) << MPIDR_Aff2_SHIFT |
+	    ((vcpuid >> 20) & 0xff) << MPIDR_Aff3_SHIFT;
 	*hypctx_sys_reg(el2ctx, HOST_VMPIDR_EL2) |= cpu_aff;
 
 	/* Use the same CPU identification information as the host */
@@ -150,9 +150,9 @@ reset_vm_el2_regs(void *vcpu)
 	 * Disable interrupts in the guest. The guest OS will re-enable
 	 * them.
 	 */
-	hypctx_write_sys_reg(el2ctx, HOST_SPSR_EL2, PSR_D | PSR_A | PSR_I | PSR_F);
+	hypctx_write_sys_reg(el2ctx, CPSR, PSR_D | PSR_A | PSR_I | PSR_F);
 	/* Use the EL1 stack when taking exceptions to EL1 */
-	*hypctx_sys_reg(el2ctx, HOST_SPSR_EL2) |= PSR_M_EL1h;
+	*hypctx_sys_reg(el2ctx, CPSR) |= PSR_M_EL1h;
 
 	/* FEAT_FGT traps */
 	if ((el2ctx->hyp->feats & HYP_FEAT_FGT) != 0) {
@@ -490,7 +490,7 @@ reset_vm_el2_regs(void *vcpu)
 
 		/* FEAT_SPECRES2 */
 		*hypctx_sys_reg(el2ctx,
-		    HOST_HFGITR_EL2) |= HFGITR_EL2_COSPRCTX_TRAP;
+		    HOST_HFGITR_EL2) |= HFGITR_EL2_COSPRCTX_NOTRAP;
 
 		/* FEAT_GCS */
 		*hypctx_sys_reg(el2ctx, HOST_HFGITR_EL2) |=
@@ -505,45 +505,45 @@ reset_vm_el2_regs(void *vcpu)
 
 		/* FEAT_SPECRES */
 		*hypctx_sys_reg(el2ctx, HOST_HFGITR_EL2) |=
-		    HFGITR_EL2_CPPRCTX_TRAP |
-		    HFGITR_EL2_DVPRCTX_TRAP |
-		    HFGITR_EL2_CFPRCTX_TRAP;
+		    HFGITR_EL2_CPPRCTX_NOTRAP |
+		    HFGITR_EL2_DVPRCTX_NOTRAP |
+		    HFGITR_EL2_CFPRCTX_NOTRAP;
 
 		/* FEAT_TLBIRANGE */
 		*hypctx_sys_reg(el2ctx, HOST_HFGITR_EL2) |=
-		    HFGITR_EL2_TLBIRVAALE1_TRAP |
-		    HFGITR_EL2_TLBIRVALE1_TRAP |
-		    HFGITR_EL2_TLBIRVAAE1_TRAP |
-		    HFGITR_EL2_TLBIRVAE1_TRAP |
-		    HFGITR_EL2_TLBIRVAALE1IS_TRAP |
-		    HFGITR_EL2_TLBIRVALE1IS_TRAP |
-		    HFGITR_EL2_TLBIRVAAE1IS_TRAP |
-		    HFGITR_EL2_TLBIRVAE1IS_TRAP;
+		    HFGITR_EL2_TLBIRVAALE1_NOTRAP |
+		    HFGITR_EL2_TLBIRVALE1_NOTRAP |
+		    HFGITR_EL2_TLBIRVAAE1_NOTRAP |
+		    HFGITR_EL2_TLBIRVAE1_NOTRAP |
+		    HFGITR_EL2_TLBIRVAALE1IS_NOTRAP |
+		    HFGITR_EL2_TLBIRVALE1IS_NOTRAP |
+		    HFGITR_EL2_TLBIRVAAE1IS_NOTRAP |
+		    HFGITR_EL2_TLBIRVAE1IS_NOTRAP;
 
 		/* FEAT_TLBIRANGE && FEAT_TLBIOS */
 		*hypctx_sys_reg(el2ctx, HOST_HFGITR_EL2) |=
-		    HFGITR_EL2_TLBIRVAALE1OS_TRAP |
-		    HFGITR_EL2_TLBIRVALE1OS_TRAP |
-		    HFGITR_EL2_TLBIRVAAE1OS_TRAP |
-		    HFGITR_EL2_TLBIRVAE1OS_TRAP;
+		    HFGITR_EL2_TLBIRVAALE1OS_NOTRAP |
+		    HFGITR_EL2_TLBIRVALE1OS_NOTRAP |
+		    HFGITR_EL2_TLBIRVAAE1OS_NOTRAP |
+		    HFGITR_EL2_TLBIRVAE1OS_NOTRAP;
 
 		/* FEAT_TLBIOS */
 		*hypctx_sys_reg(el2ctx, HOST_HFGITR_EL2) |=
-		    HFGITR_EL2_TLBIVAALE1OS_TRAP |
-		    HFGITR_EL2_TLBIVALE1OS_TRAP |
-		    HFGITR_EL2_TLBIVAAE1OS_TRAP |
-		    HFGITR_EL2_TLBIASIDE1OS_TRAP |
-		    HFGITR_EL2_TLBIVAE1OS_TRAP |
-		    HFGITR_EL2_TLBIVMALLE1OS_TRAP;
+		    HFGITR_EL2_TLBIVAALE1OS_NOTRAP |
+		    HFGITR_EL2_TLBIVALE1OS_NOTRAP |
+		    HFGITR_EL2_TLBIVAAE1OS_NOTRAP |
+		    HFGITR_EL2_TLBIASIDE1OS_NOTRAP |
+		    HFGITR_EL2_TLBIVAE1OS_NOTRAP |
+		    HFGITR_EL2_TLBIVMALLE1OS_NOTRAP;
 
 		/* FEAT_PAN2 */
 		*hypctx_sys_reg(el2ctx, HOST_HFGITR_EL2) |=
-		    HFGITR_EL2_ATS1E1WP_TRAP |
-		    HFGITR_EL2_ATS1E1RP_TRAP;
+		    HFGITR_EL2_ATS1E1WP_NOTRAP |
+		    HFGITR_EL2_ATS1E1RP_NOTRAP;
 
 		/* FEAT_DPB2 */
 		*hypctx_sys_reg(el2ctx, HOST_HFGITR_EL2) |=
-		    HFGITR_EL2_DCCVADP_TRAP;
+		    HFGITR_EL2_DCCVADP_NOTRAP;
 
 		/* Base architecture */
 		*hypctx_sys_reg(el2ctx, HOST_HFGITR_EL2) |=

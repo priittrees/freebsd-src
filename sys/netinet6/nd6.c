@@ -148,7 +148,7 @@ int	(*send_sendso_input_hook)(struct mbuf *, struct ifnet *, int, int);
 static bool nd6_is_new_addr_neighbor(const struct sockaddr_in6 *,
 	struct ifnet *);
 static void nd6_slowtimo(void *);
-static int regen_tmpaddr(struct in6_ifaddr *);
+static bool regen_tmpaddr(struct in6_ifaddr *);
 static void nd6_free(struct llentry **, int);
 static void nd6_free_redirect(const struct llentry *);
 static void nd6_llinfo_timer(void *);
@@ -429,7 +429,7 @@ nd6_option(union nd_opts *ndopts)
 	nd_opt = ndopts->nd_opts_search;
 
 	/* make sure nd_opt_len is inside the buffer */
-	if ((caddr_t)&nd_opt->nd_opt_len >= (caddr_t)ndopts->nd_opts_last) {
+	if ((char *)&nd_opt->nd_opt_len >= (char *)ndopts->nd_opts_last) {
 		bzero(ndopts, sizeof(*ndopts));
 		return NULL;
 	}
@@ -444,7 +444,7 @@ nd6_option(union nd_opts *ndopts)
 		return NULL;
 	}
 
-	ndopts->nd_opts_search = (struct nd_opt_hdr *)((caddr_t)nd_opt + olen);
+	ndopts->nd_opts_search = (struct nd_opt_hdr *)((char *)nd_opt + olen);
 	if (ndopts->nd_opts_search > ndopts->nd_opts_last) {
 		/* option overruns the end of buffer, invalid */
 		bzero(ndopts, sizeof(*ndopts));
@@ -612,7 +612,7 @@ nd6_llinfo_get_holdsrc(struct llentry *ln, struct in6_addr *src)
 	if (sizeof(hdr) > m->m_len)
 		return (NULL);
 
-	m_copydata(m, 0, sizeof(hdr), (caddr_t)&hdr);
+	m_copydata(m, 0, sizeof(hdr), &hdr);
 	*src = hdr.ip6_src;
 
 	return (src);
@@ -976,7 +976,7 @@ nd6_timer(void *arg)
 	CK_STAILQ_FOREACH_SAFE(ia6, &V_in6_ifaddrhead, ia_link, nia6) {
 		/* check address lifetime */
 		if (IFA6_IS_INVALID(ia6)) {
-			int regen = 0;
+			bool regen = false;
 
 			/*
 			 * If the expiring address is temporary, try
@@ -990,8 +990,8 @@ nd6_timer(void *arg)
 			 */
 			if (V_ip6_use_tempaddr &&
 			    (ia6->ia6_flags & IN6_IFF_TEMPORARY) != 0) {
-				if (regen_tmpaddr(ia6) == 0)
-					regen = 1;
+				if (regen_tmpaddr(ia6))
+					regen = true;
 			}
 
 			in6_purgeaddr(&ia6->ia_ifa);
@@ -1010,7 +1010,7 @@ nd6_timer(void *arg)
 			if (V_ip6_use_tempaddr &&
 			    (ia6->ia6_flags & IN6_IFF_TEMPORARY) != 0 &&
 			    (oldflags & IN6_IFF_DEPRECATED) == 0) {
-				if (regen_tmpaddr(ia6) == 0) {
+				if (regen_tmpaddr(ia6)) {
 					/*
 					 * A new temporary address is
 					 * generated.
@@ -1026,14 +1026,15 @@ nd6_timer(void *arg)
 					goto addrloop;
 				}
 			}
-		} else if ((ia6->ia6_flags & IN6_IFF_TENTATIVE) != 0) {
+		} else if ((ia6->ia6_flags & IN6_IFF_NEED_DAD) != 0) {
 			/*
-			 * Schedule DAD for a tentative address.  This happens
-			 * if the interface was down or not running
-			 * when the address was configured.
+			 * Schedule DAD for a tentative or optimistic address.
+			 * This happens if the interface was down or not
+			 * running when the address was configured.
 			 */
 			int delay;
 
+			in6_ifa_need_dad(ia6);
 			delay = arc4random() %
 			    (MAX_RTR_SOLICITATION_DELAY * hz);
 			nd6_dad_start((struct ifaddr *)ia6, delay);
@@ -1047,8 +1048,16 @@ nd6_timer(void *arg)
 			    ((ifp->if_flags & IFF_UP) == 0 ||
 			    (ifp->if_drv_flags & IFF_DRV_RUNNING) == 0 ||
 			    (ifp->if_inet6->nd_flags & ND6_IFF_IFDISABLED))){
+				nd6_dad_stop(&ia6->ia_ifa);
 				ia6->ia6_flags &= ~IN6_IFF_DUPLICATED;
 				ia6->ia6_flags |= IN6_IFF_TENTATIVE;
+			}
+			if ((ia6->ia6_flags & IN6_IFF_DUPLICATED) != 0) {
+				/*
+				 * Retry DAD to recover in the case the other
+				 * client is no longer using this address
+				 */
+				nd6_dad_restart(ia6);
 			}
 
 			/*
@@ -1111,7 +1120,7 @@ restart:
 /*
  * ia6 - deprecated/invalidated temporary address
  */
-static int
+static bool
 regen_tmpaddr(struct in6_ifaddr *ia6)
 {
 	struct ifaddr *ifa;
@@ -1119,6 +1128,11 @@ regen_tmpaddr(struct in6_ifaddr *ia6)
 	struct in6_ifaddr *public_ifa6 = NULL;
 
 	NET_EPOCH_ASSERT();
+
+	/* ignore detached prefixes */
+	if (ia6->ia6_ndpr == NULL ||
+	    (ia6->ia6_ndpr->ndpr_stateflags & NDPRF_DETACHED) != 0)
+		return (false);
 
 	ifp = ia6->ia_ifa.ifa_ifp;
 	CK_STAILQ_FOREACH(ifa, &ifp->if_addrhead, ifa_link) {
@@ -1129,12 +1143,13 @@ regen_tmpaddr(struct in6_ifaddr *ia6)
 
 		it6 = (struct in6_ifaddr *)ifa;
 
-		/* ignore no autoconf addresses. */
-		if ((it6->ia6_flags & IN6_IFF_AUTOCONF) == 0)
+		/* ignore detached or no autoconf addresses. */
+		if ((it6->ia6_flags &
+		    (IN6_IFF_AUTOCONF | IN6_IFF_DETACHED)) != IN6_IFF_AUTOCONF)
 			continue;
 
 		/* ignore autoconf addresses with different prefixes. */
-		if (it6->ia6_ndpr == NULL || it6->ia6_ndpr != ia6->ia6_ndpr)
+		if (it6->ia6_ndpr != ia6->ia6_ndpr)
 			continue;
 
 		/*
@@ -1169,18 +1184,18 @@ regen_tmpaddr(struct in6_ifaddr *ia6)
 			ifa_free(&public_ifa6->ia_ifa);
 			log(LOG_NOTICE, "regen_tmpaddr: failed to create a new"
 			    " tmp addr,errno=%d\n", e);
-			return (-1);
+			return (false);
 		}
 		ifa_free(&public_ifa6->ia_ifa);
-		return (0);
+		return (true);
 	}
 
-	return (-1);
+	return (false);
 }
 
 /*
  * Remove prefix and default router list entries corresponding to ifp. Neighbor
- * cache entries are freed in in6_domifdetach().
+ * cache entries are freed in in6_ifdeparture().
  */
 void
 nd6_purge(struct ifnet *ifp)

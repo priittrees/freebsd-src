@@ -43,6 +43,12 @@ struct pci_softc {
 	struct resource *sc_bus;
 };
 
+/*
+ * How often to poll a link or device that is coming back after a reset, in
+ * milliseconds.
+ */
+#define	PCI_RESET_POLL_MS	10
+
 extern int 	pci_do_power_resume;
 extern int 	pci_do_power_suspend;
 
@@ -116,6 +122,9 @@ pci_create_iov_child_t	pci_create_iov_child_method;
 
 void		pci_add_children(device_t dev, int domain, int busno);
 void		pci_add_child(device_t bus, struct pci_devinfo *dinfo);
+#ifdef PCI_IOV
+void		pci_reserve_iov_buses(device_t dev, int busno);
+#endif
 /* Call after cold enumeration and before attaching the bus's children. */
 void		pcie_reconcile_link_mps(device_t bus);
 device_t	pci_iov_get_pf(device_t dev);

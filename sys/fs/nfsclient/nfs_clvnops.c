@@ -134,7 +134,7 @@ static vop_mkdir_t	nfs_mkdir;
 static vop_rmdir_t	nfs_rmdir;
 static vop_symlink_t	nfs_symlink;
 static vop_readdir_t	nfs_readdir;
-static vop_strategy_t	nfs_strategy;
+static	int	nfs_strategy(struct vnode *, struct buf *);
 static	int	nfs_lookitup(struct vnode *, char *, int,
 		    struct ucred *, struct thread *, struct nfsnode **);
 static	int	nfs_sillyrename(struct vnode *, struct vnode *,
@@ -189,7 +189,6 @@ static struct vop_vector newnfs_vnodeops_nosig = {
 	.vop_rename =		nfs_rename,
 	.vop_rmdir =		nfs_rmdir,
 	.vop_setattr =		nfs_setattr,
-	.vop_strategy =		nfs_strategy,
 	.vop_symlink =		nfs_symlink,
 	.vop_write =		ncl_write,
 	.vop_getacl =		nfs_getacl,
@@ -549,7 +548,8 @@ nfs_access(struct vop_access_args *ap)
 			auio.uio_td = ap->a_td;
 
 			if (vp->v_type == VREG)
-				error = ncl_readrpc(vp, &auio, ap->a_cred);
+				error = ncl_readrpc(vp, &auio, NULL,
+				    ap->a_cred);
 			else if (vp->v_type == VDIR) {
 				char* bp;
 				bp = malloc(NFS_DIRBLKSIZ, M_TEMP, M_WAITOK);
@@ -1648,7 +1648,8 @@ ncl_readlinkrpc(struct vnode *vp, struct uio *uiop, struct ucred *cred)
  * Ditto above
  */
 int
-ncl_readrpc(struct vnode *vp, struct uio *uiop, struct ucred *cred)
+ncl_readrpc(struct vnode *vp, struct uio *uiop, vm_page_t *pgp,
+    struct ucred *cred)
 {
 	int error, ret, attrflag;
 	struct nfsvattr nfsva;
@@ -1662,7 +1663,7 @@ ncl_readrpc(struct vnode *vp, struct uio *uiop, struct ucred *cred)
 		    NFSV4OPEN_ACCESSREAD, 0, cred, uiop->uio_td);
 	NFSCL_DEBUG(4, "readrpc: aft doiods=%d\n", error);
 	if (error != 0 && error != EFAULT)
-		error = nfsrpc_read(vp, uiop, cred, uiop->uio_td, &nfsva,
+		error = nfsrpc_read(vp, uiop, pgp, cred, uiop->uio_td, &nfsva,
 		    &attrflag);
 	if (attrflag) {
 		ret = nfscl_loadattrcache(&vp, &nfsva, NULL, 0, 1);
@@ -1678,8 +1679,9 @@ ncl_readrpc(struct vnode *vp, struct uio *uiop, struct ucred *cred)
  * nfs write call
  */
 int
-ncl_writerpc(struct vnode *vp, struct uio *uiop, struct ucred *cred,
-    int *iomode, int *must_commit, int called_from_strategy, int ioflag)
+ncl_writerpc(struct vnode *vp, struct uio *uiop, vm_page_t *pgp,
+    struct ucred *cred, int *iomode, int *must_commit, int called_from_strategy,
+    int ioflag)
 {
 	struct nfsvattr nfsva;
 	int error, attrflag, ret;
@@ -1693,7 +1695,7 @@ ncl_writerpc(struct vnode *vp, struct uio *uiop, struct ucred *cred,
 		    NFSV4OPEN_ACCESSWRITE, 0, cred, uiop->uio_td);
 	NFSCL_DEBUG(4, "writerpc: aft doiods=%d\n", error);
 	if (error != 0 && error != EFAULT)
-		error = nfsrpc_write(vp, uiop, iomode, must_commit, cred,
+		error = nfsrpc_write(vp, uiop, pgp, iomode, must_commit, cred,
 		    uiop->uio_td, &nfsva, &attrflag, called_from_strategy,
 		    ioflag);
 	if (attrflag) {
@@ -3026,14 +3028,10 @@ ncl_commit(struct vnode *vp, u_quad_t offset, int cnt, struct ucred *cred,
  * request.
  */
 static int
-nfs_strategy(struct vop_strategy_args *ap)
+nfs_strategy(struct vnode *vp, struct buf *bp)
 {
-	struct buf *bp;
-	struct vnode *vp;
 	struct ucred *cr;
 
-	bp = ap->a_bp;
-	vp = ap->a_vp;
 	KASSERT(bp->b_vp == vp, ("missing b_getvp"));
 	KASSERT(!(bp->b_flags & B_DONE),
 	    ("nfs_strategy: buffer %p unexpectedly marked B_DONE", bp));
@@ -4659,15 +4657,16 @@ nfs_pathconf(struct vop_pathconf_args *ap)
 	    ap->a_name == _PC_NO_TRUNC ||
 	    ap->a_name == _PC_CASE_INSENSITIVE)) ||
 	    (NFS_ISV4(vp) && (ap->a_name == _PC_ACL_NFS4 ||
-	     ap->a_name == _PC_HAS_NAMEDATTR ||
-	     ap->a_name == _PC_CLONE_BLKSIZE ||
-	     ap->a_name == _PC_ACL_EXTENDED))) {
+	     ap->a_name == _PC_HAS_HIDDENSYSTEM ||
+	     ap->a_name == _PC_HAS_NAMEDATTR)) ||
+	    (NFS_ISV4(vp) && nmp->nm_minorvers >= NFSV42_MINORVERSION &&
+	     (ap->a_name == _PC_CLONE_BLKSIZE ||
+	      ap->a_name == _PC_ACL_EXTENDED))) {
 		/*
-		 * Since only the above 5 a_names are returned by the NFSv3
-		 * Pathconf RPC, there is no point in doing it for others.
-		 * For NFSv4, the Pathconf RPC (actually a Getattr Op.) can
-		 * be used for _PC_ACL_NFS4, _PC_HAS_NAMEDATTR,
-		 * and _PC_ACL_EXTENDED as well.
+		 * The above Pathconf names are the only ones that an NFS
+		 * server (depending on NFS protocol version) can return.
+		 * For some NFSv4 cases, there is no value to be returned,
+		 * but an up to date set of supported attributes is needed.
 		 */
 		trueform = UINT32_MAX;
 		error = nfsrpc_pathconf(vp, &pc, &has_namedattr, &clone_blksize,
@@ -4854,3 +4853,25 @@ nfs_pathconf(struct vop_pathconf_args *ap)
 	}
 	return (error);
 }
+
+static void
+nfscl_bufstrategy(struct bufobj *bo, struct buf *bp)
+{
+	int i __unused;
+	struct vnode *vp;
+
+	vp = bp->b_vp;
+	KASSERT(vp == bo->bo_private, ("Inconsistent vnode nfscl_bufstrategy"));
+	KASSERT(!VN_ISDEV(vp),
+	    ("Wrong vnode in nfscl_bufstrategy(bp=%p, vp=%p)", bp, vp));
+	i = nfs_strategy(vp, bp);
+	KASSERT(i == 0, ("nfs_strategy failed bp=%p vp=%p", bp, bp->b_vp));
+}
+
+struct	buf_ops buf_ops_nfs = {
+	.bop_name	=	"buf_ops_nfs",
+	.bop_write	=	bufwrite,
+	.bop_strategy	=	nfscl_bufstrategy,
+	.bop_sync	=	bufsync,
+	.bop_bdflush	=	bufbdflush,
+};

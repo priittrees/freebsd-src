@@ -2,7 +2,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  *
  * Copyright (c) 2011 NetApp, Inc.
- * Copyright (c) 2026 Hans Rosenfeld
  * All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
@@ -97,7 +96,7 @@ vm_ctl_open(void)
 {
 	if (modfind("vmm") < 0)
 		(void)kldload("vmm");
-	return (open("/dev/vmmctl", O_RDWR, 0));
+	return (open("/dev/vmmctl", O_RDWR | O_CLOEXEC, 0));
 }
 
 static int
@@ -291,8 +290,8 @@ int
 vm_mmap_memseg(struct vmctx *ctx, vm_paddr_t gpa, int segid, vm_ooffset_t off,
     size_t len, int prot)
 {
-	struct vm_memmap memmap;
-	int error, flags;
+	struct vm_memmap cur, memmap;
+	int error;
 
 	memmap.gpa = gpa;
 	memmap.segid = segid;
@@ -307,11 +306,15 @@ vm_mmap_memseg(struct vmctx *ctx, vm_paddr_t gpa, int segid, vm_ooffset_t off,
 	/*
 	 * If this mapping already exists then don't create it again. This
 	 * is the common case for SYSMEM mappings created by bhyveload(8).
+	 * Any other mapping starting at the same address is an error.
 	 */
-	error = vm_mmap_getnext(ctx, &gpa, &segid, &off, &len, &prot, &flags);
-	if (error == 0 && gpa == memmap.gpa) {
-		if (segid != memmap.segid || off != memmap.segoff ||
-		    prot != memmap.prot || flags != memmap.flags) {
+	cur.gpa = gpa;
+	error = vm_mmap_getnext(ctx, &cur.gpa, &cur.segid, &cur.segoff,
+	    &cur.len, &cur.prot, &cur.flags);
+	if (error == 0 && cur.gpa == memmap.gpa) {
+		if (cur.segid != memmap.segid || cur.segoff != memmap.segoff ||
+		    cur.len != memmap.len || cur.prot != memmap.prot ||
+		    cur.flags != memmap.flags) {
 			errno = EEXIST;
 			return (-1);
 		} else {
@@ -498,12 +501,39 @@ vm_setup_memory_domains(struct vmctx *ctx, enum vm_mmap_style vms,
 	char *baseaddr, *ptr;
 	int error, i, segid;
 	vm_paddr_t gpa;
+	bool exists;
 
 	/* Sanity checks. */
 	assert(vms == VM_MMAP_ALL);
 	if (doms == NULL || ndoms <= 0 || ndoms > VM_MAXMEMDOM) {
 		errno = EINVAL;
 		return (-1);
+	}
+
+	/*
+	 * Check if the memory segments already exist.
+	 * If 'ndoms' is greater than one, refuse to proceed if a
+	 * memseg already exists. If only one domain was requested, use
+	 * the existing segment to preserve the behaviour of the previous
+	 * implementation. This has to be done before the address space
+	 * reservation below is sized.
+	 *
+	 * Splitting existing memory segments is tedious and
+	 * error-prone, which is why we don't support NUMA
+	 * domains for bhyveload(8)-loaded VMs.
+	 */
+	exists = false;
+	for (i = 0; i < ndoms; i++) {
+		error = vm_get_memseg(ctx, VM_SYSMEM + i, &len, memseg.name,
+		    sizeof(memseg.name));
+		if (error == 0 && len != 0) {
+			if (ndoms != 1) {
+				errno = EEXIST;
+				return (-1);
+			}
+			doms[0].size = len;
+			exists = true;
+		}
 	}
 
 	/* Calculate total memory size. */
@@ -534,26 +564,7 @@ vm_setup_memory_domains(struct vmctx *ctx, enum vm_mmap_style vms,
 		segid = VM_SYSMEM + i;
 		dom = &doms[i];
 
-		/*
-		 * Check if the memory segment already exists.
-		 * If 'ndoms' is greater than one, refuse to proceed if the
-		 * memseg already exists. If only one domain was requested, use
-		 * the existing segment to preserve the behaviour of the previous
-		 * implementation.
-		 *
-		 * Splitting existing memory segments is tedious and
-		 * error-prone, which is why we don't support NUMA
-		 * domains for bhyveload(8)-loaded VMs.
-		 */
-		error = vm_get_memseg(ctx, segid, &len, memseg.name,
-		    sizeof(memseg.name));
-		if (error == 0 && len != 0) {
-			if (ndoms != 1) {
-				errno = EEXIST;
-				return (-1);
-			} else
-				doms[0].size = len;
-		} else {
+		if (!exists) {
 			error = vm_alloc_memseg(ctx, segid, dom->size, NULL,
 			    dom->ds_policy, dom->ds_mask, dom->ds_size);
 			if (error)

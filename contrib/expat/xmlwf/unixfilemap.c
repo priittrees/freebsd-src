@@ -10,7 +10,7 @@
    Copyright (c) 2000      Clark Cooper <coopercc@users.sourceforge.net>
    Copyright (c) 2001-2002 Fred L. Drake, Jr. <fdrake@users.sourceforge.net>
    Copyright (c) 2006      Karl Waclawek <karl@waclawek.net>
-   Copyright (c) 2016-2025 Sebastian Pipping <sebastian@pipping.org>
+   Copyright (c) 2016-2026 Sebastian Pipping <sebastian@pipping.org>
    Copyright (c) 2017      Rhodri James <rhodri@wildebeest.org.uk>
    Copyright (c) 2026      Matthew Fernandez <matthew.fernandez@gmail.com>
    Licensed under the MIT license:
@@ -37,12 +37,15 @@
    SPDX-License-Identifier: MIT
 */
 
+#include "expat_config.h" // for off_t
+
 #include <sys/types.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <errno.h>
 #include <string.h>
+#include <stdint.h> // for SIZE_MAX
 #include <stdio.h>
 #include <stdlib.h> // NULL
 #include <unistd.h>
@@ -84,9 +87,9 @@ filemap(const tchar *name,
     fprintf(stderr, "%" XML_FMT_STR ": not a regular file\n", name);
     return 0;
   }
-  if (sb.st_size > XML_MAX_CHUNK_LEN) {
+  if (sb.st_size < 0 || (uint64_t)sb.st_size > SIZE_MAX) {
     close(fd);
-    return 2; /* Cannot be passed to XML_Parse in one go */
+    return 2; /* Cannot be passed to XML_Parse64 in one go */
   }
 
   nbytes = sb.st_size;

@@ -33,6 +33,7 @@
 
 #include <sys/cdefs.h>
 #include "opt_platform.h"
+#include "opt_acpi.h"
 
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -44,9 +45,6 @@
 #include <sys/endian.h>
 #include <sys/cpuset.h>
 #include <sys/rwlock.h>
-
-#include <contrib/dev/acpica/include/acpi.h>
-#include <contrib/dev/acpica/include/accommon.h>
 
 #include <dev/acpica/acpivar.h>
 #include <dev/acpica/acpi_pcibvar.h>
@@ -62,7 +60,6 @@
 #include <machine/intr.h>
 
 #include "pcib_if.h"
-#include "acpi_bus_if.h"
 
 /* Assembling ECAM Configuration Address */
 #define	PCIE_BUS_SHIFT		20
@@ -368,12 +365,13 @@ generic_pcie_acpi_route_interrupt(device_t bus, device_t dev, int pin)
 	return (acpi_pcib_route_interrupt(bus, dev, pin, &sc->ap_prt));
 }
 
-static u_int
+static intptr_t
 generic_pcie_get_xref(device_t pci, device_t child)
 {
 	struct generic_pcie_acpi_softc *sc;
 	uintptr_t rid;
-	u_int xref, devid;
+	intptr_t xref;
+	u_int devid;
 	int err;
 
 	sc = device_get_softc(pci);
@@ -391,7 +389,8 @@ generic_pcie_map_id(device_t pci, device_t child, uintptr_t *id)
 {
 	struct generic_pcie_acpi_softc *sc;
 	uintptr_t rid;
-	u_int xref, devid;
+	intptr_t xref;
+	u_int devid;
 	int err;
 
 	sc = device_get_softc(pci);

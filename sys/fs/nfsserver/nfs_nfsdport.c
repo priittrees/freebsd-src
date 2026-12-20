@@ -186,6 +186,9 @@ int nfs_pnfsio(task_fn_t *, void *);
 
 SYSCTL_NODE(_vfs, OID_AUTO, nfsd, CTLFLAG_RW | CTLFLAG_MPSAFE, 0,
     "NFS server");
+static bool nfsrv_extpg_cache = true;
+SYSCTL_BOOL(_vfs_nfsd, OID_AUTO, extpg_cache, CTLFLAG_RWTUN,
+    &nfsrv_extpg_cache, true, "Cache NFS reply pages");
 SYSCTL_INT(_vfs_nfsd, OID_AUTO, mirrormnt, CTLFLAG_RW,
     &nfsrv_enable_crossmntpt, 0, "Enable nfsd to cross mount points");
 SYSCTL_INT(_vfs_nfsd, OID_AUTO, commit_blks, CTLFLAG_RW, &nfs_commit_blks,
@@ -823,6 +826,7 @@ nfsvno_namei(struct nfsrv_descript *nd, struct nameidata *ndp,
 	ndp->ni_startdir = dp;
 	ndp->ni_rootdir = rootvnode;
 	ndp->ni_topdir = NULL;
+	ndp->ni_rbeneath_dpp = NULL;
 
 	if (!lockleaf)
 		cnp->cn_flags |= LOCKLEAF;
@@ -1099,7 +1103,10 @@ nfsrv_createiovec_extpgs(int len, int maxextsiz, struct mbuf **mpp,
 	i = 0;
 	while (left > 0) {
 		siz = min(left, maxextsiz);
-		m = mb_alloc_ext_plus_pages(siz, M_WAITOK);
+		if (nfsrv_extpg_cache)
+			m = nfs_alloc_extpg(siz, M_WAITOK);
+		else
+			m = mb_alloc_ext_plus_pages(siz, M_WAITOK);
 		left -= siz;
 		i += m->m_epg_npgs;
 		if (m3 != NULL)
@@ -2678,6 +2685,8 @@ nfsvno_open(struct nfsrv_descript *nd, struct nameidata *ndp,
 						     NFSATTRBIT_HIDDEN) ||
 						     NFSISSET_ATTRBIT(attrbitp,
 						     NFSATTRBIT_SYSTEM) ||
+						     NFSISSET_ATTRBIT(attrbitp,
+						     NFSATTRBIT_UNCACHEABLEFD)||
 						     aclp != NULL ||
 						     daclp != NULL))
 							nfsrv_fixattr(nd,
@@ -2781,7 +2790,7 @@ nfsvno_fillattr(struct nfsrv_descript *nd, struct mount *mp, struct vnode *vp,
     struct ucred *cred, struct thread *p, int isdgram, int reterr,
     int supports_nfsv4acls, int at_root, uint64_t mounted_on_fileno,
     bool xattrsupp, bool has_hiddensystem, bool has_namedattr,
-    uint32_t clone_blksize, bool has_caseinsensitive)
+    uint32_t clone_blksize, bool has_caseinsensitive, bool has_nocache)
 {
 	struct statfs *sf;
 	int error;
@@ -2802,7 +2811,7 @@ nfsvno_fillattr(struct nfsrv_descript *nd, struct mount *mp, struct vnode *vp,
 	error = nfsv4_fillattr(nd, mp, vp, NULL, &nvap->na_vattr, fhp, rderror,
 	    attrbitp, cred, p, isdgram, reterr, supports_nfsv4acls, at_root,
 	    mounted_on_fileno, sf, xattrsupp, has_hiddensystem, has_namedattr,
-	    clone_blksize, NULL, has_caseinsensitive);
+	    clone_blksize, NULL, has_caseinsensitive, has_nocache);
 	free(sf, M_TEMP);
 	NFSEXITCODE2(0, nd);
 	return (error);
@@ -3137,6 +3146,7 @@ nfsrvd_readdirplus(struct nfsrv_descript *nd, int isdgram,
 	size_t atsiz;
 	long pathval;
 	bool has_caseinsensitive, has_hiddensystem, has_namedattr, xattrsupp;
+	bool has_nocache;
 
 	NFSZERO_ATTRBIT(&savbits);			/* Shut up gcc. */
 	if (nd->nd_repstat) {
@@ -3621,6 +3631,7 @@ ateof:
 				has_hiddensystem = false;
 				has_namedattr = false;
 				has_caseinsensitive = false;
+				has_nocache = false;
 				clone_blksize = 0;
 				if (nvp != NULL) {
 					supports_nfsv4acls =
@@ -3645,7 +3656,6 @@ ateof:
 					    &pathval) != 0)
 						pathval = 0;
 					has_namedattr = pathval > 0;
-					pathval = 0;
 					if (VOP_PATHCONF(nvp, _PC_CLONE_BLKSIZE,
 					    &pathval) != 0)
 						pathval = 0;
@@ -3655,6 +3665,10 @@ ateof:
 					    &pathval) != 0)
 						pathval = 0;
 					has_caseinsensitive = pathval > 0;
+					if (VOP_PATHCONF(nvp, _PC_HAS_NOCACHE,
+					    &pathval) != 0)
+						pathval = 0;
+					has_nocache = pathval > 0;
 					NFSVOPUNLOCK(nvp);
 				} else
 					supports_nfsv4acls = 0;
@@ -3676,7 +3690,8 @@ ateof:
 					    supports_nfsv4acls, at_root,
 					    mounted_on_fileno, xattrsupp,
 					    has_hiddensystem, has_namedattr,
-					    clone_blksize, has_caseinsensitive);
+					    clone_blksize, has_caseinsensitive,
+					    has_nocache);
 				} else {
 					dirlen += nfsvno_fillattr(nd, new_mp,
 					    nvp, nvap, &nfh, r, &attrbits,
@@ -3684,7 +3699,8 @@ ateof:
 					    supports_nfsv4acls, at_root,
 					    mounted_on_fileno, xattrsupp,
 					    has_hiddensystem, has_namedattr,
-					    clone_blksize, has_caseinsensitive);
+					    clone_blksize, has_caseinsensitive,
+					    has_nocache);
 				}
 				if (nvp != NULL)
 					vrele(nvp);
@@ -3872,7 +3888,8 @@ nfsv4_sattr(struct nfsrv_descript *nd, vnode_t vp, struct nfsvattr *nvap,
 		bitpos = 0;
 		if (NFSISSET_ATTRBIT(attrbitp, NFSATTRBIT_ARCHIVE) ||
 		    NFSISSET_ATTRBIT(attrbitp, NFSATTRBIT_HIDDEN) ||
-		    NFSISSET_ATTRBIT(attrbitp, NFSATTRBIT_SYSTEM))
+		    NFSISSET_ATTRBIT(attrbitp, NFSATTRBIT_SYSTEM) ||
+		    NFSISSET_ATTRBIT(attrbitp, NFSATTRBIT_UNCACHEABLEFD))
 			nvap->na_flags = 0;
 		if (NFSISSET_ATTRBIT(attrbitp, NFSATTRBIT_ACL) &&
 		    (NFSISSET_ATTRBIT(attrbitp, NFSATTRBIT_POSIXDEFAULTACL) ||
@@ -4090,6 +4107,14 @@ nfsv4_sattr(struct nfsrv_descript *nd, vnode_t vp, struct nfsvattr *nvap,
 					nvap->na_mode = (mode & ~mask);
 			}
 			attrsum += 2 * NFSX_UNSIGNED;
+			break;
+		case NFSATTRBIT_UNCACHEABLEFD:
+			NFSM_DISSECT(tl, uint32_t *, NFSX_UNSIGNED);
+			if (nd->nd_repstat == 0) {
+				if (*tl == newnfs_true)
+					nvap->na_flags |= UF_NOCACHE;
+			}
+			attrsum += NFSX_UNSIGNED;
 			break;
 		case NFSATTRBIT_POSIXACCESSACL:
 			error = nfsrv_dissectacl(nd, aclp, true, true, &aceerr,
@@ -7496,7 +7521,8 @@ nfsrv_setacldsdorpc(fhandle_t *fhp, struct ucred *cred, NFSPROC_T *p,
 	 * the same type (VREG).
 	 */
 	nfsv4_fillattr(nd, NULL, vp, aclp, NULL, NULL, 0, &attrbits, NULL,
-	    NULL, 0, 0, 0, 0, 0, NULL, false, false, false, 0, NULL, false);
+	    NULL, 0, 0, 0, 0, 0, NULL, false, false, false, 0, NULL, false,
+	    false);
 	error = newnfs_request(nd, nmp, NULL, &nmp->nm_sockreq, NULL, p, cred,
 	    NFS_PROG, NFS_VER4, NULL, 1, NULL, NULL);
 	if (error != 0) {
@@ -8476,7 +8502,6 @@ void
 nfsm_trimtrailing(struct nfsrv_descript *nd, struct mbuf *mb, char *bpos,
     int bextpg, int bextpgsiz)
 {
-	vm_page_t pg;
 	int fullpgsiz, i;
 
 	if (mb->m_next != NULL) {
@@ -8491,11 +8516,8 @@ nfsm_trimtrailing(struct nfsrv_descript *nd, struct mbuf *mb, char *bpos,
 		    ("nfsm_trimtrailing: bextpgsiz bad!"));
 
 		/* First, get rid of any pages after this position. */
-		for (i = mb->m_epg_npgs - 1; i > bextpg; i--) {
-			pg = PHYS_TO_VM_PAGE(mb->m_epg_pa[i]);
-			vm_page_unwire_noq(pg);
-			vm_page_free(pg);
-		}
+		for (i = mb->m_epg_npgs - 1; i > bextpg; i--)
+			nfs_free_extpg_page(mb, i);
 		mb->m_epg_npgs = bextpg + 1;
 		if (bextpg == 0)
 			fullpgsiz = PAGE_SIZE - mb->m_epg_1st_off;
@@ -8700,6 +8722,7 @@ nfsd_modevent(module_t mod, int type, void *data)
 		vn_deleg_ops.vndeleg_disable = nfsd_disabledelegation;
 #endif
 		nfsd_call_nfsd = nfssvc_nfsd;
+		nfs_enable_extpg_cache();
 		loaded = 1;
 		break;
 

@@ -67,6 +67,7 @@
 #include <netinet/in_fib.h>
 #include <netinet/ip.h>
 #include <netinet/ip6.h>
+#include <netinet/ip_encap.h>
 #include <netinet/ip_var.h>
 #include <netinet/udp.h>
 #include <netinet/udp_var.h>
@@ -98,6 +99,8 @@ struct ovpn_kkey_dir {
 
 	/* Seen packets, relative to rx_seq. bit(0) will always be 0. */
 	uint64_t		rx_window;
+
+	struct epoch_context	epoch_ctx;
 };
 
 struct ovpn_kkey {
@@ -951,15 +954,25 @@ ovpn_create_kkey_dir(struct ovpn_kkey_dir **kdirp,
 }
 
 static void
-ovpn_free_kkey_dir(struct ovpn_kkey_dir *kdir)
+ovpn_free_kkey_dir_cb(struct epoch_context *ctx)
 {
-	if (kdir == NULL)
-		return;
+	struct ovpn_kkey_dir *kdir;
+
+	kdir = __containerof(ctx, struct ovpn_kkey_dir, epoch_ctx);
 
 	mtx_destroy(&kdir->replay_mtx);
 
 	crypto_freesession(kdir->cryptoid);
 	free(kdir, M_OVPN);
+}
+
+static void
+ovpn_free_kkey_dir(struct ovpn_kkey_dir *kdir)
+{
+	if (kdir == NULL)
+		return;
+
+	NET_EPOCH_CALL(ovpn_free_kkey_dir_cb, &kdir->epoch_ctx);
 }
 
 static int
@@ -1781,6 +1794,8 @@ skip_float:
 	 */
 	af = ovpn_get_af(m);
 	if (af != 0) {
+		if (V_encap_hash_inbound)
+			encap_set_flowid(m, af);
 		BPF_MTAP2(sc->ifp, &af, sizeof(af), m);
 		if (V_async_netisr_queue)
 			netisr_queue(af == AF_INET ? NETISR_IP : NETISR_IPV6, m);
@@ -2463,7 +2478,7 @@ ovpn_peer_from_mbuf(struct ovpn_softc *sc, struct mbuf *m, int off)
 	if (m_length(m, NULL) < (off + sizeof(struct udphdr) + hdrlen))
 		return (NULL);
 
-	m_copydata(m, off + sizeof(struct udphdr), hdrlen, (caddr_t)&ohdr);
+	m_copydata(m, off + sizeof(struct udphdr), hdrlen, &ohdr);
 
 	peerid = ntohl(ohdr.opcode) & 0x00ffffff;
 
@@ -2509,7 +2524,7 @@ ovpn_udp_input(struct mbuf *m, int off, struct inpcb *inp,
 		return (false);
 	}
 
-	m_copydata(m, off + sizeof(*uhdr), ohdrlen, (caddr_t)&tmphdr);
+	m_copydata(m, off + sizeof(*uhdr), ohdrlen, &tmphdr);
 
 	op = ntohl(tmphdr.opcode) >> 24 >> OVPN_OP_SHIFT;
 	if (op != OVPN_OP_DATA_V2) {
@@ -2744,7 +2759,7 @@ ovpn_clone_create(struct if_clone *ifc, char *name, size_t len,
 	rm_init_flags(&sc->lock, "if_ovpn_lock", RM_RECURSE);
 	sc->refcount = 0;
 
-	sc->notifring = buf_ring_alloc(32, M_OVPN, M_WAITOK, NULL);
+	sc->notifring = buf_ring_alloc(32, M_OVPN, M_WAITOK, &sc->lock);
 
 	COUNTER_ARRAY_ALLOC(sc->counters, OVPN_COUNTER_SIZE, M_WAITOK);
 

@@ -1161,7 +1161,7 @@ clear_nmi_blocking(struct svm_vcpu *vcpu)
 	KASSERT(!error, ("%s: error %d setting intr_shadow", __func__, error));
 }
 
-#define	EFER_MBZ_BITS	0xFFFFFFFFFFFF0200UL
+#define	EFER_MBZ_BITS	0xFFFFFFFFFFDF0200UL
 
 static int
 svm_write_efer(struct svm_softc *sc, struct svm_vcpu *vcpu, uint64_t newval,
@@ -1221,6 +1221,11 @@ svm_write_efer(struct svm_softc *sc, struct svm_vcpu *vcpu, uint64_t newval,
 
 	if (newval & EFER_TCE) {
 		if (!vm_cpuid_capability(vcpu->vcpu, VCC_TCE))
+			goto gpf;
+	}
+
+	if (newval & EFER_AIBRSE) {
+		if (!vm_cpuid_capability(vcpu->vcpu, VCC_AUTOIBRS))
 			goto gpf;
 	}
 
@@ -1592,9 +1597,9 @@ svm_vmexit(struct svm_softc *svm_sc, struct svm_vcpu *vcpu,
 		break;
 	case VMCB_EXIT_CPUID:
 		vmm_stat_incr(vcpu->vcpu, VMEXIT_CPUID, 1);
-		handled = x86_emulate_cpuid(vcpu->vcpu,
-		    &state->rax, &ctx->sctx_rbx, &ctx->sctx_rcx,
-		    &ctx->sctx_rdx);
+		vcpu_emulate_cpuid(vcpu->vcpu, &state->rax,
+		    &ctx->sctx_rbx, &ctx->sctx_rcx, &ctx->sctx_rdx);
+		handled = 1;
 		break;
 	case VMCB_EXIT_HLT:
 		vmm_stat_incr(vcpu->vcpu, VMEXIT_HLT, 1);
@@ -1996,10 +2001,13 @@ svm_pmap_activate(struct svm_vcpu *vcpu, pmap_t pmap)
 	if (vcpu->asid.gen != asid[cpu].gen) {
 		alloc_asid = true;	/* (c) and (d) */
 	} else if (vcpu->eptgen != eptgen) {
-		if (flush_by_asid())
-			ctrl->tlb_ctrl = VMCB_TLB_FLUSH_GUEST;	/* (b1) */
-		else
-			alloc_asid = true;			/* (b2) */
+		/*
+		 * flush-by-asid doesn't reliably evict cached NPT walk
+		 * state for addresses with no prior translation (e.g.
+		 * bhyve UEFI bootrom execute faults); force a new ASID
+		 * instead, as in the asidgen-mismatch case above.
+		 */
+		alloc_asid = true;
 	} else {
 		/*
 		 * This is the common case (a).
@@ -2079,7 +2087,8 @@ svm_dr_enter_guest(struct svm_regctx *gctx)
 	 * VMCB.
 	 */
 	load_dr7(0);
-	wrmsr(MSR_DEBUGCTLMSR, 0);
+	if (gctx->host_debugctl != 0)
+		wrmsr(MSR_DEBUGCTLMSR, 0);
 
 	/* Save host debug registers. */
 	gctx->host_dr0 = rdr0();
@@ -2114,7 +2123,12 @@ svm_dr_leave_guest(struct svm_regctx *gctx)
 	load_dr2(gctx->host_dr2);
 	load_dr3(gctx->host_dr3);
 	load_dr6(gctx->host_dr6);
-	wrmsr(MSR_DEBUGCTLMSR, gctx->host_debugctl);
+	/*
+	 * LBR virtualization restores the zero DEBUGCTL value used at VMRUN.
+	 * Only a nonzero original host value needs restoring here.
+	 */
+	if (gctx->host_debugctl != 0)
+		wrmsr(MSR_DEBUGCTLMSR, gctx->host_debugctl);
 	load_dr7(gctx->host_dr7);
 }
 

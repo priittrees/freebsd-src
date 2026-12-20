@@ -155,6 +155,12 @@ TAILQ_HEAD(mutex_queue, pthread_mutex);
 #define MAX_DEFER_WAITERS       50
 
 /*
+ * For adaptive mutexes, how many times to spin doing trylock2
+ * before entering the kernel to block
+ */
+#define MUTEX_ADAPTIVE_SPINS	2000
+
+/*
  * Values for pthread_mutex m_ps indicator.
  */
 #define	PMUTEX_INITSTAGE_ALLOC	0
@@ -172,13 +178,17 @@ struct pthread_mutex {
 	int				m_yieldloops;
 	int				m_ps;	/* pshared init stage */
 	/*
+	 * Deliberately put m_qe and m_lock into different cache line to prevent
+	 * false sharing.
+	 */
+	struct pthread_mutex		*m_rb_prev;
+	/*
 	 * Link for all mutexes a thread currently owns, of the same
 	 * prio type.
 	 */
 	TAILQ_ENTRY(pthread_mutex)	m_qe;
 	/* Link for all private mutexes a thread currently owns. */
 	TAILQ_ENTRY(pthread_mutex)	m_pqe;
-	struct pthread_mutex		*m_rb_prev;
 };
 
 struct pthread_mutex_attr {
@@ -239,7 +249,9 @@ struct pthread_cleanup {
 };
 
 #define	THR_CLEANUP_PUSH(td, func, arg) {		\
-	struct pthread_cleanup __cup;			\
+	struct pthread_cleanup __cup			\
+	    __attribute__((__cleanup__(			\
+	    _thr_cleanup_unwind)));			\
 							\
 	__cup.routine = func;				\
 	__cup.routine_arg = arg;			\
@@ -512,6 +524,10 @@ struct pthread {
 	/* Number rwlocks rdlocks held. */
 	int			rdlock_count;
 
+	void			*pshared_key;
+	void			*pshared_val;
+	unsigned long		pshared_gen;
+
 	/*
 	 * Current locks bitmap for rtld. */
 	int			rtld_bits;
@@ -780,6 +796,7 @@ extern struct pthread	*_single_thread __hidden;
 extern bool		_thr_after_fork __hidden;
 
 extern int	__thr_new_flags;
+extern bool	__thr_pshared_destroy_imm_gc __hidden;
 
 /*
  * Function prototype definitions.
@@ -859,6 +876,7 @@ int	_sched_yield(void);
 void	_pthread_cleanup_push(void (*)(void *), void *);
 void	_pthread_cleanup_pop(int);
 void	_pthread_exit_mask(void *status, sigset_t *mask) __dead2 __hidden;
+void	_thr_exit_return(void *status) __dead2 __hidden;
 #ifndef _LIBC_PRIVATE_H_
 void	_pthread_cancel_enter(int maycancel);
 void 	_pthread_cancel_leave(int maycancel);
@@ -930,8 +948,20 @@ _thr_is_inited(void)
 static inline void
 _thr_check_init(void)
 {
-	if (_thr_initial == NULL)
+	if (__predict_false(_thr_initial == NULL))
 		_libpthread_init(NULL);
+}
+
+static inline void
+_thr_cleanup_unwind(struct pthread_cleanup *cup)
+{
+	struct pthread *curthread;
+
+	curthread = _get_curthread();
+	if (curthread->cleanup == cup) {
+		curthread->cleanup = cup->prev;
+		cup->routine(cup->routine_arg);
+	}
 }
 
 struct wake_addr *_thr_alloc_wake_addr(void);
@@ -965,6 +995,34 @@ static inline struct pthread *
 _sleepq_first(struct sleepqueue *sq)
 {
 	return TAILQ_FIRST(&sq->sq_blocked);
+}
+
+/*
+ * Must accept the same clocks as umtx_check_clockid() in
+ * sys/kern/kern_umtx.c.
+ */
+static inline int
+_thr_check_clockid(clockid_t clockid)
+{
+	switch (clockid) {
+	case CLOCK_REALTIME:
+	case CLOCK_REALTIME_PRECISE:
+	case CLOCK_REALTIME_FAST:
+	case CLOCK_MONOTONIC:
+	case CLOCK_MONOTONIC_PRECISE:
+	case CLOCK_MONOTONIC_FAST:
+	case CLOCK_UPTIME:
+	case CLOCK_UPTIME_PRECISE:
+	case CLOCK_UPTIME_FAST:
+	case CLOCK_SECOND:
+	case CLOCK_VIRTUAL:
+	case CLOCK_PROF:
+	case CLOCK_PROCESS_CPUTIME_ID:
+	case CLOCK_TAI:
+		return (0);
+	default:
+		return (EINVAL);
+	}
 }
 
 void	_sleepq_init(void) __hidden;

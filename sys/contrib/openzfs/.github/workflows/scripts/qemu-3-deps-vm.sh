@@ -14,17 +14,23 @@
 set -eu
 
 function alpine() {
+  echo "##[group]Shrink the initramfs"
+  # /boot is a small FAT partition, "kms" makes the initramfs too big.
+  sudo sed -i 's/ kms / /' /etc/mkinitfs/mkinitfs.conf
+  echo "##[endgroup]"
+
   echo "##[group]Install Development Tools"
   sudo apk add \
     acl alpine-sdk attr autoconf automake bash build-base clang22 coreutils \
-    cpio cryptsetup curl curl-dev dhcpcd eudev eudev-dev eudev-libs findutils \
-    fio gawk gdb gettext-dev git grep jq libaio libaio-dev libcap-utils \
-    libcurl libtirpc-dev libtool libunwind libunwind-dev linux-headers \
-    linux-tools linux-stable linux-stable-dev lsscsi m4 make nfs-utils \
-    openssl-dev parted pax procps py3-cffi py3-distlib py3-packaging \
-    py3-setuptools python3 python3-dev qemu-guest-agent rng-tools rsync samba \
-    samba-server sed strace sysstat tzdata util-linux util-linux-dev wget \
-    words xfsprogs xxhash zlib-dev pamtester@testing
+    cpio cryptsetup curl curl-dev dhcpcd diffutils eudev eudev-dev eudev-libs \
+    findutils fio gawk gdb gettext-dev git grep jq libaio libaio-dev \
+    libcap-utils libcurl libtirpc-dev libtool libunwind libunwind-dev \
+    linux-headers linux-pam-dev linux-tools linux-stable linux-stable-dev \
+    lsscsi m4 make \
+    nfs-utils openssl-dev parted pax procps py3-cffi py3-distlib py3-packaging \
+    py3-setuptools python3 python3-dev qemu-guest-agent quota-tools rng-tools \
+    rsync samba samba-server sed strace sysstat tzdata util-linux \
+    util-linux-dev wget words xfsprogs xxhash zlib-dev pamtester@testing
   echo "##[endgroup]"
 
   echo "##[group]Switch to eudev"
@@ -32,15 +38,11 @@ function alpine() {
   echo "##[endgroup]"
 
   echo "##[group]Boot the -stable kernel instead of -virt"
-  # -virt has CONFIG_SCSI_DEBUG disabled, which several ZTS tests
-  # (zpool_expand, zpool_reopen, fault/auto_*, ...) need to simulate
-  # disks that support expand/fault-injection scenarios real static
-  # disks can't easily provide.  -stable has it enabled.  This takes
-  # effect on the VM's next boot, which happens naturally when this
-  # deps step powers off and qemu-prepare-for-build.sh starts the VM
-  # back up for the build step -- no explicit reboot needed here.
-  sudo sed -i 's/^default=virt$/default=stable/' /etc/update-extlinux.conf
-  sudo update-extlinux
+  # -virt lacks CONFIG_SCSI_DEBUG, which several ZTS tests need.  Takes
+  # effect on the next boot, after this step powers off.  Limine has a
+  # static entry and no kernel hooks, so edit it.
+  sudo sed -i -e 's#/vmlinuz-virt#/vmlinuz-stable#' \
+    -e 's#/initramfs-virt#/initramfs-stable#' /boot/limine/limine.conf
   echo "##[endgroup]"
 
   echo "##[group]Install ksh93 from Source"
@@ -63,7 +65,7 @@ function archlinux() {
   sudo pacman -Sy --noconfirm base-devel bc cpio cryptsetup dhclient dkms \
     fakeroot fio gdb inetutils jq less linux linux-headers lsscsi nfs-utils \
     parted pax perf python-packaging python-setuptools qemu-guest-agent ksh \
-    samba strace sysstat rng-tools rsync wget xxhash
+    quota-tools samba strace sysstat rng-tools rsync wget xxhash
   echo "##[endgroup]"
 }
 
@@ -81,17 +83,16 @@ function debian() {
   echo "##[endgroup]"
 
   echo "##[group]Install Development Tools"
-  sudo apt-get install -y \
-    acl alien attr autoconf bc cpio cryptsetup curl dbench dh-python dkms \
+  "$(dirname "${BASH_SOURCE[0]}")/debian-user-deps.sh" \
+    acl alien attr bc cpio cryptsetup curl dbench dh-python dkms \
     fakeroot fio gdb gdebi git ksh lcov isc-dhcp-client jq libacl1-dev \
-    libaio-dev libattr1-dev libblkid-dev libcurl4-openssl-dev libdevmapper-dev \
-    libelf-dev libffi-dev libmount-dev libpam0g-dev libselinux-dev libssl-dev \
-    libtool libtool-bin libudev-dev libunwind-dev linux-headers-$(uname -r) \
+    libaio-dev libattr1-dev libcurl4-openssl-dev libdevmapper-dev \
+    libelf-dev libffi-dev libmount-dev libpam0g-dev libselinux-dev \
+    libtool-bin libudev-dev linux-headers-$(uname -r) \
     lsscsi nfs-kernel-server pamtester parted python3 python3-all-dev \
-    python3-cffi python3-dev python3-distlib python3-packaging libtirpc-dev \
-    python3-setuptools python3-sphinx qemu-guest-agent rng-tools rpm2cpio \
-    rsync samba strace sysstat uuid-dev watchdog wget xfslibs-dev xxhash \
-    zlib1g-dev
+    python3-cffi python3-dev python3-distlib python3-packaging \
+    python3-setuptools python3-sphinx qemu-guest-agent quota rng-tools \
+    rpm2cpio rsync samba strace sysstat watchdog wget xfslibs-dev xxhash
   echo "##[endgroup]"
 }
 
@@ -134,7 +135,7 @@ function rhel() {
     ncompress libselinux-devel libtirpc-devel libtool libudev-devel \
     libuuid-devel lsscsi mdadm nfs-utils openssl-devel pam-devel pamtester \
     parted perf python3 python3-cffi python3-devel python3-packaging \
-    kernel-devel python3-setuptools qemu-guest-agent rng-tools rpcgen \
+    kernel-devel python3-setuptools qemu-guest-agent quota rng-tools rpcgen \
     rpm-build rsync samba strace sysstat systemd watchdog wget xfsprogs-devel \
     xxhash zlib-devel
 
@@ -188,7 +189,7 @@ case "$1" in
     sudo dnf install -y kernel-abi-whitelists
     echo "##[endgroup]"
     ;;
-  almalinux9|almalinux10|centos-stream9|centos-stream10)
+  almalinux9|almalinux10*|centos-stream9|centos-stream10)
     echo "##[group]Enable epel and crb repositories"
     sudo dnf config-manager -y --set-enabled crb
     sudo dnf install -y epel-release
@@ -232,13 +233,12 @@ case "$1" in
   ubuntu22|ubuntu24)
     debian
     echo "##[group]Install Ubuntu specific"
-    sudo apt-get install -yq linux-tools-common libtirpc-dev \
-      linux-modules-extra-$(uname -r)
+    sudo apt-get install -yq linux-tools-common
+    # The runners (ONLY_DEPS) do not need linux-modules-extra
+    if [ -z "${ONLY_DEPS:-}" ] ; then
+      sudo apt-get install -yq linux-modules-extra-$(uname -r)
+    fi
     sudo apt-get install -yq dh-sequence-dkms
-
-    # Need 'build-essential' explicitly for ARM builder
-    # https://github.com/actions/runner-images/issues/9946
-    sudo apt-get install -yq build-essential
 
     echo "##[endgroup]"
     echo "##[group]Delete Ubuntu OpenZFS modules"
@@ -250,16 +250,7 @@ case "$1" in
     echo "##[group]Install Ubuntu specific"
     # Skip linux-modules-extra which is already installed
     sudo apt-get install -yq linux-tools-common
-    sudo apt-get install -yq libtirpc-dev
     sudo apt-get install -yq dh-sequence-dkms
-
-    # Need 'build-essential' explicitly for ARM builder
-    # https://github.com/actions/runner-images/issues/9946
-    sudo apt-get install -yq build-essential
-
-    # Replace sudo-rs with sudo for now because the Rust version
-    # does not support -E to preserve the entire environment
-    sudo update-alternatives --set sudo /usr/bin/sudo.ws
 
     echo "##[endgroup]"
     echo "##[group]Delete Ubuntu OpenZFS modules"
@@ -279,8 +270,8 @@ case "$1" in
     sudo -E rc-update add qemu-guest-agent
     sudo -E rc-update add nfs
     sudo -E rc-update add samba
-    sudo -E rc-update add dhcpcd
     # Remove services related to cloud-init.
+    sudo -E rc-update del cloud-init-local boot
     sudo -E rc-update del cloud-init default
     sudo -E rc-update del cloud-final default
     sudo -E rc-update del cloud-config default
@@ -291,8 +282,11 @@ case "$1" in
     for i in balloon blk console random scsi; do
       echo "virtio_${i}_load=\"YES\"" | sudo -E tee -a /boot/loader.conf
     done
-    echo "fdescfs /dev/fd fdescfs rw 0 0" | sudo -E tee -a /etc/fstab
-    sudo -E mount /dev/fd
+    if ! awk '$1 !~ /^#/ && $2 == "/dev/fd" && $3 == "fdescfs" { found = 1 }
+        END { exit !found }' /etc/fstab; then
+      echo "fdescfs /dev/fd fdescfs rw 0 0" | sudo -E tee -a /etc/fstab
+    fi
+    sudo -E mount -a -t fdescfs
     sudo -E touch /etc/zfs/exports
     sudo -E sysrc mountd_flags="/etc/zfs/exports"
     echo '[global]' | sudo -E tee /usr/local/etc/smb4.conf >/dev/null
@@ -357,7 +351,16 @@ case "$1" in
 esac
 
 case "$1" in
-  alpine*|archlinux|freebsd*)
+  alpine*)
+    # kmemleak on and CPU mitigations off by default. The -nokmemleak
+    # and -mitigations suffixes keep the kernel's defaults instead.
+    kmemleak=on mitigations=off
+    [[ "$1" == *-nokmemleak* ]] && kmemleak=off
+    [[ "$1" == *-mitigations* ]] && mitigations=auto
+    opts="kmemleak=$kmemleak mitigations=$mitigations"
+    sudo sed -i "/^\s*cmdline:/s/\$/ $opts/" /boot/limine/limine.conf
+    ;;
+  archlinux|freebsd*)
     true
     ;;
   *)

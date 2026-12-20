@@ -420,6 +420,9 @@ nm_os_generic_xmit_frame(struct nm_os_gen_arg *a)
 	M_ASSERTPKTHDR(m);
 	KASSERT((m->m_flags & M_EXT) != 0,
 	    ("%s: mbuf %p has no cluster", __func__, m));
+	KASSERT(m->m_ext.ext_size >= len,
+	    ("%s: mbuf %p cluster size %u < len %u", __func__, m,
+	    m->m_ext.ext_size, len));
 
 	if (MBUF_REFCNT(m) != 1) {
 		nm_prerr("invalid refcnt %d for %p", MBUF_REFCNT(m), m);
@@ -1195,7 +1198,7 @@ nm_kctx_worker(void *data)
 		 */
 		if (ctx->user_td) {
 			PROC_LOCK(curproc);
-			thread_suspend_check(0);
+			thread_suspend_check(TSC_BOUNDARY);
 			PROC_UNLOCK(curproc);
 		} else {
 			kthread_suspend_check();

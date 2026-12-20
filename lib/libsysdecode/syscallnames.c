@@ -50,10 +50,11 @@ static
 static
 #ifdef __aarch64__
 #include <arm64/linux/linux_syscalls.c>
-#elif __amd64__
+#elif defined(__amd64__)
 #include <amd64/linux/linux_syscalls.c>
 #else
-#include <i386/linux/linux_syscalls.c>
+#include <amd64/linux32/linux32_syscalls.c>
+#define	linux_syscallnames	linux32_syscallnames
 #endif
 #endif
 

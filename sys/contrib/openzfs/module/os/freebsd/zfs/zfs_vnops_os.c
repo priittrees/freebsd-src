@@ -118,7 +118,7 @@ static int zfs_check_attrname(const char *name);
  *	must be checked with zfs_verify_zp(zp).  Both of these macros
  *	can return EIO from the calling function.
  *
- *  (2)	VN_RELE() should always be the last thing except for zil_commit()
+ *  (2)	vrele() should always be the last thing except for zil_commit()
  *	(if necessary) and zfs_exit(). This is for 3 reasons:
  *	First, if it's the last reference, the vnode/znode
  *	can be freed, so the zp may point to freed memory.  Second, the last
@@ -126,7 +126,7 @@ static int zfs_check_attrname(const char *name);
  *	pushing cached pages (which acquires range locks) and syncing out
  *	cached atime changes.  Third, zfs_zinactive() may require a new tx,
  *	which could deadlock the system if you were already holding one.
- *	If you must call VN_RELE() within a tx then use VN_RELE_ASYNC().
+ *	If you must call vrele() within a tx then use vn_rele_async().
  *
  *  (3)	All range locks must be grabbed before calling dmu_tx_assign(),
  *	as they can span dmu_tx_assign() calls.
@@ -173,7 +173,7 @@ static int zfs_check_attrname(const char *name);
  *
  *	zfs_enter(zfsvfs);		// exit if unmounted
  * top:
- *	zfs_dirent_lookup(&dl, ...)	// lock directory entry (may VN_HOLD())
+ *	zfs_dirent_lookup(&dl, ...)	// lock directory entry (may vref())
  *	rw_enter(...);			// grab any other locks you need
  *	tx = dmu_tx_create(...);	// get DMU tx
  *	dmu_tx_hold_*();		// hold each object you might modify
@@ -182,7 +182,7 @@ static int zfs_check_attrname(const char *name);
  *	if (error) {
  *		rw_exit(...);		// drop locks
  *		zfs_dirent_unlock(dl);	// unlock directory entry
- *		VN_RELE(...);		// release held vnodes
+ *		vrele(...);		// release held vnodes
  *		if (error == ERESTART) {
  *			waited = B_TRUE;
  *			dmu_tx_wait(tx);
@@ -199,7 +199,7 @@ static int zfs_check_attrname(const char *name);
  *	dmu_tx_commit(tx);		// commit DMU tx -- error or not
  *	rw_exit(...);			// drop locks
  *	zfs_dirent_unlock(dl);		// unlock directory entry
- *	VN_RELE(...);			// release held vnodes
+ *	vrele(...);			// release held vnodes
  *	zil_commit(zilog, foid);	// synchronous when necessary
  *	zfs_exit(zfsvfs);		// finished in zfs
  *	return (error);			// done, report error
@@ -424,7 +424,7 @@ page_busy(vnode_t *vp, int64_t start, int64_t off, int64_t nbytes)
 		ASSERT3U(pp->valid, ==, VM_PAGE_BITS_ALL);
 		vm_object_pip_add(obj, 1);
 		pmap_remove_write(pp);
-		if (nbytes != 0)
+		if (nbytes > 0)
 			vm_page_clear_dirty(pp, off, nbytes);
 	}
 	return (pp);
@@ -642,7 +642,7 @@ zfs_zrele_async(znode_t *zp)
 	vnode_t *vp = ZTOV(zp);
 	objset_t *os = ITOZSB(vp)->z_os;
 
-	VN_RELE_ASYNC(vp, dsl_pool_zrele_taskq(dmu_objset_pool(os)));
+	vn_rele_async(vp, dsl_pool_zrele_taskq(dmu_objset_pool(os)));
 }
 
 static int
@@ -1170,12 +1170,16 @@ zfs_create(znode_t *dzp, const char *name, vattr_t *vap, int excl, int mode,
 out:
 	VNASSERT(ZTOV(dzp)->v_holdcnt > 0 && ZTOV(dzp)->v_usecount > 0,
 	    ZTOV(dzp), ("%s: wrong ref counts", __func__));
-	if (error == 0) {
-		*zpp = zp;
+	if (error == 0 && zfsvfs->z_os->os_sync == ZFS_SYNC_ALWAYS) {
+		error = zil_commit(zilog, 0);
+		if (error != 0) {
+			VOP_UNLOCK(ZTOV(zp));
+			zrele(zp);
+		}
 	}
 
-	if (error == 0 && zfsvfs->z_os->os_sync == ZFS_SYNC_ALWAYS)
-		error = zil_commit(zilog, 0);
+	if (error == 0)
+		*zpp = zp;
 
 	zfs_exit(zfsvfs, FTAG);
 	return (error);
@@ -1235,8 +1239,6 @@ zfs_remove_(vnode_t *dvp, vnode_t *vp, const char *name, cred_t *cr)
 		error = SET_ERROR(EPERM);
 		goto out;
 	}
-
-	vnevent_remove(vp, dvp, name, ct);
 
 	obj = zp->z_id;
 
@@ -1523,8 +1525,6 @@ zfs_mkdir(znode_t *dzp, const char *dirname, vattr_t *vap, znode_t **zpp,
 	if (fuid_dirtied)
 		zfs_fuid_sync(zfsvfs, tx);
 
-	*zpp = zp;
-
 	txtype = zfs_log_create_txtype(Z_DIR, NULL, vap);
 	zfs_log_create(zilog, tx, txtype, dzp, zp, dirname, NULL,
 	    acl_ids.z_fuidp, vap);
@@ -1536,8 +1536,16 @@ out:
 
 	getnewvnode_drop_reserve();
 
-	if (error == 0 && zfsvfs->z_os->os_sync == ZFS_SYNC_ALWAYS)
+	if (error == 0 && zfsvfs->z_os->os_sync == ZFS_SYNC_ALWAYS) {
 		error = zil_commit(zilog, 0);
+		if (error != 0) {
+			VOP_UNLOCK(ZTOV(zp));
+			zrele(zp);
+		}
+	}
+
+	if (error == 0)
+		*zpp = zp;
 
 	zfs_exit(zfsvfs, FTAG);
 	return (error);
@@ -1587,8 +1595,6 @@ zfs_rmdir_(vnode_t *dvp, vnode_t *vp, const char *name, cred_t *cr)
 		error = SET_ERROR(ENOTDIR);
 		goto out;
 	}
-
-	vnevent_rmdir(vp, dvp, name, ct);
 
 	tx = dmu_tx_create(zfsvfs->z_os);
 	dmu_tx_hold_zap(tx, dzp->z_id, FALSE, name);
@@ -2350,9 +2356,12 @@ zfs_setattr(znode_t *zp, vattr_t *vap, int flags, cred_t *cr)
 	xva_init(&tmpxvattr);
 
 	/*
-	 * Immutable files can only alter immutable bit and atime
+	 * Immutable and append-only files can only alter their flags and atime.
+	 * In particular, the size of an append-only file may not be changed
+	 * through setattr: truncation would discard data that has already been
+	 * appended, and extension would bypass the O_APPEND write path.
 	 */
-	if ((zp->z_pflags & ZFS_IMMUTABLE) &&
+	if ((zp->z_pflags & (ZFS_IMMUTABLE | ZFS_APPENDONLY)) &&
 	    ((mask & (AT_SIZE|AT_UID|AT_GID|AT_MTIME|AT_MODE)) ||
 	    ((mask & AT_XVATTR) && XVA_ISSET_REQ(xvap, XAT_CREATETIME)))) {
 		zfs_exit(zfsvfs, FTAG);
@@ -3182,7 +3191,7 @@ out:
 }
 
 /*
- * Note that we must use VRELE_ASYNC in this function as it walks
+ * Note that we must use vn_rele_async in this function as it walks
  * up the directory tree and vrele may need to acquire an exclusive
  * lock if a last reference to a vnode is dropped.
  */
@@ -3222,7 +3231,7 @@ zfs_rename_check(znode_t *szp, znode_t *sdzp, znode_t *tdzp)
 			break;
 
 		if (zp != tdzp)
-			VN_RELE_ASYNC(ZTOV(zp),
+			vn_rele_async(ZTOV(zp),
 			    dsl_pool_zrele_taskq(
 			    dmu_objset_pool(zfsvfs->z_os)));
 		zp = zp1;
@@ -3231,7 +3240,7 @@ zfs_rename_check(znode_t *szp, znode_t *sdzp, znode_t *tdzp)
 	if (error == ENOTDIR)
 		panic("checkpath: .. not a directory\n");
 	if (zp != tdzp)
-		VN_RELE_ASYNC(ZTOV(zp),
+		vn_rele_async(ZTOV(zp),
 		    dsl_pool_zrele_taskq(dmu_objset_pool(zfsvfs->z_os)));
 	return (error);
 }
@@ -3239,7 +3248,7 @@ zfs_rename_check(znode_t *szp, znode_t *sdzp, znode_t *tdzp)
 static int
 zfs_do_rename_impl(vnode_t *sdvp, vnode_t **svpp, struct componentname *scnp,
     vnode_t *tdvp, vnode_t **tvpp, struct componentname *tcnp,
-    cred_t *cr, u_int at_flags);
+    cred_t *cr, uint_t at_flags);
 
 /*
  * Move an entry from the provided source directory to the target
@@ -3262,7 +3271,7 @@ zfs_do_rename_impl(vnode_t *sdvp, vnode_t **svpp, struct componentname *scnp,
 static int
 zfs_do_rename(vnode_t *sdvp, vnode_t **svpp, struct componentname *scnp,
     vnode_t *tdvp, vnode_t **tvpp, struct componentname *tcnp,
-    cred_t *cr, u_int at_flags)
+    cred_t *cr, uint_t at_flags)
 {
 	int	error;
 
@@ -3307,7 +3316,7 @@ out:
 static int
 zfs_do_rename_impl(vnode_t *sdvp, vnode_t **svpp, struct componentname *scnp,
     vnode_t *tdvp, vnode_t **tvpp, struct componentname *tcnp,
-    cred_t *cr, u_int at_flags)
+    cred_t *cr, uint_t at_flags)
 {
 	dmu_tx_t	*tx;
 	zfsvfs_t	*zfsvfs;
@@ -3424,10 +3433,12 @@ zfs_do_rename_impl(vnode_t *sdvp, vnode_t **svpp, struct componentname *scnp,
 	 * Does target exist?
 	 */
 	if (tzp) {
+#ifdef AT_RENAME_NOREPLACE
 		if ((at_flags & AT_RENAME_NOREPLACE) != 0) {
 			error = SET_ERROR(EEXIST);
 			goto out;
 		}
+#endif
 
 		/*
 		 * Source and target must be the same type.
@@ -3455,18 +3466,6 @@ zfs_do_rename_impl(vnode_t *sdvp, vnode_t **svpp, struct componentname *scnp,
 		vn_seqc_write_begin(*tvpp);
 	if (tdvp != *tvpp)
 		vn_seqc_write_begin(tdvp);
-
-	vnevent_rename_src(*svpp, sdvp, scnp->cn_nameptr, ct);
-	if (tzp)
-		vnevent_rename_dest(*tvpp, tdvp, tnm, ct);
-
-	/*
-	 * notify the target directory if it is not the same
-	 * as source directory.
-	 */
-	if (tdvp != sdvp) {
-		vnevent_rename_dest_dir(tdvp, ct);
-	}
 
 	tx = dmu_tx_create(zfsvfs->z_os);
 	dmu_tx_hold_sa(tx, szp->z_sa_hdl, ZFS_SEQ_MAY_GROW(szp));
@@ -3549,7 +3548,7 @@ out:
 
 int
 zfs_rename(znode_t *sdzp, const char *sname, znode_t *tdzp, const char *tname,
-    cred_t *cr, int flags, uint64_t rflags, u_int at_flags, vattr_t *wo_vap)
+    cred_t *cr, int flags, uint64_t rflags, uint_t at_flags, vattr_t *wo_vap)
 {
 	struct componentname scn, tcn;
 	vnode_t *sdvp, *tdvp;
@@ -3729,12 +3728,16 @@ zfs_symlink(znode_t *dzp, const char *name, vattr_t *vap,
 
 	getnewvnode_drop_reserve();
 
-	if (error == 0) {
-		*zpp = zp;
-
-		if (zfsvfs->z_os->os_sync == ZFS_SYNC_ALWAYS)
-			error = zil_commit(zilog, 0);
+	if (error == 0 && zfsvfs->z_os->os_sync == ZFS_SYNC_ALWAYS) {
+		error = zil_commit(zilog, 0);
+		if (error != 0) {
+			VOP_UNLOCK(ZTOV(zp));
+			zrele(zp);
+		}
 	}
+
+	if (error == 0)
+		*zpp = zp;
 
 	zfs_exit(zfsvfs, FTAG);
 	return (error);
@@ -3919,10 +3922,6 @@ zfs_link(znode_t *tdzp, znode_t *szp, const char *name, cred_t *cr,
 	}
 
 	dmu_tx_commit(tx);
-
-	if (error == 0) {
-		vnevent_link(ZTOV(szp), ct);
-	}
 
 	if (error == 0 && zfsvfs->z_os->os_sync == ZFS_SYNC_ALWAYS)
 		error = zil_commit(zilog, 0);
@@ -5528,12 +5527,19 @@ zfs_freebsd_rename(struct vop_rename_args *ap)
 	}
 #endif
 
+#ifdef AT_RENAME_NOREPLACE
 	if (error == 0 && (ap->a_flags & ~(AT_RENAME_NOREPLACE)) != 0)
 		error = EOPNOTSUPP;
+#endif
 
 	if (error == 0) {
+#ifdef AT_RENAME_NOREPLACE
 		error = zfs_do_rename(fdvp, &fvp, ap->a_fcnp, tdvp, &tvp,
 		    ap->a_tcnp, ap->a_fcnp->cn_cred, ap->a_flags);
+#else
+		error = zfs_do_rename(fdvp, &fvp, ap->a_fcnp, tdvp, &tvp,
+		    ap->a_tcnp, ap->a_fcnp->cn_cred, 0);
+#endif
 		vrele(fdvp);
 		vrele(fvp);
 		vrele(tdvp);
@@ -6752,10 +6758,11 @@ zfs_freebsd_advise(struct vop_advise_args *ap)
 
 	zp = VTOZ(vp);
 	zfsvfs = zp->z_zfsvfs;
-	os = zp->z_zfsvfs->z_os;
 
 	if ((error = zfs_enter_verify_zp(zfsvfs, zp, FTAG)) != 0)
 		goto out_unlock;
+
+	os = zfsvfs->z_os;
 
 	/* kern_posix_fadvise points to the last byte, we want one past */
 	if (end != OFF_MAX)
@@ -6870,6 +6877,15 @@ zfs_deallocate(struct vop_deallocate_args *ap)
 	if (zfs_is_readonly(zfsvfs)) {
 		zfs_exit(zfsvfs, FTAG);
 		return (SET_ERROR(EROFS));
+	}
+
+	/*
+	 * Deallocating a range would zero data in an immutable or append-only
+	 * file without going through the write path that enforces those flags.
+	 */
+	if (zp->z_pflags & (ZFS_IMMUTABLE | ZFS_APPENDONLY)) {
+		zfs_exit(zfsvfs, FTAG);
+		return (SET_ERROR(EPERM));
 	}
 
 	zilog = zfsvfs->z_log;

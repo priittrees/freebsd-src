@@ -29,10 +29,6 @@
  * SUCH DAMAGE.
  */
 
-#ifdef __i386__
-#include <i386/md_var.h>
-#else /* !__i386__ */
-
 #ifndef _MACHINE_MD_VAR_H_
 #define	_MACHINE_MD_VAR_H_
 
@@ -46,6 +42,8 @@ extern int	hw_ssb_disable;
 extern int	nmi_flush_l1d_sw;
 extern int	syscall_ret_l1d_flush_mode;
 extern int	lass_enabled;
+extern int	ia32_splitlock;
+extern int	ia32_splitlock_force;
 
 extern vm_paddr_t intel_graphics_stolen_base;
 extern vm_paddr_t intel_graphics_stolen_size;
@@ -66,7 +64,9 @@ struct trapframe;
 
 void	amd64_conf_fast_syscall(void);
 void	amd64_cpu_init_fred(void);
+void	amd64_cpu_init_msr_memctl(void);
 void	amd64_db_resume_dbreg(void);
+void	amd64_init_splitlock(void);
 vm_paddr_t amd64_loadaddr(void);
 void	amd64_lower_shared_page(struct sysentvec *);
 void	amd64_bsp_pcpu_init1(struct pcpu *pc);
@@ -102,6 +102,11 @@ void	get_fpcontext(struct thread *td, struct __mcontext *mcp,
 	    char **xfpusave, size_t *xfpusave_len);
 int	set_fpcontext(struct thread *td, struct __mcontext *mcp,
 	    char *xfpustate, size_t xfpustate_len);
+void	enable_splitlock_ac(void);
+void	enable_splitlock(struct thread *td);
+void	disable_splitlock_ac(void);
+void	disable_splitlock(struct thread *td);
+void	exec_splitlock(struct thread *td);
 
 void	wrmsr_early_safe_start(void);
 void	wrmsr_early_safe_end(void);
@@ -114,5 +119,3 @@ enum uiomove_mem_req {
 int uiomove_mem(enum uiomove_mem_req req, struct uio *uio);
 
 #endif /* !_MACHINE_MD_VAR_H_ */
-
-#endif /* __i386__ */

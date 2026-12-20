@@ -284,7 +284,8 @@ aim_cpu_init(vm_offset_t toc)
 	 *
 	 * See the access control check in set_mcontext().
 	 */
-	psl_userstatic = ~(PSL_VSX | PSL_VEC | PSL_FP | PSL_FE0 | PSL_FE1);
+	psl_userstatic = ~(PSL_VSX | PSL_VEC | PSL_FP | PSL_FE0 | PSL_FE1 |
+	    PSL_SE);
 	/*
 	 * Mask bits from the SRR1 that aren't really the MSR:
 	 * Bits 1-4, 10-15 (ppc32), 33-36, 42-47 (ppc64)
@@ -529,6 +530,20 @@ kdb_cpu_set_singlestep(void)
 	kdb_frame->srr1 |= PSL_SE;
 }
 
+#if defined(__powerpc64__) && defined(KDB)
+/* Stack used by the KDB trap handler (dbtrap) on each CPU. */
+#define	AIM_DBSTACK_SIZE	8192
+
+/*
+ * Stack for the KDB trap handler on the boot CPU.  It is static because the
+ * boot CPU is initialised long before malloc works; APs reach cpu_pcpu_init()
+ * at SI_SUB_CPU and allocate theirs.  Sizing a MAXCPU array would reserve
+ * megabytes for CPUs that do not exist.
+ */
+static char aim_boot_dbstack[AIM_DBSTACK_SIZE] __aligned(16);
+static bool aim_boot_dbstack_used;
+#endif
+
 /*
  * Initialise a struct pcpu.
  */
@@ -536,8 +551,21 @@ void
 cpu_pcpu_init(struct pcpu *pcpu, int cpuid, size_t sz)
 {
 #ifdef __powerpc64__
+#ifdef KDB
+	char *dbstack;
+#endif
+
 /* Copy the SLB contents from the current CPU */
 memcpy(pcpu->pc_aim.slb, PCPU_GET(aim.slb), sizeof(pcpu->pc_aim.slb));
+
+#ifdef KDB
+	if (!aim_boot_dbstack_used) {
+		aim_boot_dbstack_used = true;
+		dbstack = aim_boot_dbstack;
+	} else
+		dbstack = malloc(AIM_DBSTACK_SIZE, M_DEVBUF, M_WAITOK);
+	pcpu->pc_aim.dbstack = dbstack + AIM_DBSTACK_SIZE;
+#endif
 #endif
 }
 
@@ -570,8 +598,19 @@ cpu_machine_check(struct thread *td, struct trapframe *frame, int *ucode)
 		}
 		/* TODO: Add other machine check recovery procedures. */
 	} else {
-		if ((frame->srr1 & SRR1_MCHK_IFETCH_M) == SRR1_MCHK_IFETCH_SLBMH)
+		switch (frame->srr1 & SRR1_MCHK_IFETCH_M) {
+		case SRR1_MCHK_IFETCH_SLBMH:
 			return (0);
+		case SRR1_MCHK_IFETCH_ERATMH:
+		case SRR1_MCHK_IFETCH_TLBMH:
+			/*
+			 * Recoverable like their data side counterparts
+			 * above: drop the stale translations and retry
+			 * the fetch.
+			 */
+			pmap_tlbie_all();
+			return (0);
+		}
 	}
 #endif
 	*ucode = BUS_OBJERR;

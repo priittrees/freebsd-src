@@ -1247,17 +1247,6 @@ vmx_vcpu_init(void *vmi, struct vcpu *vcpu1, int vcpuid)
 	return (vcpu);
 }
 
-static int
-vmx_handle_cpuid(struct vmx_vcpu *vcpu, struct vmxctx *vmxctx)
-{
-	int handled;
-
-	handled = x86_emulate_cpuid(vcpu->vcpu, (uint64_t *)&vmxctx->guest_rax,
-	    (uint64_t *)&vmxctx->guest_rbx, (uint64_t *)&vmxctx->guest_rcx,
-	    (uint64_t *)&vmxctx->guest_rdx);
-	return (handled);
-}
-
 static __inline void
 vmx_run_trace(struct vmx_vcpu *vcpu)
 {
@@ -1879,7 +1868,7 @@ vmx_set_guest_reg(struct vmx_vcpu *vcpu, int ident, uint64_t regval)
 static int
 vmx_emulate_cr0_access(struct vmx_vcpu *vcpu, uint64_t exitqual)
 {
-	uint64_t crval, regval;
+	uint64_t crval, efer, entry_ctls, regval;
 
 	/* We only handle mov to %cr0 at this time */
 	if ((exitqual & 0xf0) != 0x00)
@@ -1893,23 +1882,21 @@ vmx_emulate_cr0_access(struct vmx_vcpu *vcpu, uint64_t exitqual)
 	crval &= ~cr0_zeros_mask;
 	vmcs_write(VMCS_GUEST_CR0, crval);
 
-	if (regval & CR0_PG) {
-		uint64_t efer, entry_ctls;
-
-		/*
-		 * If CR0.PG is 1 and EFER.LME is 1 then EFER.LMA and
-		 * the "IA-32e mode guest" bit in VM-entry control must be
-		 * equal.
-		 */
-		efer = vmcs_read(VMCS_GUEST_IA32_EFER);
-		if (efer & EFER_LME) {
-			efer |= EFER_LMA;
-			vmcs_write(VMCS_GUEST_IA32_EFER, efer);
-			entry_ctls = vmcs_read(VMCS_ENTRY_CTLS);
-			entry_ctls |= VM_ENTRY_GUEST_LMA;
-			vmcs_write(VMCS_ENTRY_CTLS, entry_ctls);
-		}
+	/*
+	 * Keep EFER.LMA and the IA-32e guest VM-entry control in sync
+	 * with CR0.PG, using the value written to the VMCS (crval).
+	 */
+	efer = vmcs_read(VMCS_GUEST_IA32_EFER);
+	entry_ctls = vmcs_read(VMCS_ENTRY_CTLS);
+	if ((crval & CR0_PG) != 0 && (efer & EFER_LME) != 0) {
+		efer |= EFER_LMA;
+		entry_ctls |= VM_ENTRY_GUEST_LMA;
+	} else {
+		efer &= ~EFER_LMA;
+		entry_ctls &= ~VM_ENTRY_GUEST_LMA;
 	}
+	vmcs_write(VMCS_GUEST_IA32_EFER, efer);
+	vmcs_write(VMCS_ENTRY_CTLS, entry_ctls);
 
 	return (HANDLED);
 }
@@ -2473,6 +2460,10 @@ vmx_exit_process(struct vmx *vmx, struct vmx_vcpu *vcpu, struct vm_exit *vmexit)
 	}
 
 	switch (reason) {
+	case EXIT_REASON_TRIPLE_FAULT:
+		(void)vm_suspend(vmx->vm, VM_SUSPEND_TRIPLEFAULT);
+		handled = HANDLED;
+		break;
 	case EXIT_REASON_TASK_SWITCH:
 		ts = &vmexit->u.task_switch;
 		ts->tsssel = qual & 0xffff;
@@ -2668,7 +2659,12 @@ vmx_exit_process(struct vmx *vmx, struct vmx_vcpu *vcpu, struct vm_exit *vmexit)
 	case EXIT_REASON_CPUID:
 		vmm_stat_incr(vcpu->vcpu, VMEXIT_CPUID, 1);
 		SDT_PROBE3(vmm, vmx, exit, cpuid, vmx, vcpuid, vmexit);
-		handled = vmx_handle_cpuid(vcpu, vmxctx);
+		vcpu_emulate_cpuid(vcpu->vcpu,
+		    (uint64_t *)&vmxctx->guest_rax,
+		    (uint64_t *)&vmxctx->guest_rbx,
+		    (uint64_t *)&vmxctx->guest_rcx,
+		    (uint64_t *)&vmxctx->guest_rdx);
+		handled = HANDLED;
 		break;
 	case EXIT_REASON_EXCEPTION:
 		vmm_stat_incr(vcpu->vcpu, VMEXIT_EXCEPTION, 1);
@@ -2957,7 +2953,8 @@ vmx_dr_enter_guest(struct vmxctx *vmxctx)
 	 * guest DR7 and DEBUGCTL are saved/restored in the VMCS.
 	 */
 	load_dr7(0);
-	wrmsr(MSR_DEBUGCTLMSR, 0);
+	if (vmxctx->host_debugctl != 0)
+		wrmsr(MSR_DEBUGCTLMSR, 0);
 
 	/*
 	 * Disable single stepping the kernel to avoid corrupting the
@@ -3004,7 +3001,9 @@ vmx_dr_leave_guest(struct vmxctx *vmxctx)
 	load_dr2(vmxctx->host_dr2);
 	load_dr3(vmxctx->host_dr3);
 	load_dr6(vmxctx->host_dr6);
-	wrmsr(MSR_DEBUGCTLMSR, vmxctx->host_debugctl);
+	/* VM-exit clears DEBUGCTL; a failed entry also leaves it cleared. */
+	if (vmxctx->host_debugctl != 0)
+		wrmsr(MSR_DEBUGCTLMSR, vmxctx->host_debugctl);
 	load_dr7(vmxctx->host_dr7);
 	write_rflags(read_rflags() | vmxctx->host_tf);
 }
@@ -3338,6 +3337,12 @@ vmxctx_setreg(struct vmxctx *vmxctx, int reg, uint64_t val)
 	register_t *regp;
 
 	if ((regp = vmxctx_regptr(vmxctx, reg)) != NULL) {
+		/*
+		 * DR6 is loaded into the host's register before guest entry,
+		 * where setting any of bits 63:32 raises #GP.
+		 */
+		if (reg == VM_REG_GUEST_DR6 && (val >> 32) != 0)
+			return (EINVAL);
 		*regp = val;
 		return (0);
 	} else
@@ -3428,8 +3433,8 @@ vmx_getreg(void *vcpui, int reg, uint64_t *retval)
 		return (0);
 	}
 
-	if (vmxctx_getreg(&vcpu->ctx, reg, retval) == 0)
-		return (0);
+	if (vmxctx_regptr(&vcpu->ctx, reg) != NULL)
+		return (vmxctx_getreg(&vcpu->ctx, reg, retval));
 
 	return (vmcs_getreg(vcpu->vmcs, running, reg, retval));
 }
@@ -3451,8 +3456,8 @@ vmx_setreg(void *vcpui, int reg, uint64_t val)
 	if (reg == VM_REG_GUEST_INTR_SHADOW)
 		return (vmx_modify_intr_shadow(vcpu, running, val));
 
-	if (vmxctx_setreg(&vcpu->ctx, reg, val) == 0)
-		return (0);
+	if (vmxctx_regptr(&vcpu->ctx, reg) != NULL)
+		return (vmxctx_setreg(&vcpu->ctx, reg, val));
 
 	/* Do not permit user write access to VMCS fields by offset. */
 	if (reg < 0)
@@ -3920,6 +3925,26 @@ vmx_set_tmr(struct vlapic *vlapic, int vector, bool level)
 }
 
 static void
+vmx_reset_tmr(struct vlapic *vlapic)
+{
+	struct vlapic_vtx *vlapic_vtx;
+	struct vmcs *vmcs;
+
+	KASSERT(!vcpu_is_running(vlapic->vcpu, NULL),
+	    ("vmx_reset_tmr: vcpu cannot be running"));
+
+	vlapic_vtx = (struct vlapic_vtx *)vlapic;
+	vmcs = vlapic_vtx->vcpu->vmcs;
+
+	VMPTRLD(vmcs);
+	vmcs_write(VMCS_EOI_EXIT0, 0);
+	vmcs_write(VMCS_EOI_EXIT1, 0);
+	vmcs_write(VMCS_EOI_EXIT2, 0);
+	vmcs_write(VMCS_EOI_EXIT3, 0);
+	VMCLEAR(vmcs);
+}
+
+static void
 vmx_enable_x2apic_mode_ts(struct vlapic *vlapic)
 {
 	struct vlapic_vtx *vlapic_vtx;
@@ -4119,6 +4144,7 @@ vmx_vlapic_init(void *vcpui)
 		vlapic->ops.pending_intr = vmx_pending_intr;
 		vlapic->ops.intr_accepted = vmx_intr_accepted;
 		vlapic->ops.set_tmr = vmx_set_tmr;
+		vlapic->ops.reset_tmr = vmx_reset_tmr;
 		vlapic->ops.enable_x2apic_mode = vmx_enable_x2apic_mode_vid;
 	}
 
@@ -4139,6 +4165,40 @@ vmx_vlapic_cleanup(struct vlapic *vlapic)
 }
 
 #ifdef BHYVE_SNAPSHOT
+/* Registers kept in the vCPU context, in the order they are snapshotted. */
+static const int vmxctx_snapshot_regs[] = {
+	VM_REG_GUEST_RDI, VM_REG_GUEST_RSI, VM_REG_GUEST_RDX, VM_REG_GUEST_RCX,
+	VM_REG_GUEST_R8, VM_REG_GUEST_R9, VM_REG_GUEST_RAX, VM_REG_GUEST_RBX,
+	VM_REG_GUEST_RBP, VM_REG_GUEST_R10, VM_REG_GUEST_R11, VM_REG_GUEST_R12,
+	VM_REG_GUEST_R13, VM_REG_GUEST_R14, VM_REG_GUEST_R15, VM_REG_GUEST_CR2,
+	VM_REG_GUEST_DR0, VM_REG_GUEST_DR1, VM_REG_GUEST_DR2, VM_REG_GUEST_DR3,
+	VM_REG_GUEST_DR6,
+};
+
+static int
+vmxctx_snapshot_reg(struct vmxctx *vmxctx, int reg,
+    struct vm_snapshot_meta *meta)
+{
+	uint64_t val;
+	int ret;
+
+	if (meta->op == VM_SNAPSHOT_SAVE) {
+		ret = vmxctx_getreg(vmxctx, reg, &val);
+		if (ret != 0)
+			goto done;
+
+		SNAPSHOT_VAR_OR_LEAVE(val, meta, ret, done);
+	} else if (meta->op == VM_SNAPSHOT_RESTORE) {
+		SNAPSHOT_VAR_OR_LEAVE(val, meta, ret, done);
+
+		ret = vmxctx_setreg(vmxctx, reg, val);
+	} else
+		ret = EINVAL;
+
+done:
+	return (ret);
+}
+
 static int
 vmx_vcpu_snapshot(void *vcpui, struct vm_snapshot_meta *meta)
 {
@@ -4146,7 +4206,9 @@ vmx_vcpu_snapshot(void *vcpui, struct vm_snapshot_meta *meta)
 	struct vmx *vmx;
 	struct vmx_vcpu *vcpu;
 	struct vmxctx *vmxctx;
+	uint64_t guest_msrs[GUEST_MSR_NUM];
 	int err, run, hostcpu;
+	u_int i;
 
 	err = 0;
 	vcpu = vcpui;
@@ -4215,8 +4277,13 @@ vmx_vcpu_snapshot(void *vcpui, struct vm_snapshot_meta *meta)
 	if (err != 0)
 		goto done;
 
-	SNAPSHOT_BUF_OR_LEAVE(vcpu->guest_msrs,
-	    sizeof(vcpu->guest_msrs), meta, err, done);
+	memcpy(guest_msrs, vcpu->guest_msrs, sizeof(guest_msrs));
+	SNAPSHOT_BUF_OR_LEAVE(guest_msrs, sizeof(guest_msrs), meta, err, done);
+	if (meta->op == VM_SNAPSHOT_RESTORE) {
+		err = vmx_msr_guest_restore(vcpu, guest_msrs);
+		if (err != 0)
+			goto done;
+	}
 
 	SNAPSHOT_BUF_OR_LEAVE(vcpu->pir_desc,
 	    sizeof(*vcpu->pir_desc), meta, err, done);
@@ -4225,27 +4292,16 @@ vmx_vcpu_snapshot(void *vcpui, struct vm_snapshot_meta *meta)
 	    sizeof(vcpu->mtrr), meta, err, done);
 
 	vmxctx = &vcpu->ctx;
-	SNAPSHOT_VAR_OR_LEAVE(vmxctx->guest_rdi, meta, err, done);
-	SNAPSHOT_VAR_OR_LEAVE(vmxctx->guest_rsi, meta, err, done);
-	SNAPSHOT_VAR_OR_LEAVE(vmxctx->guest_rdx, meta, err, done);
-	SNAPSHOT_VAR_OR_LEAVE(vmxctx->guest_rcx, meta, err, done);
-	SNAPSHOT_VAR_OR_LEAVE(vmxctx->guest_r8, meta, err, done);
-	SNAPSHOT_VAR_OR_LEAVE(vmxctx->guest_r9, meta, err, done);
-	SNAPSHOT_VAR_OR_LEAVE(vmxctx->guest_rax, meta, err, done);
-	SNAPSHOT_VAR_OR_LEAVE(vmxctx->guest_rbx, meta, err, done);
-	SNAPSHOT_VAR_OR_LEAVE(vmxctx->guest_rbp, meta, err, done);
-	SNAPSHOT_VAR_OR_LEAVE(vmxctx->guest_r10, meta, err, done);
-	SNAPSHOT_VAR_OR_LEAVE(vmxctx->guest_r11, meta, err, done);
-	SNAPSHOT_VAR_OR_LEAVE(vmxctx->guest_r12, meta, err, done);
-	SNAPSHOT_VAR_OR_LEAVE(vmxctx->guest_r13, meta, err, done);
-	SNAPSHOT_VAR_OR_LEAVE(vmxctx->guest_r14, meta, err, done);
-	SNAPSHOT_VAR_OR_LEAVE(vmxctx->guest_r15, meta, err, done);
-	SNAPSHOT_VAR_OR_LEAVE(vmxctx->guest_cr2, meta, err, done);
-	SNAPSHOT_VAR_OR_LEAVE(vmxctx->guest_dr0, meta, err, done);
-	SNAPSHOT_VAR_OR_LEAVE(vmxctx->guest_dr1, meta, err, done);
-	SNAPSHOT_VAR_OR_LEAVE(vmxctx->guest_dr2, meta, err, done);
-	SNAPSHOT_VAR_OR_LEAVE(vmxctx->guest_dr3, meta, err, done);
-	SNAPSHOT_VAR_OR_LEAVE(vmxctx->guest_dr6, meta, err, done);
+	/*
+	 * Go through vmxctx_setreg() on restore, so that the registers are
+	 * stored the same way as by VM_SET_REGISTER.
+	 */
+	for (i = 0; i < nitems(vmxctx_snapshot_regs); i++) {
+		err = vmxctx_snapshot_reg(vmxctx, vmxctx_snapshot_regs[i],
+		    meta);
+		if (err != 0)
+			goto done;
+	}
 
 done:
 	return (err);

@@ -33,6 +33,7 @@
  */
 
 #include <netinet/sctp_os.h>
+#include <sys/capsicum.h>
 #include <sys/proc.h>
 #include <netinet/sctp_pcb.h>
 #include <netinet/sctp_header.h>
@@ -1099,6 +1100,10 @@ sctp_fill_up_addresses_vrf(struct sctp_inpcb *inp,
 						    &sin->sin_addr) != 0) {
 							continue;
 						}
+						if (loopback_scope == 0 &&
+						    (IN4_ISLOOPBACK_ADDRESS(&sin->sin_addr))) {
+							continue;
+						}
 						if ((ipv4_local_scope == 0) &&
 						    (IN4_ISPRIVATE_ADDRESS(&sin->sin_addr))) {
 							continue;
@@ -1145,6 +1150,10 @@ sctp_fill_up_addresses_vrf(struct sctp_inpcb *inp,
 						}
 						if (prison_check_ip6(inp->ip_inp.inp.inp_cred,
 						    &sin6->sin6_addr) != 0) {
+							continue;
+						}
+						if (loopback_scope == 0 &&
+						    (IN6_IS_ADDR_LOOPBACK(&sin6->sin6_addr))) {
 							continue;
 						}
 						if (IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr)) {
@@ -6869,15 +6878,23 @@ sctp_ctloutput(struct socket *so, struct sockopt *sopt)
 
 	if ((sopt->sopt_level == SOL_SOCKET) &&
 	    (sopt->sopt_name == SO_SETFIB)) {
+		int optval;
+
+		error = sooptcopyin(sopt, &optval, sizeof(optval),
+		    sizeof(optval));
+		if (error != 0)
+			return (error);
 		inp = (struct sctp_inpcb *)so->so_pcb;
 		if (inp == NULL) {
 			SCTP_LTRACE_ERR_RET(so->so_pcb, NULL, NULL, SCTP_FROM_SCTP_USRREQ, ENOBUFS);
 			return (EINVAL);
 		}
 		SCTP_INP_WLOCK(inp);
-		inp->fibnum = so->so_fibnum;
+		error = sosetfib(so, optval);
+		if (error == 0)
+			inp->fibnum = optval;
 		SCTP_INP_WUNLOCK(inp);
-		return (0);
+		return (error);
 	}
 	if (sopt->sopt_level != IPPROTO_SCTP) {
 		/* wrong proto level... send back up to IP */
@@ -7084,7 +7101,7 @@ out_now:
 #endif
 
 int
-sctp_listen(struct socket *so, int backlog, struct thread *p)
+sctp_listen(struct socket *so, int backlog, struct thread *td)
 {
 	/*
 	 * Note this module depends on the protocol processing being called
@@ -7234,7 +7251,13 @@ sctp_listen(struct socket *so, int backlog, struct thread *p)
 		goto out;
 	}
 	if (inp->sctp_flags & SCTP_PCB_FLAGS_UNBOUND) {
-		if ((error = sctp_inpcb_bind_locked(inp, NULL, NULL, p))) {
+		if (IN_CAPABILITY_MODE(td)) {
+			SOCK_UNLOCK(so);
+			solisten_proto_abort(so);
+			error = ECAPMODE;
+			goto out;
+		}
+		if ((error = sctp_inpcb_bind_locked(inp, NULL, NULL, td))) {
 			SOCK_UNLOCK(so);
 			solisten_proto_abort(so);
 			/* bind error, probably perm */

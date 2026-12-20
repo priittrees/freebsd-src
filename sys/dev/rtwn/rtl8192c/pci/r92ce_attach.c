@@ -48,6 +48,7 @@
 
 #include <dev/rtwn/if_rtwnreg.h>
 #include <dev/rtwn/if_rtwnvar.h>
+#include <dev/rtwn/if_rtwn_fw.h>
 #include <dev/rtwn/if_rtwn_nop.h>
 
 #include <dev/rtwn/pci/rtwn_pci_var.h>
@@ -81,6 +82,7 @@ r92ce_postattach(struct rtwn_softc *sc)
 	else
 		sc->fwname = "rtwn-rtl8192cfwE_B";
 	sc->fwsig = 0x88c;
+	sc->fw_start_addr		= R92C_FW_START_ADDR;
 
 	rs->rs_scan_start = ic->ic_scan_start;
 	ic->ic_scan_start = r92c_scan_start;
@@ -190,8 +192,10 @@ r92ce_attach(struct rtwn_pci_softc *pc)
 #ifndef RTWN_WITHOUT_UCODE
 	sc->sc_fw_reset			= r92ce_fw_reset;
 	sc->sc_fw_download_enable	= r92c_fw_download_enable;
+	sc->sc_fw_write_finish		= rtwn_nop_int_softc;
 #endif
 	sc->sc_llt_init			= r92c_llt_init;
+	sc->sc_enable_mac_txrx		= rtwn_nop_softc;
 	sc->sc_set_page_size		= r92c_set_page_size;
 	sc->sc_lc_calib			= r92c_lc_calib;
 	sc->sc_iq_calib			= r92ce_iq_calib;
@@ -215,6 +219,7 @@ r92ce_attach(struct rtwn_pci_softc *pc)
 	sc->sc_temp_read		= r92c_temp_read;
 	sc->sc_init_tx_agg		= rtwn_nop_softc;
 	sc->sc_init_rx_agg		= rtwn_nop_softc;
+	sc->sc_init_beacon_timer	= r92c_init_beacon_timer;
 	sc->sc_init_ampdu		= r92ce_init_ampdu;
 	sc->sc_init_intr		= r92ce_init_intr;
 	sc->sc_init_edca		= r92ce_init_edca;
@@ -222,6 +227,7 @@ r92ce_attach(struct rtwn_pci_softc *pc)
 	sc->sc_init_rf			= r92c_init_rf;
 	sc->sc_init_antsel		= rtwn_nop_softc;
 	sc->sc_post_init		= r92ce_post_init;
+	sc->sc_set_qmap			= r92ce_set_qmap;
 	sc->sc_init_bcnq1_boundary	= rtwn_nop_int_softc;
 	sc->sc_set_tx_power		= r92c_set_tx_power;
 

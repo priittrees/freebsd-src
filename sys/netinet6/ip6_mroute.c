@@ -1232,7 +1232,7 @@ X_ip6_mforward(struct ip6_hdr *ip6, struct ifnet *ifp, struct mbuf *m)
 	 * as other references may modify it in the meantime.
 	 */
 	if (mb0 && (!M_WRITABLE(mb0) || mb0->m_len < sizeof(struct ip6_hdr)))
-		mb0 = m_pullup(mb0, sizeof(struct ip6_hdr));
+		mb0 = m_copyup(mb0, sizeof(struct ip6_hdr), 0);
 	if (mb0 == NULL) {
 		free(rte, M_MRTABLE6);
 		MFC6_UNLOCK();
@@ -1511,7 +1511,7 @@ ip6_mdq(struct mf6ctable *mfct, struct mbuf *m, struct ifnet *ifp,
 			if (mm &&
 			    (!M_WRITABLE(mm) ||
 			     mm->m_len < sizeof(struct ip6_hdr)))
-				mm = m_pullup(mm, sizeof(struct ip6_hdr));
+				mm = m_copyup(mm, sizeof(struct ip6_hdr), 0);
 			if (mm == NULL)
 				return (ENOBUFS);
 
@@ -1647,7 +1647,7 @@ phyint_send(struct ip6_hdr *ip6, struct mif6 *mifp, struct mbuf *m)
 	mb_copy = m_copym(m, 0, M_COPYALL, M_NOWAIT);
 	if (mb_copy &&
 	    (!M_WRITABLE(mb_copy) || mb_copy->m_len < sizeof(struct ip6_hdr)))
-		mb_copy = m_pullup(mb_copy, sizeof(struct ip6_hdr));
+		mb_copy = m_copyup(mb_copy, sizeof(struct ip6_hdr), 0);
 	if (mb_copy == NULL) {
 		return;
 	}
@@ -1846,15 +1846,12 @@ pim6_input(struct mbuf *m, int off, int proto, void *arg __unused)
 	 * Make sure that the IP6 and PIM headers in contiguous memory, and
 	 * possibly the PIM REGISTER header
 	 */
-	if (m->m_len < off + minlen) {
-		m = m_pullup(m, off + minlen);
-		if (m == NULL) {
-			IP6STAT_INC(ip6s_exthdrtoolong);
-			return (IPPROTO_DONE);
-		}
+	if ((m = m_pullup(m, off + minlen)) == NULL) {
+		IP6STAT_INC(ip6s_exthdrtoolong);
+		return (IPPROTO_DONE);
 	}
 	ip6 = mtod(m, struct ip6_hdr *);
-	pim = (struct pim *)((caddr_t)ip6 + off);
+	pim = (struct pim *)((char *)ip6 + off);
 
 #define PIM6_CHECKSUM
 #ifdef PIM6_CHECKSUM
@@ -2024,27 +2021,29 @@ restart:
 static void
 ip6_mroute_rtnumfibs_change(void *arg __unused, uint32_t ntables)
 {
-	struct mf6ctable *mfctables, *omfctables;
+	struct mf6ctable *newmfctables, *oldmfctables;
 
 	KASSERT(ntables >= V_nmfctables,
 	    ("%s: ntables %u nmfctables %u", __func__, ntables, V_nmfctables));
 
-	mfctables = mallocarray(ntables, sizeof(*mfctables), M_MRTABLE6,
+	newmfctables = mallocarray(ntables, sizeof(*newmfctables), M_MRTABLE6,
 	    M_WAITOK | M_ZERO);
-	omfctables = V_mfctables;
+	oldmfctables = V_mfctables;
 
 	MROUTER6_LOCK();
 	MFC6_LOCK();
 	for (int i = 0; i < V_nmfctables; i++)
-		memcpy(&mfctables[i], &omfctables[i], sizeof(*mfctables));
-	atomic_store_rel_ptr((uintptr_t *)&V_mfctables, (uintptr_t)mfctables);
+		memcpy(&newmfctables[i], &oldmfctables[i],
+		    sizeof(*newmfctables));
+	atomic_store_rel_ptr((uintptr_t *)&V_mfctables,
+	    (uintptr_t)newmfctables);
 	MFC6_UNLOCK();
 	MROUTER6_UNLOCK();
 
 	NET_EPOCH_WAIT();
 
 	V_nmfctables = ntables;
-	free(omfctables, M_MRTABLE6);
+	free(oldmfctables, M_MRTABLE6);
 }
 
 static void

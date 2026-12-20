@@ -50,18 +50,15 @@ ARC_MAX_BYTES=$((256 * 1024 * 1024))
 function cleanup
 {
 	zinject -c all > /dev/null 2>&1
-	restore_tunable ARC_MAX
-	restore_tunable ARC_MIN
+	restore_arc_limits
 	[[ -e $FILE ]] && log_must rm -f $FILE
 }
 
 log_assert "Explicit WILLNEED prefetch is bounded to a fraction of the ARC (#15776)"
 log_onexit cleanup
 
-save_tunable ARC_MAX
-save_tunable ARC_MIN
-log_must set_tunable64 ARC_MIN $ARC_MIN_BYTES
-log_must set_tunable64 ARC_MAX $ARC_MAX_BYTES
+save_arc_limits
+log_must set_arc_limits $ARC_MIN_BYTES $ARC_MAX_BYTES
 
 # The kernel budget is MAX(arc_c / 4, arc_c_max >> 4).  Since arc_c <= arc_c_max
 # at all times, the budget can never exceed arc_c_max / 4 -- a stable ceiling we
@@ -78,6 +75,12 @@ sync_pool $TESTPOOL
 # Cold the cache so WILLNEED issues reads, then slow the vdev so the issued
 # prefetch stays outstanding while we sample it.
 log_must zpool export $TESTPOOL
+
+# We sometimes see "cannot import 'testpool': more than one matching pool"
+# happen on the next zpool import line.  Print out which pools we do see
+# and where to help diagnose.
+log_note "import: $(zpool import -d /dev)"
+
 log_must zpool import -d /dev $TESTPOOL
 log_must zinject -d $DISK -D 20:1 $TESTPOOL
 

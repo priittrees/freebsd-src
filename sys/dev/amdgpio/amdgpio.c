@@ -49,9 +49,6 @@
 #include <machine/bus.h>
 #include <machine/resource.h>
 
-#include <contrib/dev/acpica/include/acpi.h>
-#include <contrib/dev/acpica/include/accommon.h>
-
 #include <dev/acpica/acpivar.h>
 #include <dev/gpio/gpiobusvar.h>
 
@@ -354,15 +351,16 @@ amdgpio_pin_toggle(device_t dev, uint32_t pin)
 	return (0);
 }
 
+static char *amdgpio_ids[] = { "AMD0030", "AMDI0030", NULL };
+
 static int
 amdgpio_probe(device_t dev)
 {
-	static char *gpio_ids[] = { "AMD0030", "AMDI0030", NULL };
 	int rv;
 
 	if (acpi_disabled("gpio"))
 		return (ENXIO);
-	rv = ACPI_ID_PROBE(device_get_parent(dev), dev, gpio_ids, NULL);
+	rv = ACPI_ID_PROBE(device_get_parent(dev), dev, amdgpio_ids, NULL);
 	if (rv <= 0)
 		device_set_desc(dev, "AMD GPIO Controller");
 
@@ -536,11 +534,59 @@ amdgpio_detach(device_t dev)
 	return (0);
 }
 
+static int
+amdgpio_suspend(device_t dev)
+{
+	struct amdgpio_softc *sc = device_get_softc(dev);
+	uint32_t reg;
+	size_t i;
+	int pin, off;
+
+	AMDGPIO_LOCK(sc);
+
+	for (i = 0; i < AMD_GPIO_PINS_EXPOSED; i++) {
+		pin = kernzp_pins[i].pin_num;
+		off = AMDGPIO_PIN_REGISTER(pin);
+
+		reg = amdgpio_read_4(sc, off);
+		if ((reg & UNSERVICED_INTERRUPT_MASK) != 0)
+			device_printf(dev, "unserviced interrupt on pin %d!\n",
+			    pin);
+		/*
+		 * "Service" interrupt and mask.  In the future we should only
+		 * mask non-wake interrupts (see WAKE_CNTRL_OFF_S0I3 &c).
+		 *
+		 * (From BKDG) write 1 to interrupt & wake status registers to
+		 * clear them.  We can do this by just writing back to them.
+		 */
+		reg &= ~(1 << INTERRUPT_MASK_OFF);
+		reg &= ~(1 << INTERRUPT_ENABLE_OFF);
+		amdgpio_write_4(sc, off, reg);
+	}
+
+	amdgpio_eoi_locked(sc);
+	AMDGPIO_UNLOCK(sc);
+
+	return (0);
+}
+
+static int
+amdgpio_resume(device_t dev)
+{
+	/*
+	 * XXX Will have to resume properly once we're actually able to use
+	 * amdgpio for interrupts.
+	 */
+	return (0);
+}
+
 static device_method_t amdgpio_methods[] = {
 	/* Device interface */
 	DEVMETHOD(device_probe, amdgpio_probe),
 	DEVMETHOD(device_attach, amdgpio_attach),
 	DEVMETHOD(device_detach, amdgpio_detach),
+	DEVMETHOD(device_suspend, amdgpio_suspend),
+	DEVMETHOD(device_resume, amdgpio_resume),
 
 	/* GPIO protocol */
 	DEVMETHOD(gpio_get_bus, amdgpio_get_bus),
@@ -566,3 +612,4 @@ DRIVER_MODULE(amdgpio, acpi, amdgpio_driver, 0, 0);
 MODULE_DEPEND(amdgpio, acpi, 1, 1, 1);
 MODULE_DEPEND(amdgpio, gpiobus, 1, 1, 1);
 MODULE_VERSION(amdgpio, 1);
+ACPI_PNP_INFO(amdgpio_ids);

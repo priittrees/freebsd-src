@@ -624,7 +624,7 @@ typedef void vop_getpages_iodone_t(void *, vm_page_t *, int, int);
 /* vn_open_flags */
 #define	VN_OPEN_NOAUDIT		0x00000001
 #define	VN_OPEN_NOCAPCHECK	0x00000002
-#define	VN_OPEN_NAMECACHE	0x00000004
+#define	VN_OPEN_COREDUMP	0x00000004
 #define	VN_OPEN_INVFS		0x00000008
 #define	VN_OPEN_WANTIOCTLCAPS	0x00000010
 
@@ -873,7 +873,7 @@ int	vfs_cache_root(struct mount *mp, int flags, struct vnode **vpp);
 void	vfs_timestamp(struct timespec *);
 void	vfs_write_resume(struct mount *mp, int flags);
 int	vfs_write_suspend(struct mount *mp, int flags);
-int	vfs_write_suspend_umnt(struct mount *mp);
+int	vfs_write_suspend_umnt(struct mount *mp, int flags);
 struct vnode *vnlru_alloc_marker(void);
 void	vnlru_free_marker(struct vnode *);
 void	vnlru_free_vfsops(int, struct vfsops *, struct vnode *);
@@ -1002,6 +1002,10 @@ void	vop_mkdir_debugpost(void *a, int rc);
 
 void	vop_rename_fail(struct vop_rename_args *ap);
 
+#ifndef MAC
+#define mac_vnode_check_stat(active_cred, file_cred, vp)	0
+#endif
+
 #define	vop_stat_helper_pre(ap)	({						\
 	struct vop_stat_args *_ap = (ap);					\
 	int _error;								\
@@ -1015,6 +1019,11 @@ void	vop_rename_fail(struct vop_rename_args *ap);
 	}									\
 	_error;									\
 })
+
+
+#ifndef MAC
+#undef mac_vnode_check_stat
+#endif
 
 #define	vop_stat_helper_post(ap, error)	({					\
 	struct vop_stat_args *_ap = (ap);					\

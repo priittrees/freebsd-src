@@ -114,7 +114,7 @@ nullfs_mount(struct mount *mp)
 	error = vfs_getopt(mp->mnt_optnew, "from", (void **)&target, &len);
 	if (error != 0)
 		error = vfs_getopt(mp->mnt_optnew, "target", (void **)&target, &len);
-	if (error || target[len - 1] != '\0')
+	if (error != 0 || len == 0 || target[len - 1] != '\0')
 		return (EINVAL);
 
 	/*
@@ -175,7 +175,8 @@ nullfs_mount(struct mount *mp)
 	 * Lower vnode must be the same type as the covered vnode - we
 	 * don't allow mounting directories to files or vice versa.
 	 */
-	if ((lowerrootvp->v_type != VDIR && lowerrootvp->v_type != VREG && lowerrootvp->v_type != VSOCK) ||
+	if ((lowerrootvp->v_type != VDIR && lowerrootvp->v_type != VREG &&
+	    lowerrootvp->v_type != VSOCK) ||
 	    lowerrootvp->v_type != mp->mnt_vnodecovered->v_type) {
 		NULLFSDEBUG("nullfs_mount: target must be same type as fspath");
 		vput(lowerrootvp);

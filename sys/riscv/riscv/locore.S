@@ -127,7 +127,8 @@ _start:
 	 * starting from the first 2MB physical page into which the kernel was
 	 * loaded.
 	 *
-	 * We also use an L1 entry to create a 1GB identity map (1:1 PA->VA).
+	 * We also use L1 entries to create 1GB identity maps (1:1 PA->VA)
+	 * of the regions holding the kernel and the DTB.
 	 * This is useful for two reasons:
 	 *  - handling the DTB pointer passed from SBI firmware (physical addr)
 	 *  - simpler construction of pagetables in pmap_bootstrap()
@@ -162,6 +163,17 @@ pagetables:
 	add	t0, s1, a5
 	sd	t6, (t0)		/* Store new PTE */
 
+	/* Identity map the DTB's 1GB region too, if we were given a DTB */
+	beqz	s4, 1f
+	srli	s2, s4, L1_SHIFT	/* dtbp >> L1_SHIFT */
+	andi	a5, s2, Ln_ADDR_MASK	/* & Ln_ADDR_MASK */
+	slli	s2, s2, PTE_PPN2_S	/* (s2 << PTE_PPN2_S) */
+	or	t6, t4, s2
+	mulw	a5, a5, a6		/* calculate L1 slot */
+	add	t0, s1, a5
+	sd	t6, (t0)		/* Store new PTE */
+1:
+
 	/* Construct the virtual address space at KERNBASE */
 
 	/* Add L1 entry for kernel */
@@ -189,14 +201,14 @@ pagetables:
 	add	t3, t4, t2
 	li	t0, (PTE_KERN | PTE_X)
 	or	t0, t0, s8		/* t0 |= pte bits */
-1:
+2:
 	slli	t2, t4, PTE_PPN1_S	/* << PTE_PPN1_S */
 	or	t5, t0, t2
 	sd	t5, (s1)		/* Store PTE entry to position */
 	addi	s1, s1, PTE_SIZE
 
 	addi	t4, t4, 1
-	bltu	t4, t3, 1b
+	bltu	t4, t3, 2b
 
 	/* Page tables END */
 
@@ -218,6 +230,8 @@ pagetables:
 	or	s2, s2, t0
 	sfence.vma
 	csrw	satp, s2
+	/* Ensure old translations are flushed. */
+	sfence.vma
 
 	.align 2
 va:
@@ -298,6 +312,11 @@ get_pte_fixup_bits:
 	li	t0, MVENDORID_THEAD
 	xor	t0, t0, a1
 	bnez	t0, 1f		/* branch if a1 != t0 */
+	/* Only early T-HEAD cores, with zero marchid and mimpid, need this. */
+	SBI_CALL(SBI_EXT_ID_BASE, SBI_BASE_GET_MARCHID)
+	bnez	a1, 1f
+	SBI_CALL(SBI_EXT_ID_BASE, SBI_BASE_GET_MIMPID)
+	bnez	a1, 1f
 	li	s8, PTE_THEAD_MA_NONE
 1:
 	ret
@@ -373,6 +392,7 @@ ENTRY(mpentry)
 	ld	s2, PM_SATP(t2)
 	sfence.vma
 	csrw	satp, s2
+	sfence.vma
 
 	.align 2
 mpva:

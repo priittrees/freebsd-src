@@ -57,6 +57,17 @@ static struct ipc_thread_ctx {
 } thr_ctx;
 
 static nvlist_t *
+ipc_get_vm_pid(struct vmctx *ctx __unused, const nvlist_t *nvl __unused)
+{
+	nvlist_t *reply;
+
+	reply = nvlist_create(0);
+	nvlist_add_number(reply, "pid", getpid());
+	return (reply);
+}
+IPC_COMMAND(get_vm_pid, ipc_get_vm_pid);
+
+static nvlist_t *
 handle_message(struct vmctx *ctx, nvlist_t *nvl)
 {
 	const char *cmd;
@@ -86,6 +97,8 @@ ipc_thread(void *param)
 	pthread_set_name_np(pthread_self(), "IPC thread");
 	ctx = (struct ipc_thread_ctx *)param;
 	while ((fd = accept(ctx->sockfd, NULL, NULL)) != -1) {
+		bool suspended = false;
+
 		nvl = nvlist_recv(fd, 0);
 		if (nvl == NULL) {
 			EPRINTLN("%s: nvlist_recv() failed: %s", __func__,
@@ -94,26 +107,35 @@ ipc_thread(void *param)
 			continue;
 		}
 
-		cmdname = nvlist_get_string(nvl, "cmd");
-		if (cmdname == NULL) {
+		if (!nvlist_exists_string(nvl, "cmd")) {
 			nvlist_add_string(nvl, "error", "missing command name");
 			nvlist_send(fd, nvl);
 			nvlist_destroy(nvl);
 			close(fd);
 			continue;
 		}
+		cmdname = nvlist_get_string(nvl, "cmd");
 		reply = handle_message(ctx->vmctx, nvl);
 		if (reply == NULL) {
 			reply = nvlist_create(0);
 			nvlist_add_stringf(reply, "error", "command '%s' not found",
 			    cmdname);
 		}
+		if (nvlist_exists_string(reply, "status") &&
+		    strcmp(nvlist_get_string(reply, "status"), "suspended") == 0)
+			suspended = true;
+
 		/* The handler should set the error message if need be. */
 		nvlist_send(fd, reply);
 
 		nvlist_destroy(nvl);
 		nvlist_destroy(reply);
 		close(fd);
+
+		if (suspended) {
+			vm_destroy(ctx->vmctx);
+			exit(BHYVE_EXIT_SUSPEND);
+		}
 	}
 
 	return (NULL);
@@ -142,6 +164,14 @@ init_ipc_thread(struct vmctx *ctx, const char *bhyve_run_dir)
 		goto fail;
 	}
 
+	if (setsockopt(socket_fd, SOL_SOCKET, SO_NOSIGPIPE, &(int){1},
+	    sizeof(int)) == -1) {
+		err = -1;
+		EPRINTLN("Failed to disable SIGPIPE for IPC connection: %s",
+		    strerror(errno));
+		goto fail;
+	}
+
 	addr.sun_family = AF_UNIX;
 
 	ret = snprintf(addr.sun_path, sizeof(addr.sun_path), "%s/%s",
@@ -164,7 +194,7 @@ init_ipc_thread(struct vmctx *ctx, const char *bhyve_run_dir)
 
 	if (listen(socket_fd, 10) < 0) {
 		EPRINTLN("ipc socket listen: %s\n", strerror(errno));
-		err = errno;
+		err = -1;
 		goto fail;
 	}
 
@@ -179,10 +209,10 @@ init_ipc_thread(struct vmctx *ctx, const char *bhyve_run_dir)
 	thr_ctx.vmctx = ctx;
 	thr_ctx.sockfd = socket_fd;
 
-	err = pthread_create(&ipc_pthread, NULL, ipc_thread,
-		&thr_ctx);
-	if (err != 0)
+	if (pthread_create(&ipc_pthread, NULL, ipc_thread, &thr_ctx) != 0) {
+		err = -1;
 		goto fail;
+	}
 
 	return (0);
 fail:

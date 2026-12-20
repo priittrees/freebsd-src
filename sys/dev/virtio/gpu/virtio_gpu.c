@@ -61,6 +61,12 @@
 /* The guest can allocate resource IDs, we only need one */
 #define	VTGPU_RESOURCE_ID	1
 
+#if _BYTE_ORDER == _BIG_ENDIAN
+#define	VTGPU_FORMAT		VIRTIO_GPU_FORMAT_X8R8G8B8_UNORM
+#else
+#define	VTGPU_FORMAT		VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM
+#endif
+
 struct vtgpu_softc {
 	/* Must be first so we can cast from info -> softc */
 	struct fb_info 		 vtgpu_fb_info;
@@ -344,8 +350,8 @@ vtgpu_attach(device_t dev)
 		goto fail;
 	}
 
-	vt_allocate(&vtgpu_fb_driver, &sc->vtgpu_fb_info);
-	sc->vtgpu_have_fb_info = true;
+	if (vt_allocate(&vtgpu_fb_driver, &sc->vtgpu_fb_info) == 0)
+		sc->vtgpu_have_fb_info = true;
 
 	error = vtgpu_transfer_to_host_2d(sc, 0, 0, sc->vtgpu_fb_info.fb_width,
 	    sc->vtgpu_fb_info.fb_height);
@@ -365,10 +371,15 @@ static int
 vtgpu_detach(device_t dev)
 {
 	struct vtgpu_softc *sc;
+	int error;
 
 	sc = device_get_softc(dev);
-	if (sc->vtgpu_have_fb_info)
-		vt_deallocate(&vtgpu_fb_driver, &sc->vtgpu_fb_info);
+	if (sc->vtgpu_have_fb_info) {
+		error = vt_deallocate(&vtgpu_fb_driver, &sc->vtgpu_fb_info);
+		if (error != 0)
+			return (error);
+		sc->vtgpu_have_fb_info = false;
+	}
 	if (sc->vtgpu_fb_info.fb_vbase != 0) {
 		MPASS(sc->vtgpu_fb_info.fb_size != 0);
 		free((void *)sc->vtgpu_fb_info.fb_vbase,
@@ -556,7 +567,7 @@ vtgpu_create_2d(struct vtgpu_softc *sc)
 	    atomic_fetchadd_64(&sc->vtgpu_next_fence, 1));
 
 	s.req.resource_id = htole32(VTGPU_RESOURCE_ID);
-	s.req.format = htole32(VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM);
+	s.req.format = htole32(VTGPU_FORMAT);
 	s.req.width = htole32(sc->vtgpu_fb_info.fb_width);
 	s.req.height = htole32(sc->vtgpu_fb_info.fb_height);
 

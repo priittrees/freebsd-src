@@ -103,6 +103,11 @@ struct sbuf;
 #define NVME_CAP_HI_REG_CSS_MASK			(0xff)
 #define NVME_CAP_HI_REG_CSS_NVM_SHIFT			(5)
 #define NVME_CAP_HI_REG_CSS_NVM_MASK			(0x1)
+
+/* CAP.CSS command set support flags */
+#define NVME_CAP_CSS_NVM				(0x01)
+#define NVME_CAP_CSS_IOCSS				(0x40)
+#define NVME_CAP_CSS_NOIOCSS				(0x80)
 #define NVME_CAP_HI_REG_BPS_SHIFT			(13)
 #define NVME_CAP_HI_REG_BPS_MASK			(0x1)
 #define NVME_CAP_HI_REG_CPS_SHIFT			(14)
@@ -152,6 +157,10 @@ struct sbuf;
 #define NVME_CC_REG_EN_MASK				(0x1)
 #define NVME_CC_REG_CSS_SHIFT				(4)
 #define NVME_CC_REG_CSS_MASK				(0x7)
+/* CC.CSS values */
+#define NVME_CC_CSS_NVM					(0x0)
+#define NVME_CC_CSS_IOCSS				(0x6)
+#define NVME_CC_CSS_ADMIN				(0x7)
 #define NVME_CC_REG_MPS_SHIFT				(7)
 #define NVME_CC_REG_MPS_MASK				(0xF)
 #define NVME_CC_REG_AMS_SHIFT				(11)
@@ -185,6 +194,16 @@ struct sbuf;
 #define NVME_AQA_REG_ASQS_MASK				(0xFFF)
 #define NVME_AQA_REG_ACQS_SHIFT				(16)
 #define NVME_AQA_REG_ACQS_MASK				(0xFFF)
+
+#define NVME_CRTO_REG_CRWMT_SHIFT			(0)
+#define NVME_CRTO_REG_CRWMT_MASK			(0xFFFF)
+#define NVME_CRTO_REG_CRIMT_SHIFT			(16)
+#define NVME_CRTO_REG_CRIMT_MASK			(0xFFFF)
+
+#define NVME_CRTO_CRWMT(x) \
+	NVMEV(NVME_CRTO_REG_CRWMT, x)
+#define NVME_CRTO_CRIMT(x) \
+	NVMEV(NVME_CRTO_REG_CRIMT, x)
 
 #define NVME_PMRCAP_REG_RDS_SHIFT			(3)
 #define NVME_PMRCAP_REG_RDS_MASK			(0x1)
@@ -248,6 +267,17 @@ enum nvme_psdt {
 #define NVME_QPRIO_HIGH					(1)
 #define NVME_QPRIO_MEDIUM				(2)
 #define NVME_QPRIO_LOW					(3)
+
+/* Arbitration feature, cdw11 */
+#define NVME_ARB_AB_SHIFT				(0)
+#define NVME_ARB_AB_MASK				(0x7)
+#define NVME_ARB_AB_NO_LIMIT				(0x7)
+#define NVME_ARB_LPW_SHIFT				(8)
+#define NVME_ARB_LPW_MASK				(0xFF)
+#define NVME_ARB_MPW_SHIFT				(16)
+#define NVME_ARB_MPW_MASK				(0xFF)
+#define NVME_ARB_HPW_SHIFT				(24)
+#define NVME_ARB_HPW_MASK				(0xFF)
 
 #define NVME_STATUS_P_SHIFT				(0)
 #define NVME_STATUS_P_MASK				(0x1)
@@ -368,6 +398,31 @@ enum nvme_psdt {
 /* supports UUID List */
 #define NVME_CTRLR_DATA_CTRATT_UUID_LIST_SHIFT		(9)
 #define NVME_CTRLR_DATA_CTRATT_UUID_LIST_MASK		(0x1)
+
+/** BPCAP - boot partition capabilities */
+/* RPMB boot partition write protection support */
+#define NVME_CTRLR_DATA_BPCAP_RPMBBPWPS_SHIFT		(0)
+#define NVME_CTRLR_DATA_BPCAP_RPMBBPWPS_MASK		(0x3)
+/* supports Set Features boot partition write protection */
+#define NVME_CTRLR_DATA_BPCAP_SFBPWPS_SHIFT		(2)
+#define NVME_CTRLR_DATA_BPCAP_SFBPWPS_MASK		(0x1)
+
+#define NVME_CTRLR_DATA_BPCAP_RPMBBPWPS_UNSPEC		(0x0)
+#define NVME_CTRLR_DATA_BPCAP_RPMBBPWPS_NO		(0x1)
+#define NVME_CTRLR_DATA_BPCAP_RPMBBPWPS_YES		(0x2)
+
+/** CHSI - CXL HDM support information */
+/* supports CXL host managed device memory */
+#define NVME_CTRLR_DATA_CHSI_CHS_SHIFT			(0)
+#define NVME_CTRLR_DATA_CHSI_CHS_MASK			(0x1)
+
+/** PLSI - power loss signaling information */
+/* supports power loss signaling with emergency power fail */
+#define NVME_CTRLR_DATA_PLSI_PLSEPF_SHIFT		(0)
+#define NVME_CTRLR_DATA_PLSI_PLSEPF_MASK		(0x1)
+/* supports power loss signaling with forced quiescence */
+#define NVME_CTRLR_DATA_PLSI_PLSFQ_SHIFT		(1)
+#define NVME_CTRLR_DATA_PLSI_PLSFQ_MASK			(0x1)
 
 /** OACS - optional admin command support */
 /* supports security send/receive commands */
@@ -559,6 +614,11 @@ enum nvme_psdt {
 #define NVME_NS_DATA_FLBAS_FORMAT_MASK			(0xF)
 #define NVME_NS_DATA_FLBAS_EXTENDED_SHIFT		(4)
 #define NVME_NS_DATA_FLBAS_EXTENDED_MASK		(0x1)
+#define NVME_NS_DATA_FLBAS_FORMAT_MSB_SHIFT		(5)
+#define NVME_NS_DATA_FLBAS_FORMAT_MSB_MASK		(0x3)
+/* FIDXL width, and the format count below which FIDXU is reserved. */
+#define NVME_NS_DATA_FLBAS_FIDXL_BITS			(4)
+#define NVME_NS_DATA_LBAF_BASE_COUNT			(16)
 
 /** metadata capabilities */
 /* metadata can be transferred as part of data prp list */
@@ -890,7 +950,7 @@ struct nvme_dsm_range {
 /* Largest DSM Trim that can be done */
 #define NVME_MAX_DSM_TRIM		4096
 
-_Static_assert(sizeof(struct nvme_dsm_range) == 16, "bad size for nvme_dsm_ranage");
+_Static_assert(sizeof(struct nvme_dsm_range) == 16, "bad size for nvme_dsm_range");
 
 /* status code types */
 enum nvme_status_code_type {
@@ -1136,6 +1196,87 @@ enum nvme_activate_action {
 	NVME_AA_ACTIVATE			= 0x2,
 };
 
+/* Timestamp - Data Structure for Set Features / Get Features */
+struct nvme_timestamp_data {
+	uint8_t		tstmp[6];	/* milliseconds since 1970-01-01 UTC */
+	uint8_t		tstmps;		/* attributes, get features only */
+	uint8_t		rsvd7;
+} __packed;
+
+_Static_assert(sizeof(struct nvme_timestamp_data) == 8,
+    "bad size for nvme_timestamp_data");
+
+/** Timestamp attributes */
+#define NVME_TIMESTAMP_TSTMPS_SYNCH_SHIFT		(0)
+#define NVME_TIMESTAMP_TSTMPS_SYNCH_MASK		(0x1)
+#define NVME_TIMESTAMP_TSTMPS_ORIGIN_SHIFT		(1)
+#define NVME_TIMESTAMP_TSTMPS_ORIGIN_MASK		(0x7)
+
+#define NVME_TIMESTAMP_ORIGIN_RESET			(0x0)
+#define NVME_TIMESTAMP_ORIGIN_SET_FEATURES		(0x1)
+
+enum nvme_format_ses {
+	NVME_FORMAT_SES_NONE			= 0x00,
+	NVME_FORMAT_SES_USER			= 0x01,
+	NVME_FORMAT_SES_CRYPTO			= 0x02
+};
+
+/*
+ * Ignore Existing Key
+ */
+#define NVME_RESV_IEKEY_MASK 0x01
+
+/*
+ * Actions for Reservation Acquire
+ */
+#define NVME_RESV_ACQUIRE_MASK 0x07
+enum nvme_resv_acquire_action {
+	NVME_RESV_ACQUIRE_ACQUIRE		= 0x00,
+	NVME_RESV_ACQUIRE_PREEMPT		= 0x01,
+	NVME_RESV_ACQUIRE_PREEMPT_ABT		= 0x02
+};
+
+/*
+ * Reservation types for Reservation Acquire.
+ */
+enum nvme_resv_type {
+	NVME_RESV_TYPE_WR_EX			= 0x01,
+	NVME_RESV_TYPE_EX_AC			= 0x02,
+	NVME_RESV_TYPE_WR_EX_RO			= 0x03,
+	NVME_RESV_TYPE_EX_AC_RO			= 0x04,
+	NVME_RESV_TYPE_WR_EX_AR			= 0x05,
+	NVME_RESV_TYPE_EX_AC_AR			= 0x06
+};
+
+
+/*
+ * Values for Reservation Register Change Persist Through Power Loss State
+ */
+#define NVME_RESV_CPTPL_MASK 0x03
+enum nvme_resv_cptpl {
+	NVME_RESV_CPTPL_NOCHANGE		= 0x00,
+	NVME_RESV_CPTPL_0			= 0x02,
+	NVME_RESV_CPTPL_1			= 0x03
+};
+
+/*
+ * Actions for Reservation Register
+ */
+#define NVME_RESV_REG_MASK 0x07
+enum nvme_resv_register_action {
+	NVME_RESV_REG_REGISTER			= 0x00,
+	NVME_RESV_REG_UNREGISTER		= 0x01,
+	NVME_RESV_REG_REPLACE			= 0x02
+};
+
+/*
+ * Actions for Reservation Release
+ */
+enum nvme_resv_release_action {
+	NVME_RESV_REL_RELEASE			= 0x00,
+	NVME_RESV_REL_CLEAR			= 0x01
+};
+
 struct nvme_power_state {
 	/** Maximum Power */
 	uint16_t	mp;			/* Maximum Power */
@@ -1190,6 +1331,10 @@ struct nvme_controller_data {
 	uint8_t			ieee[3];
 
 	/** multi-interface capabilities */
+#define NVME_CD_MIC_MPORT	0x01
+#define NVME_CD_MIC_MCTRL	0x02
+#define NVME_CD_MIC_SRIOV	0x04
+#define NVME_CD_MIC_ANAR	0x08
 	uint8_t			mic;
 
 	/** maximum data transfer size */
@@ -1211,12 +1356,34 @@ struct nvme_controller_data {
 	uint32_t		oaes;	/* bitfield really */
 
 	/** Controller Attributes */
-	uint32_t		ctratt;	/* bitfield really */
+#define NVME_CD_CTRATT_EXHID	0x001
+#define NVME_CD_CTRATT_NOPSPM	0x002
+#define NVME_CD_CTRATT_NVMSETS	0x004
+#define NVME_CD_CTRATT_RRLVLS	0x008
+#define NVME_CD_CTRATT_ENDGRPS	0x010
+#define NVME_CD_CTRATT_PREDLM	0x020
+#define NVME_CD_CTRATT_TBKAS	0x040
+#define NVME_CD_CTRATT_NSGRAN	0x080
+#define NVME_CD_CTRATT_SQASSOC	0x100
+#define NVME_CD_CTRATT_UUIDLIST	0x200
+	uint32_t		ctratt;
 
 	/** Read Recovery Levels Supported */
 	uint16_t		rrls;
 
-	uint8_t			reserved1[9];
+	/** Boot Partition Capabilities */
+	uint8_t			bpcap;
+
+	/** CXL HDM Support Information */
+	uint8_t			chsi;
+
+	/** NVM Subsystem Shutdown Latency */
+	uint32_t		nssl;
+
+	uint8_t			reserved1[2];
+
+	/** Power Loss Signaling Information */
+	uint8_t			plsi;
 
 	/** Controller Type */
 	uint8_t			cntrltype;
@@ -1784,11 +1951,25 @@ struct intel_log_temp_stats {
 
 _Static_assert(sizeof(struct intel_log_temp_stats) == 13 * 8, "bad size for intel_log_temp_stats");
 
+struct nvme_resv_acq_data {
+	uint64_t	crkey;
+	uint64_t	prkey;
+} __packed __aligned(4);
+
+_Static_assert(sizeof(struct nvme_resv_acq_data) == 2 * 8, "bad size for nvme_resv_acq_data");
+
+struct nvme_resv_reg_data {
+	uint64_t	crkey;
+	uint64_t	nrkey;
+} __packed __aligned(4);
+
+_Static_assert(sizeof(struct nvme_resv_reg_data) == 2 * 8, "bad size for nvme_resv_reg_data");
+
 struct nvme_resv_reg_ctrlr {
 	uint16_t		ctrlr_id;	/* Controller ID */
 	uint8_t			rcsts;		/* Reservation Status */
 	uint8_t			reserved3[5];
-	uint64_t		hostid;		/* Host Identifier */
+	uint64_t		hostid;		/* Host Identifier (little endian) */
 	uint64_t		rkey;		/* Reservation Key */
 } __packed __aligned(4);
 
@@ -1799,7 +1980,7 @@ struct nvme_resv_reg_ctrlr_ext {
 	uint8_t			rcsts;		/* Reservation Status */
 	uint8_t			reserved3[5];
 	uint64_t		rkey;		/* Reservation Key */
-	uint64_t		hostid[2];	/* Host Identifier */
+	uint64_t		hostid[2];	/* Host Identifier (little endian) */
 	uint8_t			reserved32[32];
 } __packed __aligned(4);
 
@@ -1917,6 +2098,7 @@ struct nvme_hmb_desc {
 	(NVME_STATUS_GET_SC((cpl)->status) != 0 || NVME_STATUS_GET_SCT((cpl)->status) != 0)
 
 void	nvme_cpl_sbuf(const struct nvme_completion *cpl, struct sbuf *sbuf);
+void	nvme_hostid_sbuf(struct sbuf *sb, const uint8_t *hostid, bool exhid);
 void	nvme_opcode_sbuf(bool admin, uint8_t opc, struct sbuf *sb);
 void	nvme_sc_sbuf(const struct nvme_completion *cpl, struct sbuf *sbuf);
 void	nvme_strvis(uint8_t *dst, const uint8_t *src, int dstlen, int srclen);
@@ -1950,17 +2132,17 @@ int	nvme_ctrlr_linux_passthru_cmd(struct nvme_controller *ctrlr,
 				      bool is_admin);
 
 /* Admin functions */
-void	nvme_ctrlr_cmd_set_feature(struct nvme_controller *ctrlr,
-				   uint8_t feature, uint32_t cdw11,
+void	nvme_ctrlr_cmd_set_feature(struct nvme_controller *ctrlr, uint32_t nsid,
+				   int sv, uint8_t feature, uint32_t cdw11,
 				   uint32_t cdw12, uint32_t cdw13,
 				   uint32_t cdw14, uint32_t cdw15,
 				   void *payload, uint32_t payload_size,
 				   nvme_cb_fn_t cb_fn, void *cb_arg);
-void	nvme_ctrlr_cmd_get_feature(struct nvme_controller *ctrlr,
+void	nvme_ctrlr_cmd_get_feature(struct nvme_controller *ctrlr, uint32_t nsid,
 				   uint8_t feature, uint32_t cdw11,
 				   void *payload, uint32_t payload_size,
 				   nvme_cb_fn_t cb_fn, void *cb_arg);
-void	nvme_ctrlr_cmd_get_log_page(struct nvme_controller *ctrlr,
+int	nvme_ctrlr_cmd_get_log_page(struct nvme_controller *ctrlr,
 				    uint8_t log_page, uint32_t nsid,
 				    void *payload, uint32_t payload_size,
 				    nvme_cb_fn_t cb_fn, void *cb_arg);
@@ -2083,6 +2265,98 @@ extern int nvme_use_nvd;
 
 #endif /* _KERNEL */
 
+static inline uint8_t
+nvme_ns_data_format_index(const struct nvme_namespace_data *nsdata)
+{
+	uint8_t fmt;
+
+	fmt = NVMEV(NVME_NS_DATA_FLBAS_FORMAT, nsdata->flbas);
+	/* FIDXU is valid only above the base count; NLBAF is 0's based. */
+	if (nsdata->nlbaf + 1 > NVME_NS_DATA_LBAF_BASE_COUNT)
+		fmt |= NVMEV(NVME_NS_DATA_FLBAS_FORMAT_MSB, nsdata->flbas) <<
+		    NVME_NS_DATA_FLBAS_FIDXL_BITS;
+	return (fmt);
+}
+
+static inline
+void	nvme_ns_resv_report_cmd(struct nvme_command *cmd, uint32_t nsid,
+    uint32_t length, uint32_t report_type)
+{
+	cmd->opc = NVME_OPC_RESERVATION_REPORT;
+	cmd->nsid = htole32(nsid);
+	/* NUMD is a 0's based count of dwords; length is in bytes. */
+	cmd->cdw10 = htole32(length / 4 - 1);
+	cmd->cdw11 = htole32(report_type);
+}
+
+static inline
+void	nvme_ns_resv_register_cmd(struct nvme_command *cmd, uint32_t nsid,
+    int cptpl, int iekey, int rrega)
+{
+	cmd->opc = NVME_OPC_RESERVATION_REGISTER;
+	cmd->nsid = htole32(nsid);
+	cmd->cdw10 = htole32((rrega & NVME_RESV_REG_MASK) | ((iekey & NVME_RESV_IEKEY_MASK) << 3) |
+	    ((cptpl & NVME_RESV_CPTPL_MASK) << 30));
+}
+
+static inline
+void	nvme_ns_resv_acquire_cmd(struct nvme_command *cmd, uint32_t nsid,
+     int rtype, int iekey, int racqa)
+{
+	cmd->opc = NVME_OPC_RESERVATION_ACQUIRE;
+	cmd->nsid = htole32(nsid);
+	cmd->cdw10 = htole32(((rtype & 0x0f) << 8) | ((iekey & NVME_RESV_IEKEY_MASK) << 3) |
+	    (racqa & NVME_RESV_ACQUIRE_MASK));
+}
+
+static inline
+void	nvme_ns_resv_release_cmd(struct nvme_command *cmd, uint32_t nsid,
+     int rtype, int iekey, int rrela)
+{
+	cmd->opc = NVME_OPC_RESERVATION_RELEASE;
+	cmd->nsid = htole32(nsid);
+	cmd->cdw10 = htole32(((rtype & 0x0f) << 8) | ((iekey & NVME_RESV_IEKEY_MASK) << 3) |
+	    (rrela & 0x07));
+}
+
+
+static inline
+void	nvme_admin_format_cmd(struct nvme_command *cmd, uint32_t nsid,
+    int ses, int pil, int pi, int mset, int lbaf)
+{
+	cmd->opc = NVME_OPC_FORMAT_NVM;
+	cmd->nsid = htole32(nsid);
+	cmd->cdw10 = htole32(((lbaf & 0x30) << 8) | ((ses & 0x7) << 9) |
+	    ((pil & 0x1) << 8) | ((pi & 0x7) << 5) | ((mset & 0x1) << 4) |
+	    (lbaf & 0x0f));
+}
+
+static inline
+void	nvme_admin_get_feature_cmd(struct nvme_command *cmd, uint32_t nsid,
+    int sel, uint8_t feature, uint32_t cdw11, int uuid_idx) {
+	cmd->opc = NVME_OPC_GET_FEATURES;
+	cmd->nsid = htole32(nsid);
+	cmd->cdw10 = htole32(((sel & 0x7) << 8) | feature);
+	cmd->cdw11 = htole32(cdw11);
+	cmd->cdw14 = htole32(uuid_idx & 0x7f);
+}
+
+
+static inline
+void	nvme_admin_set_feature_cmd(struct nvme_command *cmd, uint32_t nsid,
+    int sv, uint8_t feature, uint32_t cdw11, uint32_t cdw12,
+    uint32_t cdw13, uint32_t cdw14, uint32_t cdw15)
+{
+	cmd->opc = NVME_OPC_SET_FEATURES;
+	cmd->nsid = htole32(nsid);
+	cmd->cdw10 = htole32(((sv & 0x1) << 31) | feature);
+	cmd->cdw11 = htole32(cdw11);
+	cmd->cdw12 = htole32(cdw12);
+	cmd->cdw13 = htole32(cdw13);
+	cmd->cdw14 = htole32(cdw14);
+	cmd->cdw15 = htole32(cdw15);
+}
+
 /* Endianess conversion functions for NVMe structs */
 static inline
 void	nvme_completion_swapbytes(struct nvme_completion *s __unused)
@@ -2126,6 +2400,7 @@ void	nvme_controller_data_swapbytes(struct nvme_controller_data *s __unused)
 	s->oaes = le32toh(s->oaes);
 	s->ctratt = le32toh(s->ctratt);
 	s->rrls = le16toh(s->rrls);
+	s->nssl = le32toh(s->nssl);
 	s->crdt1 = le16toh(s->crdt1);
 	s->crdt2 = le16toh(s->crdt2);
 	s->crdt3 = le16toh(s->crdt3);
@@ -2318,10 +2593,9 @@ void	nvme_resv_status_swapbytes(struct nvme_resv_status *s __unused,
 
 	s->gen = le32toh(s->gen);
 	n = (s->regctl[1] << 8) | s->regctl[0];
-	n = MIN(n, (size - sizeof(s)) / sizeof(s->ctrlr[0]));
+	n = MIN(n, (size - sizeof(*s)) / sizeof(s->ctrlr[0]));
 	for (i = 0; i < n; i++) {
 		s->ctrlr[i].ctrlr_id = le16toh(s->ctrlr[i].ctrlr_id);
-		s->ctrlr[i].hostid = le64toh(s->ctrlr[i].hostid);
 		s->ctrlr[i].rkey = le64toh(s->ctrlr[i].rkey);
 	}
 #endif
@@ -2336,11 +2610,10 @@ void	nvme_resv_status_ext_swapbytes(struct nvme_resv_status_ext *s __unused,
 
 	s->gen = le32toh(s->gen);
 	n = (s->regctl[1] << 8) | s->regctl[0];
-	n = MIN(n, (size - sizeof(s)) / sizeof(s->ctrlr[0]));
+	n = MIN(n, (size - sizeof(*s)) / sizeof(s->ctrlr[0]));
 	for (i = 0; i < n; i++) {
 		s->ctrlr[i].ctrlr_id = le16toh(s->ctrlr[i].ctrlr_id);
 		s->ctrlr[i].rkey = le64toh(s->ctrlr[i].rkey);
-		nvme_le128toh((void *)s->ctrlr[i].hostid);
 	}
 #endif
 }

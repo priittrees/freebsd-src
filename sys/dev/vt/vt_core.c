@@ -58,9 +58,10 @@
 #include <dev/kbd/kbdreg.h>
 #include <dev/vt/vt.h>
 
-#if defined(__i386__) || defined(__amd64__)
+#if defined(__amd64__)
 #include <machine/psl.h>
 #include <machine/frame.h>
+#include <machine/md_var.h>
 #endif
 
 static int vtterm_cngrab_noswitch(struct vt_device *, struct vt_window *);
@@ -1304,6 +1305,9 @@ vt_mark_mouse_position_as_dirty(struct vt_device *vd, int locked)
 	vw = vd->vd_curwindow;
 	vf = vw->vw_font;
 
+	if (!locked)
+		vtbuf_lock(&vw->vw_buf);
+
 	x = vd->vd_mx_drawn;
 	y = vd->vd_my_drawn;
 
@@ -1327,8 +1331,6 @@ vt_mark_mouse_position_as_dirty(struct vt_device *vd, int locked)
 		area.tr_end.tp_row = y + 2;
 	}
 
-	if (!locked)
-		vtbuf_lock(&vw->vw_buf);
 	if (vd->vd_driver->vd_invalidate_text)
 		vd->vd_driver->vd_invalidate_text(vd, &area);
 	vtbuf_dirty(&vw->vw_buf, &area);
@@ -1501,7 +1503,7 @@ vt_flush(struct vt_device *vd)
 	if (vw == NULL)
 		return (0);
 
-	if (vd->vd_flags & VDF_SPLASH || vw->vw_flags & VWF_BUSY)
+	if (vw->vw_flags & VWF_BUSY)
 		return (0);
 
 	vf = vw->vw_font;
@@ -1511,6 +1513,13 @@ vt_flush(struct vt_device *vd)
 	VT_FLUSH_LOCK(vd);
 
 	vtbuf_lock(&vw->vw_buf);
+
+	if (vd->vd_flags & VDF_SPLASH) {
+		vtbuf_unlock(&vw->vw_buf);
+		VT_FLUSH_UNLOCK(vd);
+		return (0);
+	}
+
 	inside_vt_flush = true;
 
 #ifndef SC_NO_CUTPASTE
@@ -1697,17 +1706,21 @@ vtterm_splash(struct vt_device *vd)
 
 	si = MD_FETCH(preload_kmdp, rebooting == 1 ? MODINFOMD_SHTDWNSPLASH :
 	    MODINFOMD_SPLASH, struct splash_info *);
+	/* Quit before taking the lock if the backend lacks something. */
 	if (si == NULL) {
 		if (vd->vd_driver->vd_bitblt_bmp == NULL)
 			return;
-	} else if (vd->vd_driver->vd_bitblt_argb == NULL)
+	} else if (vd->vd_driver->vd_bitblt_argb == NULL || si->si_depth != 4)
+		return;
+	if (rebooting == 1 && vd->vd_driver->vd_blank == NULL)
 		return;
 
-	if (rebooting == 1) {
-		if (vd->vd_driver->vd_blank == NULL)
-			return;
+	vtbuf_lock(&vd->vd_curwindow->vw_buf);
+	vd->vd_flags |= VDF_SPLASH;
+	vtbuf_unlock(&vd->vd_curwindow->vw_buf);
+
+	if (rebooting == 1)
 		vd->vd_driver->vd_blank(vd, TC_BLACK);
-	}
 
 	if (si == NULL) {
 		top = (vd->vd_height - vt_logo_height) / 2;
@@ -1716,8 +1729,6 @@ vtterm_splash(struct vt_device *vd)
 		    vd->vd_curwindow, vt_logo_image, NULL, vt_logo_width,
 		    vt_logo_height, left, top, TC_WHITE, TC_BLACK);
 	} else {
-		if (si->si_depth != 4)
-			return;
 		image = (uintptr_t)si + sizeof(struct splash_info);
 		image = roundup2(image, 8);
 		top = (vd->vd_height - si->si_height) / 2;
@@ -1726,7 +1737,6 @@ vtterm_splash(struct vt_device *vd)
 		    (unsigned char *)image, si->si_width, si->si_height,
 		    left, top);
 	}
-	vd->vd_flags |= VDF_SPLASH;
 }
 #endif
 
@@ -2201,12 +2211,14 @@ vt_change_font(struct vt_window *vw, struct vt_font *vf)
 	 * it, in case the new area is smaller than the previous one.
 	 */
 	vt_compute_drawable_area(vw);
+	vtbuf_lock(&vd->vd_curwindow->vw_buf);
 	vd->vd_mx = min(vd->vd_mx,
 	    vw->vw_draw_area.tr_end.tp_col -
 	    vw->vw_draw_area.tr_begin.tp_col - 1);
 	vd->vd_my = min(vd->vd_my,
 	    vw->vw_draw_area.tr_end.tp_row -
 	    vw->vw_draw_area.tr_begin.tp_row - 1);
+	vtbuf_unlock(&vd->vd_curwindow->vw_buf);
 
 	/* Force a full redraw the next timer tick. */
 	if (vd->vd_curwindow == vw) {
@@ -2318,8 +2330,10 @@ vt_mouse_terminput_button(struct vt_device *vd, int button)
 	vf = vw->vw_font;
 
 	/* Translate to char position. */
+	vtbuf_lock(&vw->vw_buf);
 	x = vd->vd_mx / vf->vf_width;
 	y = vd->vd_my / vf->vf_height;
+	vtbuf_unlock(&vw->vw_buf);
 	/* Avoid overflow. */
 	x = MIN(x, 255 - '!');
 	y = MIN(y, 255 - '!');
@@ -2390,7 +2404,7 @@ vt_mouse_event(int type, int x, int y, int event, int cnt, int mlevel)
 	struct vt_window *vw;
 	struct vt_font *vf;
 	term_pos_t size;
-	int len, mark;
+	int col, len, mark, row;
 
 	vd = main_vd;
 	vw = vd->vd_curwindow;
@@ -2419,10 +2433,11 @@ vt_mouse_event(int type, int x, int y, int event, int cnt, int mlevel)
 	case MOUSE_ACTION:
 	case MOUSE_MOTION_EVENT:
 		/* Movement */
+		vt_termsize(vd, vf, &size);
+
+		vtbuf_lock(&vw->vw_buf);
 		x += vd->vd_mx;
 		y += vd->vd_my;
-
-		vt_termsize(vd, vf, &size);
 
 		/* Apply limits. */
 		x = MAX(x, 0);
@@ -2436,6 +2451,7 @@ vt_mouse_event(int type, int x, int y, int event, int cnt, int mlevel)
 			vtbuf_set_mark(&vw->vw_buf, VTB_MARK_MOVE,
 			    vd->vd_mx / vf->vf_width,
 			    vd->vd_my / vf->vf_height);
+		vtbuf_unlock(&vw->vw_buf);
 
 		vt_resume_flush_timer(vw, 0);
 		return; /* Done */
@@ -2497,8 +2513,11 @@ vt_mouse_event(int type, int x, int y, int event, int cnt, int mlevel)
 	else
 		vd->vd_mstate &= ~event;
 
-	if (vtbuf_set_mark(&vw->vw_buf, mark, vd->vd_mx / vf->vf_width,
-	    vd->vd_my / vf->vf_height) == 1) {
+	vtbuf_lock(&vw->vw_buf);
+	col = vd->vd_mx / vf->vf_width;
+	row = vd->vd_my / vf->vf_height;
+	vtbuf_unlock(&vw->vw_buf);
+	if (vtbuf_set_mark(&vw->vw_buf, mark, col, row) == 1) {
 		/*
 		 * We have something marked to copy, so update pointer to
 		 * window with selection.
@@ -2877,8 +2896,10 @@ skip_thunk:
 		case MOUSE_SHOW:
 			if (!(vd->vd_flags & VDF_MOUSECURSOR)) {
 				vd->vd_flags |= VDF_MOUSECURSOR;
+				vtbuf_lock(&vd->vd_curwindow->vw_buf);
 				vd->vd_mx = vd->vd_width / 2;
 				vd->vd_my = vd->vd_height / 2;
+				vtbuf_unlock(&vd->vd_curwindow->vw_buf);
 #ifndef SC_NO_CUTPASTE
 				vt_mouse_state(VT_MOUSE_SHOW);
 #endif
@@ -2923,9 +2944,31 @@ skip_thunk:
 		switch (*(int *)data) {
 		case KD_TEXT:
 		case KD_TEXT1:
-		case KD_PIXEL:
+		case KD_PIXEL: {
+			bool restore = false;
+			VT_LOCK(vd);
+			if ((vw->vw_flags & VWF_GRAPHICS) &&
+			    vw == vd->vd_curwindow) {
+				/*
+				 * When leaving graphics mode on the currently
+				 * active window, reprogram the display
+				 * controller back to text mode immediately.
+				 * Without this, the CRTC retains the graphical
+				 * state and the console stays invisible until
+				 * the next VT switch.
+				 */
+				restore = true;
+				vd->vd_flags |= VDF_INVALID;
+			}
 			vw->vw_flags &= ~VWF_GRAPHICS;
+			VT_UNLOCK(vd);
+			if (restore) {
+				if (vd->vd_driver->vd_postswitch)
+					vd->vd_driver->vd_postswitch(vd);
+				vt_resume_flush_timer(vw, 0);
+			}
 			break;
+		}
 		case KD_GRAPHICS:
 			vw->vw_flags |= VWF_GRAPHICS;
 			break;
@@ -2938,16 +2981,14 @@ skip_thunk:
 		error = securelevel_gt(td->td_ucred, 0);
 		if (error != 0)
 			return (error);
-#if defined(__i386__)
-		td->td_frame->tf_eflags |= PSL_IOPL;
-#elif defined(__amd64__)
+#if defined(__amd64__)
+		if (fred)
+			return (EINVAL);
 		td->td_frame->tf_rflags |= PSL_IOPL;
 #endif
 		return (0);
 	case KDDISABIO:		/* disallow io operations (default) */
-#if defined(__i386__)
-		td->td_frame->tf_eflags &= ~PSL_IOPL;
-#elif defined(__amd64__)
+#if defined(__amd64__)
 		td->td_frame->tf_rflags &= ~PSL_IOPL;
 #endif
 		return (0);

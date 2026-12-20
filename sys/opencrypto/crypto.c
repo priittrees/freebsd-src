@@ -92,7 +92,7 @@
 #include <sys/bus.h>
 #include "cryptodev_if.h"
 
-#if defined(__i386__) || defined(__amd64__) || defined(__aarch64__)
+#if defined(__amd64__) || defined(__aarch64__)
 #include <machine/pcb.h>
 #endif
 
@@ -1771,7 +1771,7 @@ crypto_dispatch_thread(void *arg __unused)
 	struct cryptocap *cap;
 	int result, hint;
 
-#if defined(__i386__) || defined(__amd64__) || defined(__aarch64__)
+#if defined(__amd64__) || defined(__aarch64__)
 	fpu_kern_thread(FPU_KERN_NORMAL);
 #endif
 
@@ -1883,6 +1883,15 @@ crypto_ret_thread(void *arg)
 			if (crpt->crp_seq == ret_worker->reorder_cur_seq) {
 				TAILQ_REMOVE(&ret_worker->crp_ordered_ret_q, crpt, crp_next);
 				ret_worker->reorder_cur_seq++;
+
+				/*
+				 * The sequence number is spent.  A callback
+				 * that dispatches the request again, as
+				 * consumers do after EAGAIN, must not bring it
+				 * back to this queue under a number the
+				 * thread will never wait for again.
+				 */
+				crpt->crp_flags &= ~CRYPTO_F_ASYNC_ORDERED;
 			} else {
 				crpt = NULL;
 			}

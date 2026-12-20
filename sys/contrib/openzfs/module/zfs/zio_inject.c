@@ -41,12 +41,25 @@
 #include <sys/dsl_dataset.h>
 #include <sys/fs/zfs.h>
 
+/*
+ * Number of zinject handlers registered on the system, incremented and
+ * decremented atomically so that it can be read without inject_lock held.
+ *
+ * Each injection hook below short circuits on this before touching
+ * inject_lock, so callers do not need to test it themselves. inject_lock
+ * is a single global rwlock and some hooks run for every zio, so taking
+ * it even as a reader bounces its cache line between all CPUs.
+ */
 uint32_t zio_injection_enabled = 0;
 
 /*
  * Data describing each zinject handler registered on the system, and
  * contains the list node linking the handler in the global zinject
  * handler list.
+ *
+ * The hooks below count matches and injections in zi_record holding
+ * inject_lock only as RW_READER, so the counts are updated atomically,
+ * except by the delay hook, which inject_delay_mtx already serializes.
  */
 typedef struct inject_handler {
 	int			zi_id;
@@ -74,13 +87,11 @@ static list_t inject_handlers;
 static krwlock_t inject_lock;
 
 /*
- * This holds the number of zinject delay handlers that have been
- * registered on the system. It is protected by the inject_lock defined
- * above. Thus modifications to this count must be a RW_WRITER of the
- * inject_lock, and reads of this count must be (at least) a RW_READER
- * of the lock.
+ * Number of registered zinject delay handlers. Modified only under
+ * inject_lock as RW_WRITER, but like zio_injection_enabled it may be read
+ * without the lock; a read used to then walk the list must still take it.
  */
-static int inject_delay_count = 0;
+static uint32_t inject_delay_count = 0;
 
 /*
  * This lock is used only in zio_handle_io_delay(), refer to the comment
@@ -152,12 +163,12 @@ zio_match_handler(const zbookmark_phys_t *zb, uint64_t type, int dva,
 
 done:
 	if (matched) {
-		record->zi_match_count++;
+		atomic_inc_64(&record->zi_match_count);
 		injected = freq_triggered(record->zi_freq);
 	}
 
 	if (injected)
-		record->zi_inject_count++;
+		atomic_inc_64(&record->zi_inject_count);
 
 	return (injected);
 }
@@ -171,6 +182,9 @@ zio_handle_panic_injection(spa_t *spa, const char *tag, uint64_t type)
 {
 	inject_handler_t *handler;
 
+	if (likely(zio_injection_enabled == 0))
+		return;
+
 	rw_enter(&inject_lock, RW_READER);
 
 	for (handler = list_head(&inject_handlers); handler != NULL;
@@ -181,8 +195,8 @@ zio_handle_panic_injection(spa_t *spa, const char *tag, uint64_t type)
 
 		if (handler->zi_record.zi_type == type &&
 		    strcmp(tag, handler->zi_record.zi_func) == 0) {
-			handler->zi_record.zi_match_count++;
-			handler->zi_record.zi_inject_count++;
+			atomic_inc_64(&handler->zi_record.zi_match_count);
+			atomic_inc_64(&handler->zi_record.zi_inject_count);
 			panic("Panic requested in function %s\n", tag);
 		}
 	}
@@ -200,6 +214,9 @@ zio_handle_decrypt_injection(spa_t *spa, const zbookmark_phys_t *zb,
 {
 	int ret = 0;
 	inject_handler_t *handler;
+
+	if (likely(zio_injection_enabled == 0))
+		return (0);
 
 	rw_enter(&inject_lock, RW_READER);
 
@@ -262,6 +279,9 @@ zio_handle_fault_injection(zio_t *zio, int error)
 	int ret = 0;
 	inject_handler_t *handler;
 
+	if (likely(zio_injection_enabled == 0))
+		return (0);
+
 	/*
 	 * Ignore I/O not associated with any logical data.
 	 */
@@ -317,6 +337,9 @@ zio_handle_label_injection(zio_t *zio, int error)
 	int label;
 	int ret = 0;
 
+	if (likely(zio_injection_enabled == 0))
+		return (0);
+
 	if (offset >= VDEV_LABEL_START_SIZE &&
 	    offset < vd->vdev_psize - VDEV_LABEL_END_SIZE)
 		return (0);
@@ -342,8 +365,8 @@ zio_handle_label_injection(zio_t *zio, int error)
 
 		if (zio->io_vd->vdev_guid == handler->zi_record.zi_guid &&
 		    (offset >= start && offset <= end)) {
-			handler->zi_record.zi_match_count++;
-			handler->zi_record.zi_inject_count++;
+			atomic_inc_64(&handler->zi_record.zi_match_count);
+			atomic_inc_64(&handler->zi_record.zi_inject_count);
 			ret = error;
 			break;
 		}
@@ -398,6 +421,9 @@ zio_handle_device_injection_impl(vdev_t *vd, zio_t *zio, int err1, int err2)
 	inject_handler_t *handler;
 	int ret = 0;
 
+	if (likely(zio_injection_enabled == 0))
+		return (0);
+
 	/*
 	 * We skip over faults in the labels unless it's during device open
 	 * (i.e. zio == NULL) or a device flush (offset is meaningless). We let
@@ -434,7 +460,8 @@ zio_handle_device_injection_impl(vdev_t *vd, zio_t *zio, int err1, int err2)
 
 			if (handler->zi_record.zi_error == err1 ||
 			    handler->zi_record.zi_error == err2) {
-				handler->zi_record.zi_match_count++;
+				atomic_inc_64(
+				    &handler->zi_record.zi_match_count);
 
 				/*
 				 * limit error injection if requested
@@ -442,7 +469,8 @@ zio_handle_device_injection_impl(vdev_t *vd, zio_t *zio, int err1, int err2)
 				if (!freq_triggered(handler->zi_record.zi_freq))
 					continue;
 
-				handler->zi_record.zi_inject_count++;
+				atomic_inc_64(
+				    &handler->zi_record.zi_inject_count);
 
 				/*
 				 * For a failed open, pretend like the device
@@ -459,7 +487,8 @@ zio_handle_device_injection_impl(vdev_t *vd, zio_t *zio, int err1, int err2)
 				 */
 				if (!handler->zi_record.zi_failfast &&
 				    zio != NULL)
-					zio->io_flags |= ZIO_FLAG_IO_RETRY;
+					zio->io_flags |= ZIO_FLAG_IO_RETRY |
+					    ZIO_FLAG_IO_INJECTED;
 
 				/*
 				 * EILSEQ means flip a bit after a read
@@ -479,8 +508,10 @@ zio_handle_device_injection_impl(vdev_t *vd, zio_t *zio, int err1, int err2)
 				break;
 			}
 			if (handler->zi_record.zi_error == ENXIO) {
-				handler->zi_record.zi_match_count++;
-				handler->zi_record.zi_inject_count++;
+				atomic_inc_64(
+				    &handler->zi_record.zi_match_count);
+				atomic_inc_64(
+				    &handler->zi_record.zi_inject_count);
 				ret = SET_ERROR(EIO);
 				break;
 			}
@@ -513,6 +544,9 @@ zio_handle_ignored_writes(zio_t *zio)
 {
 	inject_handler_t *handler;
 
+	if (likely(zio_injection_enabled == 0))
+		return;
+
 	rw_enter(&inject_lock, RW_READER);
 
 	for (handler = list_head(&inject_handlers); handler != NULL;
@@ -523,7 +557,7 @@ zio_handle_ignored_writes(zio_t *zio)
 		    handler->zi_record.zi_cmd != ZINJECT_IGNORED_WRITES)
 			continue;
 
-		handler->zi_record.zi_match_count++;
+		atomic_inc_64(&handler->zi_record.zi_match_count);
 
 		/*
 		 * Positive duration implies # of seconds, negative
@@ -538,7 +572,7 @@ zio_handle_ignored_writes(zio_t *zio)
 
 		/* Have a "problem" writing 60% of the time */
 		if (random_in_range(100) < 60) {
-			handler->zi_record.zi_inject_count++;
+			atomic_inc_64(&handler->zi_record.zi_inject_count);
 			zio->io_pipeline &= ~ZIO_VDEV_IO_STAGES;
 		}
 		break;
@@ -552,7 +586,7 @@ spa_handle_ignored_writes(spa_t *spa)
 {
 	inject_handler_t *handler;
 
-	if (zio_injection_enabled == 0)
+	if (likely(zio_injection_enabled == 0))
 		return;
 
 	rw_enter(&inject_lock, RW_READER);
@@ -564,8 +598,8 @@ spa_handle_ignored_writes(spa_t *spa)
 		    handler->zi_record.zi_cmd != ZINJECT_IGNORED_WRITES)
 			continue;
 
-		handler->zi_record.zi_match_count++;
-		handler->zi_record.zi_inject_count++;
+		atomic_inc_64(&handler->zi_record.zi_match_count);
+		atomic_inc_64(&handler->zi_record.zi_inject_count);
 
 		if (handler->zi_record.zi_duration > 0) {
 			VERIFY(handler->zi_record.zi_timer == 0 ||
@@ -592,6 +626,10 @@ zio_handle_io_delay(zio_t *zio)
 	inject_handler_t *min_handler = NULL;
 	hrtime_t min_target = 0;
 
+	/* Zero tells zio_delay_interrupt() not to delay this zio. */
+	if (likely(inject_delay_count == 0))
+		return (0);
+
 	rw_enter(&inject_lock, RW_READER);
 
 	/*
@@ -602,18 +640,6 @@ zio_handle_io_delay(zio_t *zio)
 	 */
 	IMPLY(inject_delay_count > 0, zio_injection_enabled > 0);
 	IMPLY(zio_injection_enabled == 0, inject_delay_count == 0);
-
-	/*
-	 * If there aren't any inject delay handlers registered, then we
-	 * can short circuit and simply return 0 here. A value of zero
-	 * informs zio_delay_interrupt() that this request should not be
-	 * delayed. This short circuit keeps us from acquiring the
-	 * inject_delay_mutex unnecessarily.
-	 */
-	if (inject_delay_count == 0) {
-		rw_exit(&inject_lock);
-		return (0);
-	}
 
 	/*
 	 * Each inject handler has a number of "lanes" associated with
@@ -765,6 +791,9 @@ zio_handle_pool_delay(spa_t *spa, hrtime_t elapsed, zinject_type_t command)
 	hrtime_t delay = 0;
 	int id = 0;
 
+	if (likely(zio_injection_enabled == 0))
+		return;
+
 	rw_enter(&inject_lock, RW_READER);
 
 	for (handler = list_head(&inject_handlers);
@@ -772,11 +801,12 @@ zio_handle_pool_delay(spa_t *spa, hrtime_t elapsed, zinject_type_t command)
 	    handler = list_next(&inject_handlers, handler)) {
 		ASSERT3P(handler->zi_spa_name, !=, NULL);
 		if (strcmp(spa_name(spa), handler->zi_spa_name) == 0) {
-			handler->zi_record.zi_match_count++;
+			atomic_inc_64(&handler->zi_record.zi_match_count);
 			uint64_t pause =
 			    SEC2NSEC(handler->zi_record.zi_duration);
 			if (pause > elapsed) {
-				handler->zi_record.zi_inject_count++;
+				atomic_inc_64(
+				    &handler->zi_record.zi_inject_count);
 				delay = pause - elapsed;
 			}
 			id = handler->zi_id;
@@ -826,6 +856,9 @@ zio_handle_ready_delay(zio_t *zio)
 	inject_handler_t *handler;
 	hrtime_t now = gethrtime();
 	hrtime_t target = 0;
+
+	if (likely(zio_injection_enabled == 0))
+		return (0);
 
 	/*
 	 * Ignore I/O not associated with any logical data.
@@ -1045,11 +1078,8 @@ zio_inject_fault(char *name, int flags, int *id, zinject_record_t *record)
 		 * inject_lock, and we don't want to hold that while
 		 * allocating the handler's zi_lanes array.
 		 */
-		if (handler->zi_record.zi_cmd == ZINJECT_DELAY_IO) {
-			ASSERT3S(inject_delay_count, >=, 0);
-			inject_delay_count++;
-			ASSERT3S(inject_delay_count, >, 0);
-		}
+		if (handler->zi_record.zi_cmd == ZINJECT_DELAY_IO)
+			atomic_inc_32(&inject_delay_count);
 
 		*id = handler->zi_id = inject_next_id++;
 		list_insert_tail(&inject_handlers, handler);
@@ -1086,7 +1116,11 @@ zio_inject_list_next(int *id, char *name, size_t buflen,
 	int ret;
 
 	spa_namespace_enter(FTAG);
-	rw_enter(&inject_lock, RW_READER);
+	/*
+	 * As a writer, so that no hook is between counting a match and
+	 * counting its injection while the record is copied.
+	 */
+	rw_enter(&inject_lock, RW_WRITER);
 
 	for (handler = list_head(&inject_handlers); handler != NULL;
 	    handler = list_next(&inject_handlers, handler))
@@ -1134,9 +1168,8 @@ zio_clear_fault(int id)
 	}
 
 	if (handler->zi_record.zi_cmd == ZINJECT_DELAY_IO) {
-		ASSERT3S(inject_delay_count, >, 0);
-		inject_delay_count--;
-		ASSERT3S(inject_delay_count, >=, 0);
+		ASSERT3U(inject_delay_count, >, 0);
+		atomic_dec_32(&inject_delay_count);
 	}
 
 	list_remove(&inject_handlers, handler);
@@ -1178,7 +1211,6 @@ zio_inject_fini(void)
 	rw_destroy(&inject_lock);
 }
 
-#if defined(_KERNEL)
 EXPORT_SYMBOL(zio_injection_enabled);
 EXPORT_SYMBOL(zio_inject_fault);
 EXPORT_SYMBOL(zio_inject_list_next);
@@ -1186,4 +1218,3 @@ EXPORT_SYMBOL(zio_clear_fault);
 EXPORT_SYMBOL(zio_handle_fault_injection);
 EXPORT_SYMBOL(zio_handle_device_injection);
 EXPORT_SYMBOL(zio_handle_label_injection);
-#endif

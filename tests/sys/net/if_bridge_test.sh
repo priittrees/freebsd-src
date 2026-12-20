@@ -1459,6 +1459,112 @@ vlan_defuntagged_cleanup()
 	vnet_cleanup
 }
 
+atf_test_case "bridge_fib" "cleanup"
+bridge_fib_head()
+{
+	atf_set descr 'unicast to a bridge uses the FIB of the bridge'
+	atf_set require.user root
+}
+
+bridge_fib_body()
+{
+	vnet_init
+	vnet_init_bridge
+
+	epair=$(vnet_mkepair)
+
+	vnet_mkjail jbridge ${epair}a
+	vnet_mkjail jmember ${epair}b
+
+	sysctl -j jbridge net.link.bridge.member_ifaddrs=0
+	sysctl -j jbridge net.fibs=2
+
+	# The member stays in FIB 0, the bridge is in FIB 1, so the only
+	# route to 192.0.2.0/24 is in FIB 1.
+	bridge=$(ifconfig -j jbridge bridge create)
+	ifconfig -j jbridge ${bridge} fib 1
+	ifconfig -j jbridge ${bridge} addm ${epair}a
+	ifconfig -j jbridge ${epair}a up
+	ifconfig -j jbridge ${bridge} 192.0.2.1/24 up
+
+	ifconfig -j jmember ${epair}b 192.0.2.2/24 up
+
+	# Sanity check: the route only exists in the FIB of the bridge.
+	atf_check -s exit:0 -o ignore \
+	    route -j jbridge -n get -fib 1 192.0.2.2
+	atf_check -s not-exit:0 -o ignore -e ignore \
+	    route -j jbridge -n get -fib 0 192.0.2.2
+
+	# The echo reply is routed using the FIB of the received request, so
+	# this fails if the request is left in the FIB of the member.
+	atf_check -s exit:0 -o ignore jexec jmember ping -c 3 -t 1 192.0.2.1
+}
+
+bridge_fib_cleanup()
+{
+	vnet_cleanup
+}
+
+# Pass the bridge's traffic through tools/tools/netmap/bridge, between the
+# bridge port and its host rings, and wait for the bridge to be in netmap mode.
+netmap_bridge_start()
+{
+	$(atf_get_srcdir)/bridge -w 0 -i netmap:$1 -i netmap:$1^ &
+	echo $! > netmap_bridge.pid
+	for i in $(seq 50); do
+		if ifconfig $1 | grep -q NETMAP; then
+			return
+		fi
+		sleep 0.1
+	done
+	atf_fail "$1 did not enter netmap mode"
+}
+
+netmap_bridge_stop()
+{
+	if [ -f netmap_bridge.pid ]; then
+		kill $(cat netmap_bridge.pid)
+	fi
+}
+
+atf_test_case "netmap" "cleanup"
+netmap_head()
+{
+	atf_set descr 'Forward through a bridge in netmap mode'
+	atf_set require.user root
+	atf_set require.kmods netmap
+}
+
+netmap_body()
+{
+	vnet_init
+	vnet_init_bridge
+
+	epone=$(vnet_mkepair)
+	eptwo=$(vnet_mkepair)
+
+	vnet_mkjail one ${epone}b
+	vnet_mkjail two ${eptwo}b
+
+	atf_check -s exit:0 jexec one ifconfig ${epone}b 192.0.2.1/24 up
+	atf_check -s exit:0 jexec two ifconfig ${eptwo}b 192.0.2.2/24 up
+
+	bridge=$(vnet_mkbridge)
+	atf_check -s exit:0 ifconfig ${epone}a up
+	atf_check -s exit:0 ifconfig ${eptwo}a up
+	atf_check -s exit:0 ifconfig ${bridge} addm ${epone}a addm ${eptwo}a up
+
+	netmap_bridge_start ${bridge}
+
+	atf_check -s exit:0 -o ignore jexec one ping -c 3 -t 5 192.0.2.2
+}
+
+netmap_cleanup()
+{
+	netmap_bridge_stop
+	vnet_cleanup
+}
+
 atf_init_test_cases()
 {
 	atf_add_test_case "bridge_transmit_ipv4_unicast"
@@ -1489,4 +1595,6 @@ atf_init_test_cases()
 	atf_add_test_case "vlan_untagged"
 	atf_add_test_case "vlan_defuntagged"
 	atf_add_test_case "bridge_svi_in_bridge"
+	atf_add_test_case "bridge_fib"
+	atf_add_test_case "netmap"
 }

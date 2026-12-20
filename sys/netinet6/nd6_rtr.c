@@ -108,6 +108,7 @@ VNET_DEFINE(int, nd6_defifindex);
 
 VNET_DEFINE(int, ip6_use_tempaddr) = 0;
 VNET_DEFINE(bool, ip6_use_stableaddr) = 1;
+VNET_DEFINE(bool, ip6_use_optimistic) = 1;
 
 VNET_DEFINE(int, ip6_desync_factor);
 VNET_DEFINE(uint32_t, ip6_temp_max_desync_factor) = TEMP_MAX_DESYNC_FACTOR_BASE;
@@ -205,15 +206,12 @@ nd6_rs_input(struct mbuf *m, int off, int icmp6len)
 	if (IN6_IS_ADDR_UNSPECIFIED(&saddr6))
 		goto freeit;
 
-	if (m->m_len < off + icmp6len) {
-		m = m_pullup(m, off + icmp6len);
-		if (m == NULL) {
-			IP6STAT_INC(ip6s_exthdrtoolong);
-			return;
-		}
+	if ((m = m_pullup(m, off + icmp6len)) == NULL) {
+		IP6STAT_INC(ip6s_exthdrtoolong);
+		return;
 	}
 	ip6 = mtod(m, struct ip6_hdr *);
-	nd_rs = (struct nd_router_solicit *)((caddr_t)ip6 + off);
+	nd_rs = (struct nd_router_solicit *)((char *)ip6 + off);
 
 	icmp6len -= sizeof(*nd_rs);
 	nd6_option_init(nd_rs + 1, icmp6len, &ndopts);
@@ -301,7 +299,7 @@ nd6_ra_opt_pi(struct nd_opt_hdr *pt, struct ifnet *ifp,
 		return;
 	}
 
-	bzero(&pr, sizeof(pr));
+	memset(&pr, 0, sizeof(pr));
 	pr.ndpr_prefix.sin6_family = AF_INET6;
 	pr.ndpr_prefix.sin6_len = sizeof(pr.ndpr_prefix);
 	pr.ndpr_prefix.sin6_addr = pi->nd_opt_pi_prefix;
@@ -550,15 +548,12 @@ nd6_ra_input(struct mbuf *m, int off, int icmp6len)
 		goto bad;
 	}
 
-	if (m->m_len < off + icmp6len) {
-		m = m_pullup(m, off + icmp6len);
-		if (m == NULL) {
-			IP6STAT_INC(ip6s_exthdrtoolong);
-			return;
-		}
-		ip6 = mtod(m, struct ip6_hdr *);
+	if ((m = m_pullup(m, off + icmp6len)) == NULL) {
+		IP6STAT_INC(ip6s_exthdrtoolong);
+		return;
 	}
-	nd_ra = (struct nd_router_advert *)((caddr_t)ip6 + off);
+	ip6 = mtod(m, struct ip6_hdr *);
+	nd_ra = (struct nd_router_advert *)((char *)ip6 + off);
 
 	icmp6len -= sizeof(*nd_ra);
 	nd6_option_init(nd_ra + 1, icmp6len, &ndopts);
@@ -575,7 +570,7 @@ nd6_ra_input(struct mbuf *m, int off, int icmp6len)
 	if (IN6_IS_ADDR_MULTICAST(&ip6->ip6_dst))
 		mcast = true;
 
-	bzero(&dr0, sizeof(dr0));
+	memset(&dr0, 0, sizeof(dr0));
 	dr0.rtaddr = saddr6;
 	dr0.raflags = nd_ra->nd_ra_flags_reserved;
 	/*
@@ -637,7 +632,7 @@ nd6_ra_input(struct mbuf *m, int off, int icmp6len)
 		auth = ((m->m_flags & M_AUTHIPHDR) && (m->m_flags & M_AUTHIPDGM));
 		for (pt = (struct nd_opt_hdr *)ndopts.nd_opts_pi;
 		     pt <= (struct nd_opt_hdr *)ndopts.nd_opts_pi_end;
-		     pt = (struct nd_opt_hdr *)((caddr_t)pt +
+		     pt = (struct nd_opt_hdr *)((char *)pt +
 						(pt->nd_opt_len << 3))) {
 			nd6_ra_opt_pi(pt, ifp, nd_ra, dr, auth, mcast);
 		}
@@ -1215,7 +1210,7 @@ in6_ifadd(struct nd_prefixctl *pr, int mcast)
 	struct in6_aliasreq ifra;
 	struct in6_ifaddr *ia = NULL, *ib = NULL;
 	int error, plen0;
-	struct in6_addr *ifid_addr = NULL, mask, newaddr;
+	struct in6_addr mask, newaddr;
 	int prefixlen = pr->ndpr_plen;
 	int updateflags;
 	char ip6buf[INET6_ADDRSTRLEN];
@@ -1255,47 +1250,39 @@ in6_ifadd(struct nd_prefixctl *pr, int mcast)
 		if(!in6_get_stableifid(ifp, &newaddr, prefixlen))
 			return NULL;
 	} else {
+		bool have_ifid = false;
+
 		ifa = (struct ifaddr *)in6ifa_ifpforlinklocal(ifp, 0); /* 0 is OK? */
-		if (ifa) {
+		if (ifa != NULL) {
 			ib = (struct in6_ifaddr *)ifa;
-			ifid_addr = &ib->ia_addr.sin6_addr;
 
 			/* prefixlen + ifidlen must be equal to 128 */
 			plen0 = in6_mask2len(&ib->ia_prefixmask.sin6_addr, NULL);
-			if (prefixlen != plen0) {
-				ifa_free(ifa);
-				ifid_addr = NULL;
+			if (prefixlen == plen0) {
+				memcpy(&newaddr, &ib->ia_addr.sin6_addr,
+				    sizeof(newaddr));
+				have_ifid = true;
+			} else {
 				nd6log((LOG_DEBUG,
 				    "%s: wrong prefixlen for %s (prefix=%d ifid=%d)\n",
 				    __func__, if_name(ifp), prefixlen, 128 - plen0));
 			}
+			ifa_free(ifa);
 		}
 
-		/* No suitable LL address, get the ifid directly */
-		if (ifid_addr == NULL) {
-			ifa = ifa_alloc(sizeof(struct in6_ifaddr), M_NOWAIT);
-			if (ifa != NULL) {
-				ib = (struct in6_ifaddr *)ifa;
-				ifid_addr = &ib->ia_addr.sin6_addr;
-				if(in6_get_ifid(ifp, NULL, ifid_addr) != 0) {
-					nd6log((LOG_DEBUG,
-					    "%s: failed to get ifid for %s\n",
-					    __func__, if_name(ifp)));
-					ifa_free(ifa);
-					ifid_addr = NULL;
-				}
+		/*
+		 * No suitable link-local address, get the ifid directly.
+		 * Only the low 64 bits are filled in, zero the rest.
+		 */
+		if (!have_ifid) {
+			memset(&newaddr, 0, sizeof(newaddr));
+			if (in6_get_ifid(ifp, NULL, &newaddr) != 0) {
+				nd6log((LOG_INFO,
+				    "%s: could not determine ifid for %s\n",
+				    __func__, if_name(ifp)));
+				return (NULL);
 			}
 		}
-
-		if (ifid_addr == NULL) {
-			nd6log((LOG_INFO,
-			    "%s: could not determine ifid for %s\n",
-			    __func__, if_name(ifp)));
-			return NULL;
-		}
-
-		memcpy(&newaddr, &ib->ia_addr.sin6_addr, sizeof(ib->ia_addr.sin6_addr));
-		ifa_free(ifa);
 	}
 
 	IN6_MASK_ADDR(&ifra.ifra_addr.sin6_addr, &mask);
@@ -1999,7 +1986,7 @@ restart:
 			if (find_pfxlist_reachable_router(ifa->ia6_ndpr)) {
 				if (ifa->ia6_flags & IN6_IFF_DETACHED) {
 					ifa->ia6_flags &= ~IN6_IFF_DETACHED;
-					ifa->ia6_flags |= IN6_IFF_TENTATIVE;
+					in6_ifa_need_dad(ifa);
 					nd6_dad_start((struct ifaddr *)ifa, 0);
 				}
 			} else {
@@ -2013,7 +2000,7 @@ restart:
 
 			if (ifa->ia6_flags & IN6_IFF_DETACHED) {
 				ifa->ia6_flags &= ~IN6_IFF_DETACHED;
-				ifa->ia6_flags |= IN6_IFF_TENTATIVE;
+				in6_ifa_need_dad(ifa);
 				/* Do we need a delay in this case? */
 				nd6_dad_start((struct ifaddr *)ifa, 0);
 			}
@@ -2807,7 +2794,7 @@ nd6_sysctl_drlist(SYSCTL_HANDLER_ARGS)
 	if (error != 0)
 		return (error);
 
-	bzero(&d, sizeof(d));
+	memset(&d, 0, sizeof(d));
 	d.rtaddr.sin6_family = AF_INET6;
 	d.rtaddr.sin6_len = sizeof(d.rtaddr);
 

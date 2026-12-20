@@ -20,13 +20,13 @@ contrib/openzfs/module/icp/asm-ppc64/sha2/sha512-p8.S		optional zfs compile-with
 zfs-sha256-ppc.o		optional	zfs			\
 	dependency "$S/contrib/openzfs/module/icp/asm-ppc64/sha2/sha256-ppc.S" \
 	compile-with	"${CC} -c ${ZFS_ASM_CFLAGS} -o ${.TARGET} ${WERROR} $S/contrib/openzfs/module/icp/asm-ppc64/sha2/sha256-ppc.S" \
-	no-implicit-rule \
+	no-ctfconvert no-implicit-rule \
 	clean "zfs-sha256-ppc.o"
 
 zfs-sha512-ppc.o		optional	zfs			\
 	dependency "$S/contrib/openzfs/module/icp/asm-ppc64/sha2/sha512-ppc.S" \
 	compile-with	"${CC} -c ${ZFS_ASM_CFLAGS} -o ${.TARGET} ${WERROR} $S/contrib/openzfs/module/icp/asm-ppc64/sha2/sha512-ppc.S" \
-	no-implicit-rule \
+	no-ctfconvert no-implicit-rule \
 	clean "zfs-sha512-ppc.o"
 
 # openssl ppc common files
@@ -113,6 +113,8 @@ dev/dpaa/qman_portal_if.m	optional	dpaa
 dev/dpaa/qman_portals.c		optional	dpaa fdt
 dev/dpaa/qman.c			optional	dpaa
 dev/dpaa/qman_fdt.c		optional	dpaa fdt
+dev/dpaa/sec_dev.c		optional	dpaa crypto
+dev/dpaa/sec_jr.c		optional	dpaa crypto
 dev/fb/fb.c			optional	sc
 dev/gpio/qoriq_gpio.c		optional	mpc85xx gpio
 dev/hwpmc/hwpmc_e500.c		optional	hwpmc
@@ -169,9 +171,9 @@ dev/ice/ice_fwlog.c		optional	ice pci powerpc64 | ice pci powerpc64le \
 dev/ice/ice_rdma.c		optional	ice pci powerpc64 | ice pci powerpc64le \
 	compile-with "${NORMAL_C} -I$S/dev/ice"
 dev/ice/irdma_if.m		optional	ice pci powerpc64 | ice pci powerpc64le \
-	compile-with "${NORMAL_M} -I$S/dev/ice"
+	dependency "$S/tools/makeobjops.awk" compile-with "${NORMAL_M} -I$S/dev/ice"
 dev/ice/irdma_di_if.m		optional	ice pci powerpc64 | ice pci powerpc64le \
-	compile-with "${NORMAL_M} -I$S/dev/ice"
+	dependency "$S/tools/makeobjops.awk" compile-with "${NORMAL_M} -I$S/dev/ice"
 dev/ice/ice_ddp_common.c	optional	ice pci powerpc64 | ice pci powerpc64le \
 	compile-with "${NORMAL_C} -I$S/dev/ice"
 ice_ddp.c			optional	ice_ddp powerpc64 | ice pci powerpc64le \
@@ -247,7 +249,7 @@ dev/quicc/quicc_bfe_fdt.c	optional	quicc mpc85xx
 dev/random/darn.c		optional	powerpc64 !random_loadable | powerpc64le !random_loadable
 dev/scc/scc_bfe_macio.c		optional	scc powermac
 dev/sdhci/sdhci_fsl_fdt.c	optional	mpc85xx sdhci
-dev/sec/sec.c			optional	sec mpc85xx
+dev/sec/sec.c			optional	sec mpc85xx powerpc
 dev/sound/macio/aoa.c		optional	snd_davbus | snd_ai2s powermac
 dev/sound/macio/davbus.c	optional	snd_davbus powermac
 dev/sound/macio/i2s.c		optional	snd_ai2s powermac
@@ -381,7 +383,9 @@ powerpc/powernv/opalcall.S	optional	powernv
 powerpc/powernv/platform_powernv.c optional	powernv
 powerpc/powernv/powernv_centaur.c	optional	powernv
 powerpc/powernv/powernv_xscom.c	optional	powernv
-powerpc/powernv/xive.c		optional	powernv
+powerpc/powernv/xive.c		optional	powernv | pseries powerpc64 | pseries powerpc64le
+powerpc/powernv/xive_if.m	optional	powernv | pseries powerpc64 | pseries powerpc64le
+powerpc/powernv/xive_native.c	optional	powernv
 powerpc/powerpc/altivec.c	standard
 powerpc/powerpc/autoconf.c	standard
 powerpc/powerpc/bus_machdep.c	standard
@@ -454,6 +458,7 @@ powerpc/pseries/rtas_dev.c	optional	pseries
 powerpc/pseries/rtas_pci.c	optional	pseries pci
 powerpc/pseries/vdevice.c	optional	pseries powerpc64 | pseries powerpc64le
 powerpc/pseries/xics.c		optional	pseries powerpc64 | pseries powerpc64le
+powerpc/pseries/xive_phyp.c	optional	pseries powerpc64 | pseries powerpc64le
 powerpc/psim/iobus.c 		optional	psim
 powerpc/psim/ata_iobus.c	optional	ata psim
 powerpc/psim/openpic_iobus.c	optional	psim

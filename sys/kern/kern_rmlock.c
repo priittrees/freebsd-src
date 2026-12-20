@@ -238,7 +238,7 @@ rm_trackers_present(const struct pcpu *pc, const struct rmlock *rm,
 }
 
 static void inline
-rm_tracker_remove(struct pcpu *pc, struct rm_priotracker *tracker)
+rm_tracker_remove(struct rm_priotracker *tracker)
 {
 	struct rm_queue *next, *prev;
 
@@ -360,7 +360,7 @@ _rm_rlock_hard(struct rmlock *rm, struct rm_priotracker *tracker, int trylock)
 	}
 
 	/* Remove our tracker from the per-cpu list. */
-	rm_tracker_remove(pc, tracker);
+	rm_tracker_remove(tracker);
 
 	/*
 	 * Check to see if the IPI granted us the lock after all.  The load of
@@ -449,7 +449,7 @@ _rm_rlock(struct rmlock *rm, struct rm_priotracker *tracker, int trylock)
 	td->td_critnest++;	/* critical_enter(); */
 	atomic_interrupt_fence();
 
-	pc = cpuid_to_pcpu[td->td_oncpu];
+	pc = get_pcpu();
 	rm_tracker_add(pc, tracker);
 	sched_pin();
 
@@ -504,7 +504,6 @@ _rm_unlock_hard(struct thread *td,struct rm_priotracker *tracker)
 void
 _rm_runlock(struct rmlock *rm, struct rm_priotracker *tracker)
 {
-	struct pcpu *pc;
 	struct thread *td = tracker->rmp_thread;
 
 	if (SCHEDULER_STOPPED())
@@ -513,8 +512,7 @@ _rm_runlock(struct rmlock *rm, struct rm_priotracker *tracker)
 	td->td_critnest++;	/* critical_enter(); */
 	atomic_interrupt_fence();
 
-	pc = cpuid_to_pcpu[td->td_oncpu];
-	rm_tracker_remove(pc, tracker);
+	rm_tracker_remove(tracker);
 
 	atomic_interrupt_fence();
 	td->td_critnest--;
@@ -875,7 +873,9 @@ db_show_rm(const struct lock_object *lock)
  *
  * Neither rms_rlock nor rms_runlock use thread fences. Instead interrupt
  * fences are inserted to ensure ordering with the code executed in the IPI
- * handler.
+ * handler.  Writers interrupt all CPUs both to block readers and to unblock
+ * them, so a reader that sees no writer also sees what the last writer
+ * stored.
  *
  * No attempt is made to track which CPUs read locked at least once,
  * consequently write locking sends IPIs to all of them. This will become a
@@ -891,7 +891,7 @@ struct rmslock_pcpu {
 	int readers;
 };
 
-_Static_assert(sizeof(struct rmslock_pcpu) == 8, "bad size");
+_Static_assert(sizeof(struct rmslock_pcpu) == 8, "allocations are backed by pcpu_zone_8");
 
 /*
  * Internal routines
@@ -1171,7 +1171,7 @@ rms_assert_no_pcpu_readers(struct rmslock *rms)
 #endif
 
 static void
-rms_wlock_switch(struct rmslock *rms)
+rms_block_readers(struct rmslock *rms)
 {
 	struct rmslock_ipi rmsipi;
 
@@ -1188,6 +1188,19 @@ rms_wlock_switch(struct rmslock *rms)
 	    &rmsipi.srcra);
 }
 
+/*
+ * Order the writer's stores before the count readers check without a fence.
+ */
+static void
+rms_unblock_readers(struct rmslock *rms)
+{
+
+	MPASS(rms->readers == 0);
+	MPASS(rms->writers == 1);
+
+	cpus_fence_seq_cst();
+}
+
 void
 rms_wlock(struct rmslock *rms)
 {
@@ -1196,6 +1209,7 @@ rms_wlock(struct rmslock *rms)
 	MPASS(atomic_load_ptr(&rms->owner) != curthread);
 
 	mtx_lock(&rms->mtx);
+	MPASS(rms->writers >= 0);
 	rms->writers++;
 	if (rms->writers > 1) {
 		msleep(&rms->owner, &rms->mtx, PRI_MAX_KERN,
@@ -1204,21 +1218,19 @@ rms_wlock(struct rmslock *rms)
 		KASSERT(rms->owner == RMS_TRANSIENT,
 		    ("%s: unexpected owner value %p\n", __func__,
 		    rms->owner));
-		goto out_grab;
+	} else {
+		KASSERT(rms->owner == RMS_NOOWNER,
+		    ("%s: unexpected owner value %p\n", __func__, rms->owner));
+
+		rms_block_readers(rms);
+		rms_assert_no_pcpu_readers(rms);
+
+		if (rms->readers > 0) {
+			msleep(&rms->writers, &rms->mtx, PRI_MAX_KERN,
+			    mtx_name(&rms->mtx), 0);
+		}
 	}
 
-	KASSERT(rms->owner == RMS_NOOWNER,
-	    ("%s: unexpected owner value %p\n", __func__, rms->owner));
-
-	rms_wlock_switch(rms);
-	rms_assert_no_pcpu_readers(rms);
-
-	if (rms->readers > 0) {
-		msleep(&rms->writers, &rms->mtx, PRI_MAX_KERN,
-		    mtx_name(&rms->mtx), 0);
-	}
-
-out_grab:
 	rms->owner = curthread;
 	rms_assert_no_pcpu_readers(rms);
 	mtx_unlock(&rms->mtx);
@@ -1235,6 +1247,8 @@ rms_wunlock(struct rmslock *rms)
 	    ("%s: unexpected owner value %p\n", __func__, rms->owner));
 	MPASS(rms->writers >= 1);
 	MPASS(rms->readers == 0);
+	if (rms->writers == 1)
+		rms_unblock_readers(rms);
 	rms->writers--;
 	if (rms->writers > 0) {
 		wakeup_one(&rms->owner);

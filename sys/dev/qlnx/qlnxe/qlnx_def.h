@@ -327,6 +327,8 @@ typedef struct _qlnx_mcast {
 typedef struct _qlnx_vf_attr {
 	uint8_t		mac_addr[ETHER_ADDR_LEN];
 	uint32_t	num_rings;
+	bool		configured;
+	bool		queues_valid;
 } qlnx_vf_attr_t;
 
 typedef struct _qlnx_sriov_task {
@@ -719,7 +721,7 @@ extern int qlnx_alloc_mem_sb(qlnx_host_t *ha, struct ecore_sb_info *sb_info,
                 << PARSING_AND_ERR_FLAGS_TAG8021QEXIST_SHIFT))
 
 #ifndef QLNX_RDMA
-#if defined(__i386__) || defined(__amd64__)
+#if defined(__amd64__)
 
 static __inline
 void prefetch(void *x)

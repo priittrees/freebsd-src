@@ -5,9 +5,14 @@
  *
  * This software was developed by Konstantin Belousov <kib@FreeBSD.org>
  * under sponsorship from the FreeBSD Foundation.
+ *
+ * Portions of this software were developed by Olivier Certner
+ * <olce@FreeBSD.org> at Kumacom SARL under sponsorship from the FreeBSD
+ * Foundation.
  */
 
 #include "opt_sched.h"
+#include "opt_sched_shim.h"
 
 #include <sys/systm.h>
 #include <sys/kernel.h>
@@ -15,79 +20,14 @@
 #include <sys/proc.h>
 #include <sys/runq.h>
 #include <sys/sbuf.h>
+#define SCHED_SHIM
 #include <sys/sched.h>
 #include <sys/smp.h>
 #include <sys/sysctl.h>
+
 #include <machine/ifunc.h>
 
-const struct sched_instance *active_sched;
-
-#define	__DEFINE_SHIM(__m, __r, __n, __p, __a)	\
-	DEFINE_IFUNC(, __r, __n, __p)		\
-	{					\
-		return (active_sched->__m);	\
-	}
-#define	DEFINE_SHIM0(__m, __r, __n)	\
-    __DEFINE_SHIM(__m, __r, __n, (void), ())
-#define	DEFINE_SHIM1(__m, __r, __n, __t1, __a1)	\
-    __DEFINE_SHIM(__m, __r, __n, (__t1 __a1), (__a1))
-#define	DEFINE_SHIM2(__m, __r, __n, __t1, __a1, __t2, __a2)	\
-    __DEFINE_SHIM(__m, __r, __n, (__t1 __a1, __t2 __a2), (__a1, __a2))
-
-DEFINE_SHIM0(load, int, sched_load)
-DEFINE_SHIM0(rr_interval, int, sched_rr_interval)
-DEFINE_SHIM0(runnable, bool, sched_runnable)
-DEFINE_SHIM2(exit, void, sched_exit, struct proc *, p,
-    struct thread *, childtd)
-DEFINE_SHIM2(fork, void, sched_fork, struct thread *, td,
-    struct thread *, childtd)
-DEFINE_SHIM1(fork_exit, void, sched_fork_exit, struct thread *, td)
-DEFINE_SHIM2(class, void, sched_class, struct thread *, td, int, class)
-DEFINE_SHIM2(nice, void, sched_nice, struct proc *, p, int, nice)
-DEFINE_SHIM0(ap_entry, void, sched_ap_entry)
-DEFINE_SHIM2(exit_thread, void, sched_exit_thread, struct thread *, td,
-    struct thread *, child)
-DEFINE_SHIM1(estcpu, u_int, sched_estcpu, struct thread *, td)
-DEFINE_SHIM2(fork_thread, void, sched_fork_thread, struct thread *, td,
-    struct thread *, child)
-DEFINE_SHIM2(ithread_prio, void, sched_ithread_prio, struct thread *, td,
-    u_char, prio)
-DEFINE_SHIM2(lend_prio, void, sched_lend_prio, struct thread *, td,
-    u_char, prio)
-DEFINE_SHIM2(lend_user_prio, void, sched_lend_user_prio, struct thread *, td,
-    u_char, pri)
-DEFINE_SHIM2(lend_user_prio_cond, void, sched_lend_user_prio_cond,
-    struct thread *, td, u_char, pri)
-DEFINE_SHIM1(pctcpu, fixpt_t, sched_pctcpu, struct thread *, td)
-DEFINE_SHIM2(prio, void, sched_prio, struct thread *, td, u_char, prio)
-DEFINE_SHIM2(sleep, void, sched_sleep, struct thread *, td, int, prio)
-DEFINE_SHIM2(sswitch, void, sched_switch, struct thread *, td, int, flags)
-DEFINE_SHIM1(throw, void, sched_throw, struct thread *, td)
-DEFINE_SHIM2(unlend_prio, void, sched_unlend_prio, struct thread *, td,
-    u_char, prio)
-DEFINE_SHIM2(user_prio, void, sched_user_prio, struct thread *, td,
-    u_char, prio)
-DEFINE_SHIM1(userret_slowpath, void, sched_userret_slowpath,
-    struct thread *, td)
-DEFINE_SHIM2(add, void, sched_add, struct thread *, td, int, flags)
-DEFINE_SHIM0(choose, struct thread *, sched_choose)
-DEFINE_SHIM2(clock, void, sched_clock, struct thread *, td, int, cnt)
-DEFINE_SHIM1(idletd, void, sched_idletd, void *, dummy)
-DEFINE_SHIM1(preempt, void, sched_preempt, struct thread *, td)
-DEFINE_SHIM1(relinquish, void, sched_relinquish, struct thread *, td)
-DEFINE_SHIM1(rem, void, sched_rem, struct thread *, td)
-DEFINE_SHIM2(wakeup, void, sched_wakeup, struct thread *, td, int, srqflags)
-DEFINE_SHIM2(bind, void, sched_bind, struct thread *, td, int, cpu)
-DEFINE_SHIM1(unbind, void, sched_unbind, struct thread *, td)
-DEFINE_SHIM1(is_bound, int, sched_is_bound, struct thread *, td)
-DEFINE_SHIM1(affinity, void, sched_affinity, struct thread *, td)
-DEFINE_SHIM0(sizeof_proc, int, sched_sizeof_proc)
-DEFINE_SHIM0(sizeof_thread, int, sched_sizeof_thread)
-DEFINE_SHIM1(tdname, char *, sched_tdname, struct thread *, td)
-DEFINE_SHIM1(clear_tdname, void, sched_clear_tdname, struct thread *, td)
-DEFINE_SHIM1(find_l2_neighbor, int, sched_find_l2_neighbor, int, cpu)
-DEFINE_SHIM0(init_ap, void, schedinit_ap)
-
+static const struct sched_selection *selected_sched;
 
 SCHED_STAT_DEFINE(ithread_demotions, "Interrupt thread priority demotions");
 SCHED_STAT_DEFINE(ithread_preemptions,
@@ -117,81 +57,161 @@ int __read_mostly		dtrace_vtime_active;
 dtrace_vtime_switch_func_t	dtrace_vtime_switch_func;
 #endif
 
-static char sched_name[32] = "ULE";
+SYSCTL_NODE(_kern, OID_AUTO, sched, CTLFLAG_RD | CTLFLAG_MPSAFE, 0,
+    "Scheduler");
+
+/*
+ * Define dispatchers for all functions described by SCHED_ITF_DISPATCH().
+ */
+#define DEFINE_SHIM(args, ret_type, fn, ...)				\
+	DEFINE_IFUNC(, ret_type, SCHED_ITF_FUNCTION_NAME(fn),		\
+	    (SCHED_ITF_ARGS_PROTO_NAME(__VA_ARGS__)))			\
+	{								\
+		return (selected_sched->instance->			\
+		    SCHED_ITF_FIELD_NAME(fn));				\
+	}
+SCHED_ITF_DISPATCH(DEFINE_SHIM, );
+#undef DEFINE_SHIM
 
 SET_DECLARE(sched_instance_set, struct sched_selection);
+
+#define SCHED_NAME_MAX_SIZE	16
+
+/* Kernel config option. */
+#ifdef DEFAULT_SCHEDULER
+#if __CONCAT(SCHED_, DEFAULT_SCHEDULER) == 0
+#error DEFAULT_SCHEDULER not set to a compiled-in scheduler!
+#endif
+#elif defined(SCHED_ULE)
+#define DEFAULT_SCHEDULER	ULE
+#elif defined(SCHED_4BSD)
+#define DEFAULT_SCHEDULER	4BSD
+#else
+#error No scheduler implementation compiled in or DEFAULT_SCHEDULER not set.
+#endif /* DEFAULT_SCHEDULER */
+
+/* Flags set by sched_instance_select() to print diagnostics later. */
+static u_int sched_selection_flags;
+#define SCHED_SF_TUNABLE_ABSENT	(1 << 0)
+#define SCHED_SF_DEFAULT_ABSENT	(1 << 1)
+
+static struct sched_selection *
+sched_instance_lookup(const char *const name)
+{
+	struct sched_selection *s, **ss;
+
+	SET_FOREACH(ss, sched_instance_set) {
+		s = *ss;
+		if (strcmp(name, s->name) == 0)
+			return (s);
+	}
+
+	return (NULL);
+}
 
 void
 sched_instance_select(void)
 {
-	struct sched_selection *s, **ss;
-	int i;
-
-	TUNABLE_STR_FETCH("kern.sched.name", sched_name, sizeof(sched_name));
-	SET_FOREACH(ss, sched_instance_set) {
-		s = *ss;
-		for (i = 0; s->name[i] == sched_name[i]; i++) {
-			if (s->name[i] == '\0') {
-				active_sched = s->instance;
-				return;
-			}
-		}
-	}
+	struct sched_selection *s, *default_scheduler;
+	char name[SCHED_NAME_MAX_SIZE];
 
 	/*
-	 * No scheduler matching the configuration was found.  If
-	 * there is any scheduler compiled in, at all, use the first
-	 * scheduler from the linker set.
+	 * Check first if requested schedulers have been compiled in, as we want
+	 * to report any discrepancy no matter which scheduler is finally
+	 * selected.
 	 */
-	if (SET_BEGIN(sched_instance_set) < SET_LIMIT(sched_instance_set)) {
+
+	/*
+	 * Safety net in case the compile-time check above in this file did not
+	 * catch this situation (because, e.g., the scheduler name passed to
+	 * DECLARE_SCHEDULER does not match the SCHED_* directive).
+	 */
+	default_scheduler = sched_instance_lookup(__XSTRING(DEFAULT_SCHEDULER));
+	if (default_scheduler == NULL)
+		sched_selection_flags |= SCHED_SF_DEFAULT_ABSENT;
+
+	if (TUNABLE_STR_FETCH("kern.sched.name", name, sizeof(name))) {
+		s = sched_instance_lookup(name);
+		if (s == NULL)
+			sched_selection_flags |= SCHED_SF_TUNABLE_ABSENT;
+	} else
+		s = NULL;
+
+	/*
+	 * No scheduler was compiled in!  We should panic, but will defer that
+	 * to sched_init() to ensure the console has been initialized.
+	 */
+	if (SET_BEGIN(sched_instance_set) == SET_LIMIT(sched_instance_set))
+		return;
+
+	if (s == NULL)
+		s = default_scheduler;
+
+	/*
+	 * No scheduler matched the configuration.  Use the first scheduler from
+	 * the linker set.
+	 */
+	if (s == NULL)
 		s = *SET_BEGIN(sched_instance_set);
-		active_sched = s->instance;
-		for (i = 0;; i++) {
-			sched_name[i] = s->name[i];
-			if (s->name[i] == '\0')
-				break;
-		}
-	}
+
+	selected_sched = s;
 }
 
 void
-schedinit(void)
+sched_init(void)
 {
-	if (active_sched == NULL)
-		panic("Cannot find scheduler %s", sched_name);
-	active_sched->init();
+	if ((sched_selection_flags & SCHED_SF_TUNABLE_ABSENT) != 0) {
+		char name[SCHED_NAME_MAX_SIZE];
+
+		name[0] = '\0'; /* Defensive. */
+		TUNABLE_STR_FETCH("kern.sched.name", name, sizeof(name));
+		printf("Scheduler: WARNING: Requested implementation (%s) not "
+		    "compiled in.\n", name);
+	}
+
+	if ((sched_selection_flags & SCHED_SF_DEFAULT_ABSENT) != 0)
+		printf("Scheduler: WARNING: Default scheduler (%s) not "
+		    "compiled in.\n", __XSTRING(DEFAULT_SCHEDULER));
+
+	if (selected_sched == NULL)
+		panic("No scheduler compiled in!");
+
+	printf("Scheduler: Selected implementation: %s\n",
+	    selected_sched->name);
+
+	/* This has to be done before init(8)/rc(8) is started. */
+	SYSCTL_ADD_CONST_STRING(NULL, SYSCTL_STATIC_CHILDREN(_kern_sched),
+	    OID_AUTO, "name", CTLFLAG_RDTUN | CTLFLAG_NOFETCH,
+	    selected_sched->name, "Scheduler name");
+
+	selected_sched->instance->SCHED_ITF_FIELD_NAME(init)();
 }
 
 struct cpu_group __read_mostly *cpu_top;		/* CPU topology */
 
 static void
-sched_setup(void *dummy)
+sched_setup(void)
 {
 	cpu_top = smp_topo();
-	active_sched->setup();
+
+	selected_sched->instance->SCHED_ITF_FIELD_NAME(setup)();
 }
 SYSINIT(sched_setup, SI_SUB_RUN_QUEUE, SI_ORDER_FIRST, sched_setup, NULL);
 
 static void
-sched_initticks(void *dummy)
+sched_initticks(void)
 {
-	active_sched->initticks();
+	selected_sched->instance->SCHED_ITF_FIELD_NAME(initticks)();
 }
 SYSINIT(sched_initticks, SI_SUB_CLOCKS, SI_ORDER_THIRD, sched_initticks,
     NULL);
 
 static void
-sched_schedcpu(void)
+sched_sysinit(void)
 {
-	active_sched->schedcpu();
+	selected_sched->instance->SCHED_ITF_FIELD_NAME(sysinit)();
 }
-SYSINIT(schedcpu, SI_SUB_LAST, SI_ORDER_FIRST, sched_schedcpu, NULL);
-
-SYSCTL_NODE(_kern, OID_AUTO, sched, CTLFLAG_RD | CTLFLAG_MPSAFE, 0,
-    "Scheduler");
-
-SYSCTL_STRING(_kern_sched, OID_AUTO, name, CTLFLAG_RD, sched_name, 0,
-    "Scheduler name");
+SYSINIT(sched_sysinit, SI_SUB_LAST, SI_ORDER_FIRST, sched_sysinit, NULL);
 
 static int
 sysctl_kern_sched_available(SYSCTL_HANDLER_ARGS)

@@ -308,7 +308,6 @@ fuse_vfsop_mount(struct mount *mp)
 	struct thread *td;
 	struct file *fp, *fptmp;
 	char *fspec, *subtype, *fsname = NULL;
-	int fsnamelen;
 	struct vfsoptlist *opts;
 
 	subtype = NULL;
@@ -362,6 +361,12 @@ fuse_vfsop_mount(struct mount *mp)
 	fspec = vfs_getopts(opts, "from", &err);
 	if (!fspec)
 		return (EXTERROR(err, "Mount options are missing 'from'"));
+
+	/* `fsname=' replaces `from' in f_mntfromname; optional */
+	fsname = vfs_getopts(opts, "fsname=", &err);
+	if (fsname == NULL && err != ENOENT)
+		return (EXTERROR(err, "Mount options contain an invalid value "
+		    "for 'fsname='"));
 
 	/* `fd' contains the filedescriptor for this session; REQUIRED */
 	if (vfs_scanopt(opts, "fd", "%d", &fd) != 1)
@@ -448,7 +453,6 @@ fuse_vfsop_mount(struct mount *mp)
 		strlcat(mp->mnt_stat.f_fstypename, subtype, MFSNAMELEN);
 	}
 	memset(mp->mnt_stat.f_mntfromname, 0, MNAMELEN);
-	vfs_getopt(opts, "fsname=", (void**)&fsname, &fsnamelen);
 	strlcpy(mp->mnt_stat.f_mntfromname,
 		fsname == NULL ? fspec : fsname, MNAMELEN);
 	mp->mnt_iosize_max = maxphys;
@@ -627,10 +631,37 @@ fuse_vfsop_root(struct mount *mp, int lkflags, struct vnode **vpp)
 	int err = 0;
 
 	if (data->vroot != NULL) {
+		if (!(data->dataflags & FSESS_INITED)) {
+			/* Block all operations until init completes */
+			FUSE_LOCK();
+			if (data->dataflags & FSESS_INITED) {
+				/* We must've just gotten initialized */
+				FUSE_UNLOCK();
+			} else {
+				err = msleep(&data->ticketer, &fuse_mtx,
+				    PCATCH | PDROP, "fu_ini",
+				    data->daemon_timeout * hz);
+				if (err) {
+					/*
+					 * The daemon didn't initialize on
+					 * time.  Mark it as dead.  Most vnops
+					 * will fail as a result, but VFS_ROOT
+					 * must still succeed for the sake of
+					 * unmount.
+					 */
+					fdata_set_dead(data);
+				}
+			}
+		}
 		err = vget(data->vroot, lkflags);
 		if (err == 0)
 			*vpp = data->vroot;
 	} else {
+		/*
+		 * Get a vnode for the root.  Note that this step can happen
+		 * straight from sys_nmount, before INIT is complete.
+		 */
+
 		err = fuse_vnode_get(mp, NULL, FUSE_ROOT_ID, NULL, vpp, NULL,
 		    VDIR);
 		if (err == 0) {
@@ -667,6 +698,10 @@ fuse_vfsop_statfs(struct mount *mp, struct statfs *sbp)
 
 	data = fuse_get_mpdata(mp);
 
+	/*
+	 * We must fake the statfs data before initialization completes,
+	 * because nmount itself calls VFS_STATFS.
+	 */
 	if (!(data->dataflags & FSESS_INITED))
 		goto fake;
 

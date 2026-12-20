@@ -29,6 +29,7 @@ function cleanup
 	destroy_pool $TESTPOOL1
 
 	log_must rm -f $CPATH $CPATHBKP $CPATHBKP2 $MD5FILE $MD5FILE2
+	log_must rm -rf $BACKUP_DEVICE_DIR
 
 	log_must rm -rf $DEVICE_DIR/*
 	typeset i=0
@@ -36,7 +37,7 @@ function cleanup
 		log_must truncate -s $FILE_SIZE ${DEVICE_DIR}/${DEVICE_FILE}$i
 		((i += 1))
 	done
-	is_linux && set_tunable32 TXG_HISTORY 0
+	is_linux && restore_tunable TXG_HISTORY
 }
 
 #
@@ -346,4 +347,24 @@ function get_last_txg_synced
 	typeset pool=$1
 
 	zdb -u $pool | awk '$1 == "txg" { print $3 }' | sort -n | tail -n 1
+}
+
+#
+# Use zdb to find the txg of the state a checkpoint of an exported pool
+# protects: the birth of the checkpointed uberblock's root block pointer.
+# The checkpoint holds only the blocks born up to that txg, which is older
+# than the last txg synced when "zpool checkpoint" returns, and a txg that
+# changes nothing has no uberblock of its own, so the uberblock's txg can
+# not be used either.
+#
+function get_checkpointed_txg
+{
+	typeset pool=$1
+	typeset dir=$2
+
+	zdb -e -p $dir -k -u $pool | awk '$1 == "bp" {
+		for (i = 1; i <= NF; i++)
+			if (sub(/^birth=/, "", $i)) { sub(/L.*/, "", $i); print $i }
+		exit
+	}'
 }

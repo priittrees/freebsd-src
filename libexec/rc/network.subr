@@ -1788,3 +1788,37 @@ network6_getladdr()
 		return
 	done
 }
+
+# network6_hastentative
+#	Returns 0 if at least one tentative address is found.
+#
+network6_hastentative()
+{
+	local proto addr rest
+
+	while read proto addr rest; do
+		case "${proto}/${addr}/${rest}" in
+		inet6/*/*tentative*)
+			return 0
+		;;
+		esac
+	done <<EOI
+`${IFCONFIG_CMD} -au inet6 2>/dev/null`
+EOI
+
+	return 1
+}
+
+# network6_waitdad
+#	Returns with timeout or when all tentative flags are gone.
+#
+network6_waitdad()
+{
+	# DAD takes dad_count probes a second apart after a random
+	# delay of up to a second.  We should never need to wait
+	# longer unless someone adds more addresses while we sleep.
+	network6_hastentative || return 0
+	sleep `${SYSCTL_N} net.inet6.ip6.dad_count`
+	network6_hastentative || return 0
+	sleep 1
+}

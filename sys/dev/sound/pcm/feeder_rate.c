@@ -249,8 +249,6 @@ sysctl_hw_snd_feeder_rate_quality(SYSCTL_HANDLER_ARGS)
 		d = devclass_get_softc(pcm_devclass, i);
 		if (!PCM_REGISTERED(d))
 			continue;
-		PCM_LOCK(d);
-		PCM_WAIT(d);
 		PCM_ACQUIRE(d);
 		CHN_FOREACH(c, d, channels.pcm) {
 			CHN_LOCK(c);
@@ -263,7 +261,6 @@ sysctl_hw_snd_feeder_rate_quality(SYSCTL_HANDLER_ARGS)
 			CHN_UNLOCK(c);
 		}
 		PCM_RELEASE(d);
-		PCM_UNLOCK(d);
 	}
 	bus_topo_unlock();
 
@@ -295,39 +292,7 @@ SYSCTL_PROC(_hw_snd, OID_AUTO, feeder_rate_quality,
  */
 #define _Z_GCAST(x)		((uint64_t)(x))
 
-#if defined(__i386__)
-/*
- * This is where i386 being beaten to a pulp. Fortunately this function is
- * rarely being called and if it is, it will decide the best (hopefully)
- * fastest way to do the division. If we can ensure that everything is dword
- * aligned, letting the compiler to call udivdi3 to do the division can be
- * faster compared to this.
- *
- * amd64 is the clear winner here, no question about it.
- */
-static __inline uint32_t
-Z_DIV(uint64_t v, uint32_t d)
-{
-	uint32_t hi, lo, quo, rem;
-
-	hi = v >> 32;
-	lo = v & 0xffffffff;
-
-	/*
-	 * As much as we can, try to avoid long division like a plague.
-	 */
-	if (hi == 0)
-		quo = lo / d;
-	else
-		__asm("divl %2"
-		    : "=a" (quo), "=d" (rem)
-		    : "r" (d), "0" (lo), "1" (hi));
-
-	return (quo);
-}
-#else
 #define Z_DIV(x, y)		((x) / (y))
-#endif
 
 #define _Z_GY2GX(i, a, v)						\
 	Z_DIV(((_Z_GCAST((i)->z_gx) * (v)) + ((i)->z_gy - (a) - 1)),	\
@@ -504,7 +469,7 @@ z_feed_linear_##SIGN##BIT##ENDIAN(struct z_info *info, uint8_t *dst)		\
 	z += info->z_dy;						\
 	p adv##= info->channels * PCM_##BIT##_BPS
 
-/* 
+/*
  * XXX GCC4 optimization is such a !@#$%, need manual unrolling.
  */
 #if defined(__GNUC__) && __GNUC__ >= 4
@@ -544,13 +509,13 @@ z_feed_sinc_##SIGN##BIT##ENDIAN(struct z_info *info, uint8_t *dst)		\
 		c = 0;								\
 		p = info->z_delay + (z_next(info, center, 1) *			\
 		    info->channels * PCM_##BIT##_BPS) + ch;			\
-		for (i = info->z_size; i != 0; i -= Z_SINC_ACCUMULATE_DECR) 	\
+		for (i = info->z_size; i != 0; i -= Z_SINC_ACCUMULATE_DECR)	\
 			Z_SINC_ACCUMULATE(SIGN, BIT, ENDIAN, +);		\
 		z = info->z_dy - (info->z_alpha * info->z_dx);			\
 		c = 0;								\
 		p = info->z_delay + (center * info->channels *			\
 		    PCM_##BIT##_BPS) + ch;					\
-		for (i = info->z_size; i != 0; i -= Z_SINC_ACCUMULATE_DECR) 	\
+		for (i = info->z_size; i != 0; i -= Z_SINC_ACCUMULATE_DECR)	\
 			Z_SINC_ACCUMULATE(SIGN, BIT, ENDIAN, -);		\
 		if (info->z_scale != Z_ONE)					\
 			v = Z_SCALE_##BIT(v, info->z_scale);			\

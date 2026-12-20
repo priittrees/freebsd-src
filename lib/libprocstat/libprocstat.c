@@ -250,6 +250,9 @@ procstat_open_core(const char *filename)
 	return (procstat);
 }
 
+static_assert(sizeof(struct kinfo_proc) == KINFO_PROC_SIZE,
+    "kinfo_proc size mismatch");
+
 struct kinfo_proc *
 procstat_getprocs(struct procstat *procstat, int what, int arg,
     unsigned int *count)
@@ -530,6 +533,13 @@ procstat_getfiles_kvm(struct procstat *procstat, struct kinfo_proc *kp, int mmap
 			if (entry != NULL)
 				STAILQ_INSERT_TAIL(head, entry, next);
 		}
+		/* alt root, if any. */
+		if (pwd.pwd_adir != NULL && pwd.pwd_adir != pwd.pwd_rdir) {
+			entry = filestat_new_entry(pwd.pwd_adir, PS_FST_TYPE_VNODE, -1,
+			    PS_FST_FFLAG_READ, PS_FST_UFLAG_ADIR, 0, 0, NULL, NULL);
+			if (entry != NULL)
+				STAILQ_INSERT_TAIL(head, entry, next);
+		}
 	}
 	/* ktrace vnode, if one */
 	if (kp->ki_tracep) {
@@ -777,6 +787,8 @@ kinfo_uflags2fst(int fd)
 {
 
 	switch (fd) {
+	case KF_FD_TYPE_ALTROOT:
+		return (PS_FST_UFLAG_ADIR);
 	case KF_FD_TYPE_CTTY:
 		return (PS_FST_UFLAG_CTTY);
 	case KF_FD_TYPE_CWD:
@@ -792,6 +804,9 @@ kinfo_uflags2fst(int fd)
 	}
 	return (0);
 }
+
+static_assert(sizeof(struct kinfo_file) == KINFO_FILE_SIZE,
+    "kinfo_file size mismatch");
 
 static struct kinfo_file *
 kinfo_getfile_core(struct procstat_core *core, int *cntp)
@@ -1374,6 +1389,9 @@ kinfo_vtype2fst(int kfvtype)
 		return (PS_FST_VTYPE_UNKNOWN);
 	return (kfvtypes2fst[i].fst_vtype);
 }
+
+static_assert(sizeof(struct kinfo_vmentry) == KINFO_VMENTRY_SIZE,
+    "kinfo_vmentry size mismatch");
 
 static int
 procstat_get_vnode_info_sysctl(struct filestat *fst, struct vnstat *vn,
@@ -2569,6 +2587,9 @@ procstat_freeptlwpinfo(struct procstat *procstat __unused,
 {
 	free(pl);
 }
+
+static_assert(sizeof(struct kinfo_kstack) == KINFO_KSTACK_SIZE,
+    "kinfo_kstack size mismatch");
 
 static struct kinfo_kstack *
 procstat_getkstack_sysctl(pid_t pid, int *cntp)

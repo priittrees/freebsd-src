@@ -1057,11 +1057,7 @@ bd_speedup(void)
 	mtx_unlock(&bdlock);
 }
 
-#ifdef __i386__
-#define	TRANSIENT_DENOM	5
-#else
 #define	TRANSIENT_DENOM 10
-#endif
 
 /*
  * Calculating buffer cache scaling values and reserve space for buffer
@@ -2410,7 +2406,7 @@ bufbdflush(struct bufobj *bo, struct buf *bp)
 
 	bd = &bdomain[bo->bo_domain];
 	if (bo->bo_dirty.bv_cnt > bd->bd_dirtybufthresh + 10) {
-		(void) VOP_FSYNC(bp->b_vp, MNT_NOWAIT, curthread);
+		mntfs_fsync_delayed(bp->b_vp);
 		altbufferflushes++;
 	} else if (bo->bo_dirty.bv_cnt > bd->bd_dirtybufthresh) {
 		BO_LOCK(bo);

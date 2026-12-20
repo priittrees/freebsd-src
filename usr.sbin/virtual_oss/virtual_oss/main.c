@@ -1627,8 +1627,8 @@ static const char *voss_pid_path;
 
 uint32_t voss_dsp_rx_refresh;
 uint32_t voss_dsp_tx_refresh;
-char voss_dsp_rx_device[VMAX_STRING];
-char voss_dsp_tx_device[VMAX_STRING];
+char voss_dsp_rx_device[VMAX_PATH];
+char voss_dsp_tx_device[VMAX_PATH];
 char voss_ctl_device[VMAX_STRING];
 
 uint32_t voss_jitter_up;
@@ -2228,14 +2228,14 @@ parse_options(int narg, char **pparg, int is_main)
 				voss_dsp_max_channels = profile.channels;
 			}
 			if (c == 'f' || c == 'R') {
-				if (strlen(optarg) > VMAX_STRING - 1)
+				if (strlen(optarg) > VMAX_PATH - 1)
 					return ("Device name too long");
 				strncpy(voss_dsp_rx_device, optarg, sizeof(voss_dsp_rx_device));
 				voss_rx_backend_refresh();
 				voss_dsp_rx_refresh = 1;
 			}
 			if (c == 'f' || c == 'P' || c == 'O') {
-				if (strlen(optarg) > VMAX_STRING - 1)
+				if (strlen(optarg) > VMAX_PATH - 1)
 					return ("Device name too long");
 				strncpy(voss_dsp_tx_device, optarg, sizeof(voss_dsp_tx_device));
 				voss_tx_backend_refresh();
@@ -2564,6 +2564,7 @@ int
 main(int argc, char **argv)
 {
 	const char *ptrerr;
+	const char *cuse_mod = "cuse.ko";
 	struct sigaction sa;
 	struct cuse_dev *pdev = NULL;
 	struct virtual_profile *pvp;
@@ -2583,8 +2584,10 @@ main(int argc, char **argv)
 
 	atomic_init();
 
-	if (kldload("cuse.ko") < 0 && errno != EEXIST)
-		err(1, "Failed to load cuse kernel module");
+	if ((kldfind(cuse_mod) < 0 && errno == ENOENT) &&
+	    (kldload(cuse_mod) < 0 && errno != EEXIST)) {
+		err(1, "Failed to load %s", cuse_mod);
+	}
 
 	if (cuse_init() != 0)
 		errx(EX_USAGE, "Could not connect to cuse module");

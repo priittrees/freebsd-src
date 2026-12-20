@@ -54,6 +54,7 @@
 #include <machine/cpufunc.h>
 #include <machine/md_var.h>
 #include <machine/specialreg.h>
+#include <x86/cputypes.h>
 #include <x86/ucode.h>
 
 static d_open_t cpuctl_open;
@@ -219,10 +220,6 @@ cpuctl_do_cpuid_count(int cpu, cpuctl_cpuid_count_args_t *data,
 	bzero(data->data, sizeof(data->data));
 	DPRINTF("[cpuctl,%d]: retrieving cpuid lev %#0x type %#0x for %d cpu\n",
 	    __LINE__, data->level, data->level_type, cpu);
-#ifdef __i386__
-	if (cpu_id == 0)
-		return (ENODEV);
-#endif
 	oldcpu = td->td_oncpu;
 	is_bound = cpu_sched_is_bound(td);
 	set_cpu(cpu, td);
@@ -245,6 +242,39 @@ cpuctl_do_cpuid(int cpu, cpuctl_cpuid_args_t *data, struct thread *td)
 	return (error);
 }
 
+static bool cpuctl_ibs_present;
+
+static void
+cpuctl_ibs_detect(void)
+{
+	cpuctl_ibs_present = (cpu_vendor_id == CPU_VENDOR_AMD ||
+	    cpu_vendor_id == CPU_VENDOR_HYGON) &&
+	    (amd_feature2 & AMDID2_IBS) != 0;
+}
+
+/* Let nmi_handle_intr() claim an IBS NMI orphaned by the write. */
+static int
+cpuctl_wrmsr(u_int msr, uint64_t val)
+{
+	int ret;
+
+	MPASS(curthread->td_critnest > 0);
+	if (!cpuctl_ibs_present)
+		return (wrmsr_safe(msr, val));
+	switch (msr) {
+	case MSR_AMD_IBS_FETCH_CTL:
+	case MSR_AMD_IBS_OP_CTL:
+	case MSR_AMD_IBS_OP_CTL2:
+	case MSR_AMD_IBS_FETCH_CTL2:
+		x86_ibs_ctl_write_begin();
+		ret = wrmsr_safe(msr, val);
+		x86_ibs_ctl_write_end();
+		return (ret);
+	default:
+		return (wrmsr_safe(msr, val));
+	}
+}
+
 /*
  * Actually perform MSR operations.
  */
@@ -265,10 +295,6 @@ cpuctl_do_msr(int cpu, cpuctl_msr_args_t *data, u_long cmd, struct thread *td)
 	 */
 	DPRINTF("[cpuctl,%d]: operating on MSR %#0x for %d cpu\n", __LINE__,
 	    data->msr, cpu);
-#ifdef __i386__
-	if ((cpu_feature & CPUID_MSR) == 0)
-		return (ENODEV);
-#endif
 	oldcpu = td->td_oncpu;
 	is_bound = cpu_sched_is_bound(td);
 	set_cpu(cpu, td);
@@ -276,18 +302,20 @@ cpuctl_do_msr(int cpu, cpuctl_msr_args_t *data, u_long cmd, struct thread *td)
 		data->data = 0;
 		ret = rdmsr_safe(data->msr, &data->data);
 	} else if (cmd == CPUCTL_WRMSR) {
-		ret = wrmsr_safe(data->msr, data->data);
+		critical_enter();
+		ret = cpuctl_wrmsr(data->msr, data->data);
+		critical_exit();
 	} else if (cmd == CPUCTL_MSRSBIT) {
 		critical_enter();
 		ret = rdmsr_safe(data->msr, &reg);
 		if (ret == 0)
-			ret = wrmsr_safe(data->msr, reg | data->data);
+			ret = cpuctl_wrmsr(data->msr, reg | data->data);
 		critical_exit();
 	} else if (cmd == CPUCTL_MSRCBIT) {
 		critical_enter();
 		ret = rdmsr_safe(data->msr, &reg);
 		if (ret == 0)
-			ret = wrmsr_safe(data->msr, reg & ~data->data);
+			ret = cpuctl_wrmsr(data->msr, reg & ~data->data);
 		critical_exit();
 	} else
 		panic("[cpuctl,%d]: unknown operation requested: %lu",
@@ -526,10 +554,6 @@ cpuctl_do_eval_cpu_features(int cpu, struct thread *td)
 	KASSERT(cpu >= 0 && cpu <= mp_maxid,
 	    ("[cpuctl,%d]: bad cpu number %d", __LINE__, cpu));
 
-#ifdef __i386__
-	if (cpu_id == 0)
-		return (ENODEV);
-#endif
 	oldcpu = td->td_oncpu;
 	is_bound = cpu_sched_is_bound(td);
 	set_cpu(cpu, td);
@@ -538,10 +562,8 @@ cpuctl_do_eval_cpu_features(int cpu, struct thread *td)
 	restore_cpu(oldcpu, is_bound, td);
 	hw_ibrs_recalculate(true);
 	hw_ssb_recalculate(true);
-#ifdef __amd64__
 	amd64_syscall_ret_flush_l1d_recalc();
 	pmap_allow_2m_x_ept_recalculate();
-#endif
 	hw_mds_recalculate();
 	x86_taa_recalculate();
 	x86_rngds_mitg_recalculate(true);
@@ -574,6 +596,7 @@ cpuctl_modevent(module_t mod __unused, int type, void *data __unused)
 
 	switch(type) {
 	case MOD_LOAD:
+		cpuctl_ibs_detect();
 		if (bootverbose)
 			printf("cpuctl: access to MSR registers/cpuid info.\n");
 		cpuctl_devs = malloc(sizeof(*cpuctl_devs) * (mp_maxid + 1), M_CPUCTL,

@@ -1511,7 +1511,6 @@ rtwn_dma_init(struct rtwn_softc *sc)
 	if (res != 0)		\
 		return (EIO);	\
 } while(0)
-	uint16_t reg;
 	uint8_t tx_boundary;
 	int error;
 
@@ -1519,6 +1518,8 @@ rtwn_dma_init(struct rtwn_softc *sc)
 	error = rtwn_llt_init(sc);
 	if (error != 0)
 		return (error);
+
+	rtwn_enable_mac_txrx(sc);
 
 	/* Set the number of pages for each queue. */
 	RTWN_DPRINTF(sc, RTWN_DEBUG_RESET,
@@ -1553,9 +1554,9 @@ rtwn_dma_init(struct rtwn_softc *sc)
 
 	/* Set queue to USB pipe mapping. */
 	/* Note: PCIe devices are using some magic number here. */
-	reg = rtwn_get_qmap(sc);
-	RTWN_CHK(rtwn_setbits_2(sc, R92C_TRXDMA_CTRL,
-	    R92C_TRXDMA_CTRL_QMAP_M, reg));
+	error = rtwn_set_qmap(sc);
+	if (error != 0)
+		return (error);
 
 	/* Configure Tx/Rx DMA (PCIe). */
 	rtwn_set_desc_addr(sc);
@@ -1903,7 +1904,7 @@ rtwn_init_beacon_reg(struct rtwn_softc *sc)
 	rtwn_write_1(sc, R92C_BCN_CTRL(0), R92C_BCN_CTRL_DIS_TSF_UDT0);
 	rtwn_write_1(sc, R92C_BCN_CTRL(1), R92C_BCN_CTRL_DIS_TSF_UDT0);
 	rtwn_write_2(sc, R92C_TBTT_PROHIBIT, 0x6404);
-	rtwn_write_1(sc, R92C_DRVERLYINT, 0x05);
+	rtwn_init_beacon_timer(sc);
 	rtwn_write_1(sc, R92C_BCNDMATIM, 0x02);
 	rtwn_write_2(sc, R92C_BCNTCFG, 0x660f);
 }

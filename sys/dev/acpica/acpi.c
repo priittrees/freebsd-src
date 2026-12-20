@@ -56,7 +56,7 @@
 #include <sys/timetc.h>
 #include <sys/uuid.h>
 
-#if defined(__i386__) || defined(__amd64__)
+#if defined(__amd64__)
 #include <machine/clock.h>
 #include <machine/intr_machdep.h>
 #include <machine/pci_cfgreg.h>
@@ -69,12 +69,10 @@
 #include <isa/isavar.h>
 #include <isa/pnpvar.h>
 
-#include <contrib/dev/acpica/include/acpi.h>
-#include <contrib/dev/acpica/include/accommon.h>
-#include <contrib/dev/acpica/include/acnamesp.h>
-
 #include <dev/acpica/acpivar.h>
 #include <dev/acpica/acpiio.h>
+#include <contrib/dev/acpica/include/accommon.h>
+#include <contrib/dev/acpica/include/acnamesp.h>
 
 #include <dev/pci/pcivar.h>
 
@@ -168,6 +166,8 @@ static int	acpi_isa_get_compatid(device_t dev, uint32_t *cids, int count);
 static ACPI_STATUS acpi_device_scan_cb(ACPI_HANDLE h, UINT32 level,
 		    void *context, void **retval);
 static ACPI_STATUS acpi_find_dsd(struct acpi_device *ad);
+static ACPI_STATUS acpi_ad_get_prop(struct acpi_device *ad,
+		    const char *propname, const ACPI_OBJECT **value);
 static void	acpi_platform_osc(device_t dev);
 static void	acpi_probe_children(device_t bus);
 static void	acpi_probe_order(ACPI_HANDLE handle, int *order);
@@ -353,7 +353,7 @@ int acpi_susp_bounce;
 SYSCTL_INT(_debug_acpi, OID_AUTO, suspend_bounce, CTLFLAG_RW,
     &acpi_susp_bounce, 0, "Don't actually suspend, just test devices.");
 
-#if defined(__amd64__) || defined(__i386__)
+#if defined(__amd64__)
 int acpi_override_isa_irq_polarity;
 #endif
 
@@ -620,7 +620,7 @@ acpi_attach(device_t dev)
 	goto out;
     }
 
-#if defined(__amd64__) || defined(__i386__)
+#if defined(__amd64__)
     /*
      * Enable workaround for incorrect ISA IRQ polarity by default on
      * systems with Intel CPUs.
@@ -659,7 +659,7 @@ acpi_attach(device_t dev)
      */
     sc->acpi_supported_sstates[ACPI_STATE_S0] = true;
     sc->acpi_supported_stypes[POWER_STYPE_AWAKE] = true;
-#if defined(__i386__) || defined(__amd64__)
+#if defined(__amd64__)
     sc->acpi_supported_stypes[POWER_STYPE_SUSPEND_TO_IDLE] = true;
 #endif
     for (state = ACPI_STATE_S1; state <= ACPI_STATE_S5; state++) {
@@ -740,9 +740,6 @@ acpi_attach(device_t dev)
 			      "acpi");
     sc->acpi_dev_t->si_drv1 = sc;
 
-    if ((error = acpi_machdep_init(dev)))
-	goto out;
-
     /*
      * Setup our sysctl tree.
      *
@@ -804,12 +801,17 @@ acpi_attach(device_t dev)
     SYSCTL_ADD_INT(&sc->acpi_sysctl_ctx, SYSCTL_CHILDREN(sc->acpi_sysctl_tree),
 	OID_AUTO, "handle_reboot", CTLFLAG_RW,
 	&sc->acpi_handle_reboot, 0, "Use ACPI Reset Register to reboot");
-#if defined(__amd64__) || defined(__i386__)
+#if defined(__amd64__)
     SYSCTL_ADD_INT(&sc->acpi_sysctl_ctx, SYSCTL_CHILDREN(sc->acpi_sysctl_tree),
 	OID_AUTO, "override_isa_irq_polarity", CTLFLAG_RDTUN,
 	&acpi_override_isa_irq_polarity, 0,
 	"Force active-hi polarity for edge-triggered ISA IRQs");
 #endif
+
+    if ((error = acpi_machdep_init(dev))) {
+	sysctl_ctx_free(&sc->acpi_sysctl_ctx);
+	goto out;
+    }
 
     /* Register ACPI again to pass the correct argument of pm_func. */
     power_pm_register(POWER_PM_TYPE_ACPI, acpi_pm_func, sc,
@@ -1216,8 +1218,6 @@ acpi_read_ivar(device_t dev, device_t child, int index, uintptr_t *result)
 	*(int *)result = ad->ad_domain;
 	break;
     case ISA_IVAR_VENDORID:
-    case ISA_IVAR_SERIAL:
-    case ISA_IVAR_COMPATID:
 	*(int *)result = -1;
 	break;
     case ISA_IVAR_LOGICALID:
@@ -1413,7 +1413,7 @@ int
 acpi_pxm_parse(device_t dev)
 {
 #ifdef NUMA
-#if defined(__i386__) || defined(__amd64__) || defined(__aarch64__)
+#if defined(__amd64__) || defined(__aarch64__)
 	ACPI_HANDLE handle;
 	ACPI_STATUS status;
 	int pxm;
@@ -2000,12 +2000,16 @@ static ACPI_STATUS
 acpi_device_get_prop(device_t bus, device_t dev, const char *propname,
     const ACPI_OBJECT **value)
 {
+	return (acpi_ad_get_prop(device_get_ivars(dev), propname, value));
+}
+
+static ACPI_STATUS
+acpi_ad_get_prop(struct acpi_device *ad, const char *propname,
+    const ACPI_OBJECT **value)
+{
 	const ACPI_OBJECT *pkg, *name, *val;
-	struct acpi_device *ad;
 	ACPI_STATUS status;
 	int i;
-
-	ad = device_get_ivars(dev);
 
 	if (ad == NULL || propname == NULL)
 		return (AE_BAD_PARAMETER);
@@ -2103,10 +2107,22 @@ static ssize_t
 acpi_bus_get_prop(device_t bus, device_t child, const char *propname,
     void *propvalue, size_t size, device_property_type_t type)
 {
+	return (acpi_ad_get_property(device_get_ivars(child), propname,
+	    propvalue, size, type));
+}
+
+/*
+ * Return a _DSD property of the device described by ad, for buses whose
+ * children are ACPI devices but whose ivars are not a struct acpi_device.
+ */
+ssize_t
+acpi_ad_get_property(struct acpi_device *ad, const char *propname,
+    void *propvalue, size_t size, device_property_type_t type)
+{
 	ACPI_STATUS status;
 	const ACPI_OBJECT *obj;
 
-	status = acpi_device_get_prop(bus, child, propname, &obj);
+	status = acpi_ad_get_prop(ad, propname, &obj);
 	if (ACPI_FAILURE(status))
 		return (-1);
 
@@ -2161,7 +2177,7 @@ acpi_bus_get_prop(device_t bus, device_t child, const char *propname,
 
 			h = acpi_GetReference(NULL,
 			    __DECONST(ACPI_OBJECT *, obj));
-			memcpy(propvalue, h, sizeof(ACPI_HANDLE));
+			memcpy(propvalue, &h, sizeof(ACPI_HANDLE));
 		}
 		return (sizeof(ACPI_HANDLE));
 	default:
@@ -2414,7 +2430,7 @@ acpi_pci_alloc_msi(device_t bus, device_t child, int *count)
 static void
 acpi_enable_pcie(void)
 {
-#if defined(__i386__) || defined(__amd64__)
+#if defined(__amd64__)
 	ACPI_TABLE_HEADER *hdr;
 	ACPI_MCFG_ALLOCATION *alloc, *end;
 	ACPI_STATUS status;
@@ -2782,14 +2798,14 @@ acpi_enable_fixed_events(struct acpi_softc *sc)
     if ((AcpiGbl_FADT.Flags & ACPI_FADT_POWER_BUTTON) == 0) {
 	AcpiClearEvent(ACPI_EVENT_POWER_BUTTON);
 	AcpiInstallFixedEventHandler(ACPI_EVENT_POWER_BUTTON,
-	    (ACPI_EVENT_HANDLER)acpi_event_power_button_sleep, sc);
+	    (ACPI_EVENT_HANDLER)acpi_event_power_button_press, sc);
 	if (first_time)
 	    device_printf(sc->acpi_dev, "Power Button (fixed)\n");
     }
     if ((AcpiGbl_FADT.Flags & ACPI_FADT_SLEEP_BUTTON) == 0) {
 	AcpiClearEvent(ACPI_EVENT_SLEEP_BUTTON);
 	AcpiInstallFixedEventHandler(ACPI_EVENT_SLEEP_BUTTON,
-	    (ACPI_EVENT_HANDLER)acpi_event_sleep_button_sleep, sc);
+	    (ACPI_EVENT_HANDLER)acpi_event_sleep_button_press, sc);
 	if (first_time)
 	    device_printf(sc->acpi_dev, "Sleep Button (fixed)\n");
     }
@@ -2815,10 +2831,13 @@ acpi_DeviceIsPresent(device_t dev)
 
 #ifdef ACPI_EARLY_EPYC_WAR
 	/*
-	 * Certain Treadripper boards always returns 0 for FreeBSD because it
-	 * only returns non-zero for the OS string "Windows 2015". Otherwise it
-	 * will return zero. Force them to always be treated as present.
-	 * Beata versions were worse: they always returned 0.
+	 * Certain pre-release Threadripper boards would incorrectly have _STA
+	 * always return 0 for serial ports and I2C controllers, unless _OSI
+	 * accepted "Windows 2015" only.  Beta versions were worse: They always
+	 * returned 0.  Force them to always be treated as present.  This
+	 * workaround is not needed on production boards, and actually breaks
+	 * them by leading to the creation of too many UART nodes, hence the
+	 * ACPI_EARLY_EPYC_WAR bracket.
 	 */
 	if (acpi_MatchHid(h, "AMDI0020") || acpi_MatchHid(h, "AMDI0010"))
 		return (TRUE);
@@ -3378,7 +3397,7 @@ acpi_SetSleepState(struct acpi_softc *sc, int state)
     return (acpi_EnterSleepState(sc, state));
 }
 
-#if defined(__amd64__) || defined(__i386__)
+#if defined(__amd64__)
 static void
 acpi_sleep_force_task(void *context)
 {
@@ -3415,8 +3434,7 @@ acpi_sleep_force(void *arg)
 int
 acpi_ReqSleepState(struct acpi_softc *sc, enum power_stype stype)
 {
-#if defined(__amd64__) || defined(__i386__)
-    struct apm_clone_data *clone;
+#if defined(__amd64__)
     ACPI_STATUS status;
 
     if (stype < POWER_STYPE_AWAKE || stype >= POWER_STYPE_COUNT)
@@ -3448,15 +3466,6 @@ acpi_ReqSleepState(struct acpi_softc *sc, enum power_stype stype)
 	return (ACPI_SUCCESS(status) ? 0 : ENXIO);
     }
 
-    /* Record the pending state and notify all apm devices. */
-    STAILQ_FOREACH(clone, &sc->apm_cdevs, entries) {
-	clone->notify_status = APM_EV_NONE;
-	if ((clone->flags & ACPI_EVF_DEVD) == 0) {
-	    selwakeuppri(&clone->sel_read, PZERO);
-	    KNOTE_LOCKED(&clone->sel_read.si_note, 0);
-	}
-    }
-
     /* If devd(8) is not running, immediately enter the sleep state. */
     if (!devctl_process_running()) {
 	ACPI_UNLOCK(acpi);
@@ -3468,13 +3477,13 @@ acpi_ReqSleepState(struct acpi_softc *sc, enum power_stype stype)
      * Set a timeout to fire if userland doesn't ack the suspend request
      * in time.  This way we still eventually go to sleep if we were
      * overheating or running low on battery, even if userland is hung.
-     * We cancel this timeout once all userland acks are in or the
-     * suspend request is aborted.
+     * We cancel this timeout once userland acks or the suspend request
+     * is aborted.
      */
     callout_reset(&sc->susp_force_to, 10 * hz, acpi_sleep_force, sc);
     ACPI_UNLOCK(acpi);
 
-    /* Now notify devd(8) also. */
+    /* Now notify devd(8). */
     acpi_UserNotify("Suspend", ACPI_ROOT_OBJECT, stype);
 
     return (0);
@@ -3489,16 +3498,13 @@ acpi_ReqSleepState(struct acpi_softc *sc, enum power_stype stype)
  * Acknowledge (or reject) a pending sleep state.  The caller has
  * prepared for suspend and is now ready for it to proceed.  If the
  * error argument is non-zero, it indicates suspend should be cancelled
- * and gives an errno value describing why.  Once all votes are in,
- * we suspend the system.
+ * and gives an errno value describing why.
  */
-int
-acpi_AckSleepState(struct apm_clone_data *clone, int error)
+static int
+acpi_AckSleepState(struct acpi_softc *sc, int error)
 {
-    struct acpi_softc *sc = clone->acpi_sc;
-
-#if defined(__amd64__) || defined(__i386__)
-    int ret, sleeping;
+#if defined(__amd64__)
+    int ret;
 
     /* If no pending sleep type, return an error. */
     ACPI_LOCK(acpi);
@@ -3511,37 +3517,16 @@ acpi_AckSleepState(struct apm_clone_data *clone, int error)
     if (error) {
 	sc->acpi_next_stype = POWER_STYPE_AWAKE;
 	callout_stop(&sc->susp_force_to);
-	device_printf(sc->acpi_dev,
-	    "listener on %s cancelled the pending suspend\n",
-	    devtoname(clone->cdev));
+	device_printf(sc->acpi_dev, "pending suspend cancelled\n");
     	ACPI_UNLOCK(acpi);
 	return (0);
     }
 
-    /*
-     * Mark this device as acking the suspend request.  Then, walk through
-     * all devices, seeing if they agree yet.  We only count devices that
-     * are writable since read-only devices couldn't ack the request.
-     */
-    sleeping = TRUE;
-    clone->notify_status = APM_EV_ACKED;
-    STAILQ_FOREACH(clone, &sc->apm_cdevs, entries) {
-	if ((clone->flags & ACPI_EVF_WRITE) != 0 &&
-	    clone->notify_status != APM_EV_ACKED) {
-	    sleeping = FALSE;
-	    break;
-	}
-    }
-
-    /* If all devices have voted "yes", we will suspend now. */
-    if (sleeping)
-	callout_stop(&sc->susp_force_to);
+    callout_stop(&sc->susp_force_to);
     ACPI_UNLOCK(acpi);
     ret = 0;
-    if (sleeping) {
-	if (ACPI_FAILURE(acpi_EnterSleepState(sc, sc->acpi_next_stype)))
-		ret = ENODEV;
-    }
+    if (ACPI_FAILURE(acpi_EnterSleepState(sc, sc->acpi_next_stype)))
+	    ret = ENODEV;
     return (ret);
 #else
     device_printf(sc->acpi_dev, "ACPI suspend not supported on this platform "
@@ -3669,11 +3654,17 @@ do_sleep(struct acpi_softc *sc, enum acpi_sleep_state *slp_state,
     *slp_state |= ACPI_SS_SLEPT;
 }
 
-#if defined(__i386__) || defined(__amd64__)
+#if defined(__amd64__)
 static void
 do_idle(struct acpi_softc *sc, enum acpi_sleep_state *slp_state,
     register_t rflags)
 {
+
+    if (acpi_susp_bounce) {
+	device_printf(sc->acpi_dev,
+	    "debug.acpi.suspend_bounce set; not suspending-to-idle\n");
+	goto bounce;
+    }
 
     intr_suspend();
 
@@ -3694,6 +3685,8 @@ do_idle(struct acpi_softc *sc, enum acpi_sleep_state *slp_state,
     cpu_idle(0);
 
     intr_resume(false);
+
+bounce:
     intr_restore(rflags);
     *slp_state |= ACPI_SS_SLEPT;
 }
@@ -3839,7 +3832,7 @@ acpi_EnterSleepState(struct acpi_softc *sc, enum power_stype stype)
 	do_sleep(sc, &slp_state, intr, acpi_sstate);
 	break;
     case POWER_STYPE_SUSPEND_TO_IDLE:
-#if defined(__i386__) || defined(__amd64__)
+#if defined(__amd64__)
 	do_idle(sc, &slp_state, intr);
 	break;
 #endif
@@ -3877,7 +3870,7 @@ backout:
 	slp_state &= ~ACPI_SS_SLP_PREP;
     }
     if ((slp_state & ACPI_SS_SLEPT) != 0) {
-#if defined(__i386__) || defined(__amd64__)
+#if defined(__amd64__)
 	/* NB: we are still using ACPI timecounter at this point. */
 	resume_TSC();
 #endif
@@ -3908,8 +3901,11 @@ backout:
 
     EVENTHANDLER_INVOKE(power_resume, stype);
 
-    if (stype == POWER_STYPE_SUSPEND_TO_IDLE)
-	check_post_suspend_to_idle(sc->acpi_dev);
+    if (ACPI_SUCCESS(status) && !acpi_susp_bounce) {
+	if (stype == POWER_STYPE_SUSPEND_TO_IDLE)
+	    check_post_suspend_to_idle(sc->acpi_dev);
+	EVENTHANDLER_INVOKE(power_resume_check, stype);
+    }
 
     /* Allow another sleep request after a while. */
     callout_schedule(&acpi_sleep_timer, hz * ACPI_MINIMUM_AWAKETIME);
@@ -4301,11 +4297,11 @@ acpi_invoke_wake_eventhandler(const enum power_stype *const stype)
 }
 
 UINT32
-acpi_event_power_button_sleep(struct acpi_softc *sc)
+acpi_event_power_button_press(struct acpi_softc *sc)
 {
     ACPI_FUNCTION_TRACE((char *)(uintptr_t)__func__);
 
-#if defined(__amd64__) || defined(__i386__)
+#if defined(__amd64__)
     if (acpi_button_resume_replay(sc, "power"))
 	return_VALUE (ACPI_INTERRUPT_HANDLED);
     if (ACPI_FAILURE(AcpiOsExecute(OSL_NOTIFY_HANDLER,
@@ -4332,7 +4328,7 @@ acpi_event_power_button_wake(struct acpi_softc *sc)
 }
 
 UINT32
-acpi_event_sleep_button_sleep(struct acpi_softc *sc)
+acpi_event_sleep_button_press(struct acpi_softc *sc)
 {
     ACPI_FUNCTION_TRACE((char *)(uintptr_t)__func__);
 
@@ -4601,7 +4597,7 @@ acpiioctl(struct cdev *dev, u_long cmd, caddr_t addr, int flag, struct thread *t
 	break;
     case ACPIIO_ACKSLPSTATE:
 	error = *(int *)addr;
-	error = acpi_AckSleepState(sc->acpi_clone, error);
+	error = acpi_AckSleepState(sc, error);
 	break;
     case ACPIIO_SETSLPSTATE:	/* DEPRECATED */
 	sstate = *(int *)addr;

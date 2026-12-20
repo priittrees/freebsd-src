@@ -48,8 +48,7 @@ function cleanup
 	restore_tunable L2ARC_DWPD_LIMIT
 	restore_tunable L2ARC_EXT_HEADROOM_PCT
 	restore_tunable L2ARC_REBUILD_BLOCKS_MIN_L2SIZE
-	restore_tunable ARC_MIN
-	restore_tunable ARC_MAX
+	restore_arc_limits
 }
 log_onexit cleanup
 
@@ -59,8 +58,7 @@ save_tunable L2ARC_NOPREFETCH
 save_tunable L2ARC_DWPD_LIMIT
 save_tunable L2ARC_EXT_HEADROOM_PCT
 save_tunable L2ARC_REBUILD_BLOCKS_MIN_L2SIZE
-save_tunable ARC_MIN
-save_tunable ARC_MAX
+save_arc_limits
 
 # Test parameters
 typeset cache_sz=900
@@ -72,8 +70,7 @@ log_must set_tunable32 L2ARC_DWPD_LIMIT 10000
 log_must set_tunable32 L2ARC_REBUILD_BLOCKS_MIN_L2SIZE 0
 
 # Configure arc_max = 400MB so L2ARC (900MB) >= arc_c_max * 2 threshold
-log_must set_tunable64 ARC_MAX $((400 * 1024 * 1024))
-log_must set_tunable64 ARC_MIN $((200 * 1024 * 1024))
+log_must set_arc_limits $((200 * 1024 * 1024)) $((400 * 1024 * 1024))
 log_must set_tunable32 L2ARC_NOPREFETCH 0
 log_must set_tunable32 L2ARC_WRITE_MAX $((200 * 1024 * 1024))
 log_must set_tunable64 L2ARC_EXT_HEADROOM_PCT 0
@@ -118,12 +115,23 @@ if [[ $writes_before -eq 0 ]]; then
 	log_fail "No L2ARC writes before export - DWPD may be too restrictive"
 fi
 
-# Export and import pool
-log_must zpool export $TESTPOOL
-log_must zpool import -d $VDIR $TESTPOOL
-
-# Wait for rebuild to complete
-log_must sleep 5
+#
+# Export and import pool, and wait for the L2ARC rebuild.  The rebuild
+# gives up if the system is low on memory (l2_rebuild_lowmem), as it
+# can be on FreeBSD right after the fills above.  Give the memory time
+# to recover and import again.
+#
+typeset -i tries=0
+while true; do
+	lowmem=$(kstat arcstats.l2_rebuild_lowmem)
+	log_must zpool export $TESTPOOL
+	log_must zpool import -d $VDIR $TESTPOOL
+	log_must sleep 5
+	[[ $(kstat arcstats.l2_rebuild_lowmem) -eq $lowmem ]] && break
+	(( ++tries < 5 )) || break
+	log_note "L2ARC rebuild stopped for low memory, importing again"
+	log_must sleep 5
+done
 
 # Verify L2ARC is populated after import
 typeset l2_size_after=$(kstat arcstats.l2_size)

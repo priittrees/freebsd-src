@@ -25,6 +25,7 @@ SRCS=	\
 	block_if.c		\
 	bootrom.c		\
 	config.c		\
+	config_schema.c		\
 	console.c		\
 	crc16.c			\
 	ctl_nvme_all.c		\
@@ -135,5 +136,8 @@ CFLAGS+= -DBHYVE_SNAPSHOT
 NO_WTHREAD_SAFETY=
 
 NO_WCAST_ALIGN=
+
+HAS_TESTS=
+SUBDIR.${MK_TESTS}+=	tests
 
 .include <bsd.prog.mk>

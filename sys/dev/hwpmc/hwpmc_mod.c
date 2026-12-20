@@ -248,6 +248,8 @@ static void	pmc_post_callchain_callback(void);
 static void	pmc_process_allproc(struct pmc *pm);
 static void	pmc_process_csw_in(struct thread *td);
 static void	pmc_process_csw_out(struct thread *td);
+static void	pmc_process_csw_start_all(int cpu);
+static void	pmc_process_csw_stop_all(int cpu);
 static void	pmc_process_exec(struct thread *td,
     struct pmckern_procexec *pk);
 static void	pmc_process_exit(void *arg, struct proc *p);
@@ -821,12 +823,7 @@ pmc_force_context_switch(void)
 uint64_t
 pmc_rdtsc(void)
 {
-#if defined(__i386__)
-	/* Unfortunately get_cyclecount on i386 uses cpu_ticks. */
-	return (rdtsc());
-#else
 	return (get_cyclecount());
-#endif
 }
 
 /*
@@ -1425,6 +1422,35 @@ pmc_process_exec(struct thread *td, struct pmckern_procexec *pk)
 }
 
 /*
+ * Execute optional context-switch batch operations for all classes.
+ */
+static void
+pmc_process_csw_start_all(int cpu)
+{
+	struct pmc_classdep *pcd;
+	u_int class;
+
+	for (class = 0; class < md->pmd_nclass; class++) {
+		pcd = &md->pmd_classdep[class];
+		if (pcd->pcd_start_all != NULL)
+			(void)pcd->pcd_start_all(cpu);
+	}
+}
+
+static void
+pmc_process_csw_stop_all(int cpu)
+{
+	struct pmc_classdep *pcd;
+	u_int class;
+
+	for (class = 0; class < md->pmd_nclass; class++) {
+		pcd = &md->pmd_classdep[class];
+		if (pcd->pcd_stop_all != NULL)
+			(void)pcd->pcd_stop_all(cpu);
+	}
+}
+
+/*
  * Thread context switch IN.
  */
 static void
@@ -1579,6 +1605,9 @@ pmc_process_csw_in(struct thread *td)
 	 */
 	(void)(*md->pmd_switch_in)(pc, pp);
 
+	/* Commit all class PMC start updates at one boundary. */
+	pmc_process_csw_start_all(cpu);
+
 	critical_exit();
 }
 
@@ -1699,6 +1728,9 @@ pmc_process_csw_out(struct thread *td)
 	    ("[pmc,%d weird CPU id %d", __LINE__, cpu));
 
 	pc = pmc_pcpu[cpu];
+
+	/* Close shared class gates before any PMC stop or read. */
+	pmc_process_csw_stop_all(cpu);
 
 	/*
 	 * When a PMC gets unlinked from a target PMC, it will
@@ -2698,8 +2730,8 @@ pmc_allocate_pmc_descriptor(void)
 
 	pmc = malloc(sizeof(struct pmc), M_PMC, M_WAITOK | M_ZERO);
 	pmc->pm_runcount = counter_u64_alloc(M_WAITOK);
-	pmc->pm_pcpu_state = malloc(sizeof(struct pmc_pcpu_state) * mp_ncpus,
-	    M_PMC, M_WAITOK | M_ZERO);
+	pmc->pm_pcpu_state = malloc(pmc_cpu_max() *
+	    sizeof(struct pmc_pcpu_state), M_PMC, M_WAITOK | M_ZERO);
 	PMCDBG1(PMC,ALL,1, "allocate-pmc -> pmc=%p", pmc);
 
 	return (pmc);
@@ -2947,7 +2979,35 @@ pmc_register_owner(struct proc *p, struct pmc *pmc)
 int
 pmc_getrowdisp(int ri)
 {
+	sx_assert(&pmc_sx, SX_XLOCKED);
 	return (pmc_pmcdisp[ri]);
+}
+
+/*
+ * Add or remove one mark on row 'ri' for a PMC of the given mode.
+ * For drivers whose PMCs also use another row, such as AMD merge
+ * events. The caller must hold pmc_sx exclusively.
+ */
+void
+pmc_markrowdisp(int ri, enum pmc_mode mode)
+{
+	sx_assert(&pmc_sx, SX_XLOCKED);
+
+	if (PMC_IS_SYSTEM_MODE(mode))
+		PMC_MARK_ROW_STANDALONE(ri);
+	else
+		PMC_MARK_ROW_THREAD(ri);
+}
+
+void
+pmc_unmarkrowdisp(int ri, enum pmc_mode mode)
+{
+	sx_assert(&pmc_sx, SX_XLOCKED);
+
+	if (PMC_IS_SYSTEM_MODE(mode))
+		PMC_UNMARK_ROW_STANDALONE(ri);
+	else
+		PMC_UNMARK_ROW_THREAD(ri);
 }
 
 /*
@@ -4330,6 +4390,12 @@ pmc_syscall_handler(struct thread *td, void *syscall_args)
 			break;
 
 		error = copyout(&pa, arg, sizeof(pa));
+		/*
+		 * The caller never learns the ID of an unpublished PMC; do
+		 * not leave it (and the row it holds) behind.
+		 */
+		if (error != 0)
+			(void)pmc_do_op_pmcrelease(pa.pm_pmcid);
 	}
 	break;
 
@@ -4428,7 +4494,7 @@ pmc_syscall_handler(struct thread *td, void *syscall_args)
 			break;
 		}
 
-		if ((error = (*pcd->pcd_get_msr)(adjri, &gm.pm_msr)) < 0)
+		if ((error = (*pcd->pcd_get_msr)(adjri, &gm.pm_msr)) != 0)
 			break;
 
 		if ((error = copyout(&gm, arg, sizeof(gm))) < 0)
@@ -5230,6 +5296,9 @@ pmc_process_exit(void *arg __unused, struct proc *p)
 
 	PMCDBG2(PRC,EXT,2, "process-exit proc=%p pmc-process=%p", p, pp);
 
+	/* Run the context-switch-out steps for process exit. */
+	pmc_process_csw_stop_all(cpu);
+
 	/*
 	 * The exiting process could be the target of some PMCs which will be
 	 * running on currently executing CPU.
@@ -5895,12 +5964,14 @@ pmc_cleanup(void)
 
 	PMCDBG0(MOD,INI,0, "cleanup");
 
+	/* The caller holds pmc_sx from the owner check through unhooking. */
+	sx_assert(&pmc_sx, SX_XLOCKED);
+
 	/* switch off sampling */
 	CPU_FOREACH(cpu)
 		DPCPU_ID_SET(cpu, pmc_sampled, 0);
 	pmc_intr = NULL;
 
-	sx_xlock(&pmc_sx);
 	if (pmc_hook == NULL) {	/* being unloaded already */
 		sx_xunlock(&pmc_sx);
 		return;
@@ -6056,6 +6127,33 @@ pmc_cleanup(void)
 }
 
 /*
+ * Do not unhook sampling while owners can still hold queued samples.
+ * MOD_UNLOAD runs under kld_sx.  A blocking acquisition of pmc_sx would
+ * invert the sampling path's pmc_sx -> kld_sx order, so refuse on lock
+ * contention.  Keep the successful try-lock through cleanup to exclude
+ * new owners between checking the hash and disabling the hooks.
+ */
+static int
+pmc_unload(void)
+{
+	struct pmc_ownerhash *ph;
+
+	if (!sx_try_xlock(&pmc_sx))
+		return (EXTERROR(EBUSY, "PMC state lock is busy"));
+	if (pmc_ownerhash != NULL) {
+		for (ph = pmc_ownerhash;
+		     ph <= &pmc_ownerhash[pmc_ownerhashmask]; ph++) {
+			if (!LIST_EMPTY(ph)) {
+				sx_xunlock(&pmc_sx);
+				return (EXTERROR(EBUSY, "PMC owners still exist"));
+			}
+		}
+	}
+	pmc_cleanup();
+	return (0);
+}
+
+/*
  * The function called at load/unload.
  */
 static int
@@ -6075,7 +6173,13 @@ load(struct module *module __unused, int cmd, void *arg __unused)
 		    pmc_cpu_max());
 		break;
 	case MOD_UNLOAD:
+		error = pmc_unload();
+		if (error == 0)
+			PMCDBG0(MOD,INI,1, "unloaded");
+		break;
 	case MOD_SHUTDOWN:
+		/* Shutdown cannot be vetoed by PMC owners. */
+		sx_xlock(&pmc_sx);
 		pmc_cleanup();
 		PMCDBG0(MOD,INI,1, "unloaded");
 		break;

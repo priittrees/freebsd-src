@@ -44,6 +44,8 @@ extern	u_int	amd_feature2;
 extern	u_int	amd_rascap;
 extern	u_int	amd_pminfo;
 extern	u_int	amd_extended_feature_extensions;
+extern	u_int	amd_extended_feature2;
+extern	u_int	amd_extended_feature2_ecx;
 extern	u_int	via_feature_rng;
 extern	u_int	via_feature_xcrypt;
 extern	u_int	cpu_clflush_line_size;
@@ -51,6 +53,7 @@ extern	u_int	cpu_stdext_feature;
 extern	u_int	cpu_stdext_feature2;
 extern	u_int	cpu_stdext_feature3;
 extern	u_int	cpu_stdext_feature4;
+extern	u_int	cpu_stdext_feature5;
 extern	uint64_t cpu_ia32_arch_caps;
 extern	u_int	cpu_high;
 extern	u_int	cpu_id;
@@ -155,6 +158,8 @@ void	nmi_call_kdb_smp(u_int type, struct trapframe *frame);
 void	nmi_register_handler(int (*handler)(struct trapframe *));
 void	nmi_remove_handler(int (*handler)(struct trapframe *));
 void	nmi_handle_intr(struct trapframe *frame);
+void	x86_ibs_ctl_write_begin(void);
+void	x86_ibs_ctl_write_end(void);
 void	pagecopy(void *from, void *to);
 void	printcpuinfo(void);
 int	pti_get_default(void);
@@ -185,10 +190,6 @@ uint64_t rdtsc_ordered(void);
 
 int x86_msr_op(u_int msr, u_int op, uint64_t arg1, uint64_t *res);
 
-#if defined(__i386__) && defined(INVARIANTS)
-void	trap_check_kstack(void);
-#else
 #define	trap_check_kstack()
-#endif
 
 #endif

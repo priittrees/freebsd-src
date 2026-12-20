@@ -375,7 +375,13 @@ static uint32_t splice_index = 0;
 
 static void so_splice_timeout(void *arg, int pending);
 static void so_splice_xfer(struct so_splice *s);
-static int so_unsplice(struct socket *so, bool timeout);
+enum so_unsplice_reason {
+	SO_UNSPLICE_SETSOCKOPT,
+	SO_UNSPLICE_TIMEOUT,
+	SO_UNSPLICE_EXCEPTION,
+};
+static int so_unsplice(struct socket *so, struct so_splice *sp,
+    enum so_unsplice_reason why);
 
 static void
 splice_work_thread(void *ctx)
@@ -695,7 +701,7 @@ closing:
 			sp->state = SPLICE_EXCEPTION;
 			soref(so_src);
 			mtx_unlock(&sp->mtx);
-			(void)so_unsplice(so_src, false);
+			(void)so_unsplice(so_src, sp, SO_UNSPLICE_EXCEPTION);
 			sorele(so_src);
 		} else {
 			/*
@@ -988,13 +994,6 @@ socreate(int dom, struct socket **aso, int type, int proto,
 	struct protosw *prp;
 	struct socket *so;
 	int error;
-
-#ifdef COMPAT_FREEBSD15
-	/* divert(4) historically abuses PF_INET.  Use PF_DIVERT instead. */
-	if (__predict_false(dom == PF_INET && type == SOCK_RAW &&
-	    proto == __IPPROTO_DIVERT))
-		dom = PF_DIVERT;
-#endif
 
 	prp = pffindproto(dom, type, proto);
 	if (prp == NULL) {
@@ -1464,8 +1463,13 @@ solisten_proto_check(struct socket *so)
 {
 	SOCK_LOCK_ASSERT(so);
 
+	/*
+	 * Even a disconnected socket may not be recycled as a listening socket.
+	 * TCP may mark the socket as disconnected but still expect it to remain
+	 * stable for some time.
+	 */
 	if ((so->so_state & (SS_ISCONNECTED | SS_ISCONNECTING |
-	    SS_ISDISCONNECTING)) != 0)
+	    SS_ISDISCONNECTING | SS_ISDISCONNECTED)) != 0)
 		return (EINVAL);
 
 	/*
@@ -1526,7 +1530,7 @@ solisten_proto(struct socket *so, int backlog)
 
 	SOCK_LOCK_ASSERT(so);
 	KASSERT((so->so_state & (SS_ISCONNECTED | SS_ISCONNECTING |
-	    SS_ISDISCONNECTING)) == 0,
+	    SS_ISDISCONNECTING | SS_ISDISCONNECTED)) == 0,
 	    ("%s: bad socket state %p", __func__, so));
 
 	if (SOLISTENING(so))
@@ -1698,7 +1702,7 @@ so_splice_timeout(void *arg, int pending __unused)
 	struct so_splice *sp;
 
 	sp = arg;
-	(void)so_unsplice(sp->src, true);
+	(void)so_unsplice(sp->src, sp, SO_UNSPLICE_TIMEOUT);
 }
 
 /*
@@ -1771,7 +1775,7 @@ so_splice(struct socket *so, struct socket *so2, struct splice *splice)
 		sp->dst = NULL;
 		sp->state = SPLICE_EXCEPTION;
 		mtx_unlock(&sp->mtx);
-		so_unsplice(so, false);
+		(void)so_unsplice(so, sp, SO_UNSPLICE_EXCEPTION);
 		return (error);
 	}
 	SOCK_SENDBUF_LOCK(so2);
@@ -1782,7 +1786,7 @@ so_splice(struct socket *so, struct socket *so2, struct splice *splice)
 		sp->dst = NULL;
 		sp->state = SPLICE_EXCEPTION;
 		mtx_unlock(&sp->mtx);
-		so_unsplice(so, false);
+		(void)so_unsplice(so, sp, SO_UNSPLICE_EXCEPTION);
 		return (EINVAL);
 	}
 	so2->so_snd.sb_flags |= SB_SPLICED;
@@ -1808,10 +1812,11 @@ so_splice(struct socket *so, struct socket *so2, struct splice *splice)
 }
 
 static int
-so_unsplice(struct socket *so, bool timeout)
+so_unsplice(struct socket *so, struct so_splice *sp,
+    enum so_unsplice_reason why)
 {
 	struct socket *so2;
-	struct so_splice *sp;
+	int error;
 	bool drain;
 
 	/*
@@ -1830,18 +1835,47 @@ so_unsplice(struct socket *so, bool timeout)
 		SOCK_UNLOCK(so);
 		return (ENOTCONN);
 	}
-	sp = so->so_splice;
+	if (sp == NULL) {
+		sp = so->so_splice;
+	} else if (sp != so->so_splice) {
+		SOCK_RECVBUF_UNLOCK(so);
+		SOCK_UNLOCK(so);
+		return (EINVAL);
+	}
+	error = 0;
 	mtx_lock(&sp->mtx);
-	if (sp->state == SPLICE_INIT) {
+	switch (sp->state) {
+	case SPLICE_INIT:
 		/*
 		 * A splice is in the middle of being set up.
 		 */
-		mtx_unlock(&sp->mtx);
-		SOCK_RECVBUF_UNLOCK(so);
-		SOCK_UNLOCK(so);
-		return (ENOTCONN);
+		error = ENOTCONN;
+		break;
+	case SPLICE_EXCEPTION:
+		/*
+		 * Make sure that unsplicing is serialized.
+		 */
+		if (why != SO_UNSPLICE_EXCEPTION) {
+			error = ENOTCONN;
+			break;
+		}
+		/* FALLTHROUGH */
+	case SPLICE_IDLE:
+		sp->state = SPLICE_CLOSED;
+		break;
+	case SPLICE_QUEUED:
+	case SPLICE_RUNNING:
+		sp->state = SPLICE_CLOSING;
+		break;
+	default:
+		__assert_unreachable();
 	}
 	mtx_unlock(&sp->mtx);
+	if (error != 0) {
+		SOCK_RECVBUF_UNLOCK(so);
+		SOCK_UNLOCK(so);
+		return (error);
+	}
 	so->so_rcv.sb_flags &= ~SB_SPLICED;
 	so->so_splice = NULL;
 	SOCK_RECVBUF_UNLOCK(so);
@@ -1868,22 +1902,11 @@ so_unsplice(struct socket *so, bool timeout)
 	 * finish before proceeding.
 	 */
 	mtx_lock(&sp->mtx);
-	switch (sp->state) {
-	case SPLICE_QUEUED:
-	case SPLICE_RUNNING:
-		sp->state = SPLICE_CLOSING;
-		while (sp->state == SPLICE_CLOSING)
-			msleep(sp, &sp->mtx, PSOCK, "unsplice", 0);
-		break;
-	case SPLICE_INIT:
-	case SPLICE_IDLE:
-	case SPLICE_EXCEPTION:
-		sp->state = SPLICE_CLOSED;
-		break;
-	default:
-		__assert_unreachable();
-	}
-	if (!timeout) {
+	while (sp->state == SPLICE_CLOSING)
+		msleep(sp, &sp->mtx, PSOCK, "unsplice", 0);
+	KASSERT(sp->state == SPLICE_CLOSED,
+	    ("%s: splice %p state %d", __func__, sp, sp->state));
+	if (why != SO_UNSPLICE_TIMEOUT) {
 		drain = taskqueue_cancel_timeout(taskqueue_thread, &sp->timeout,
 		    NULL) != 0;
 	} else {
@@ -2217,6 +2240,11 @@ sosend_dgram(struct socket *so, struct sockaddr *addr, struct uio *uio,
 	KASSERT(so->so_proto->pr_flags & PR_ATOMIC,
 	    ("sosend_dgram: !PR_ATOMIC"));
 
+	if (__predict_false(flags & MSG_OOB)) {
+		error = EOPNOTSUPP;
+		goto out;
+	}
+
 	if (uio != NULL)
 		resid = uio->uio_resid;
 	else
@@ -2275,13 +2303,7 @@ sosend_dgram(struct socket *so, struct sockaddr *addr, struct uio *uio,
 		}
 	}
 
-	/*
-	 * Do we need MSG_OOB support in SOCK_DGRAM?  Signs here may be a
-	 * problem and need fixing.
-	 */
 	space = sbspace(&so->so_snd);
-	if (flags & MSG_OOB)
-		space += 1024;
 	space -= clen;
 	SOCKBUF_UNLOCK(&so->so_snd);
 	if (resid > space) {
@@ -2326,7 +2348,7 @@ sosend_dgram(struct socket *so, struct sockaddr *addr, struct uio *uio,
 	 * rethink this.
 	 */
 	VNET_SO_ASSERT(so);
-	error = so->so_proto->pr_send(so, (flags & MSG_OOB) ? PRUS_OOB :
+	error = so->so_proto->pr_send(so,
 	/*
 	 * If the user set MSG_EOF, the protocol understands this flag and
 	 * nothing left to send then use PRU_SEND_EOF instead of PRU_SEND.
@@ -2427,7 +2449,7 @@ sosend_generic_locked(struct socket *so, struct sockaddr *addr, struct uio *uio,
 		if (control != NULL) {
 			struct cmsghdr *cm = mtod(control, struct cmsghdr *);
 
-			if (clen >= sizeof(*cm) &&
+			if (clen >= CMSG_LEN(sizeof(tls_rtype)) &&
 			    cm->cmsg_type == TLS_SET_RECORD_TYPE) {
 				tls_rtype = *((uint8_t *)CMSG_DATA(cm));
 				clen = 0;
@@ -2643,20 +2665,17 @@ sosend_generic(struct socket *so, struct sockaddr *addr, struct uio *uio,
 /*
  * Send to a socket from a kernel thread.
  *
- * XXXGL: in almost all cases uio is NULL and the mbuf is supplied.
- * Exception is nfs/bootp_subr.c.  It is arguable that the VNET context needs
- * to be set at all.  This function should just boil down to a static inline
- * calling the protocol method.
+ * It is arguable that the VNET context needs to be set at all.  This function
+ * should just boil down to a static inline calling the protocol method.
  */
 int
-sosend(struct socket *so, struct sockaddr *addr, struct uio *uio,
-    struct mbuf *top, struct mbuf *control, int flags, struct thread *td)
+sosend(struct socket *so, struct sockaddr *addr, struct mbuf *m,
+    struct mbuf *control, int flags, struct thread *td)
 {
 	int error;
 
 	CURVNET_SET(so->so_vnet);
-	error = so->so_proto->pr_sosend(so, addr, uio,
-	    top, control, flags, td);
+	error = so->so_proto->pr_sosend(so, addr, NULL, m, control, flags, td);
 	CURVNET_RESTORE();
 	return (error);
 }
@@ -2787,7 +2806,8 @@ sockbuf_pushsync(struct sockbuf *sb, struct mbuf *nextrecord)
  * sleeping with a mutex held, we release the socket buffer mutex during the
  * user space copy.  Although the sockbuf is locked, new data may still be
  * appended, and thus we must maintain consistency of the sockbuf during that
- * time.
+ * time.  The consumed data mbufs are also freed with the mutex released, since
+ * freeing their external storage might be expensive.
  *
  * The caller may receive the data as a single mbuf chain by supplying an
  * mbuf **mp for use in returning the chain.  The uio is then used only for
@@ -2797,7 +2817,7 @@ static int
 soreceive_generic_locked(struct socket *so, struct sockaddr **psa,
     struct uio *uio, struct mbuf **mp, struct mbuf **controlp, int *flagsp)
 {
-	struct mbuf *m;
+	struct mbuf *m, *mfree;
 	int flags, error, offset;
 	ssize_t len;
 	struct protosw *pr = so->so_proto;
@@ -2809,10 +2829,13 @@ soreceive_generic_locked(struct socket *so, struct sockaddr **psa,
 	SOCK_IO_RECV_ASSERT_LOCKED(so);
 
 	error = 0;
+	mfree = NULL;
 	if (flagsp != NULL) {
 		report_real_len = *flagsp & MSG_TRUNC;
 		*flagsp &= ~MSG_TRUNC;
 		flags = *flagsp &~ MSG_EOR;
+		if ((flags & MSG_PEEK) != 0)
+			flags &= ~MSG_WAITALL;
 	} else
 		flags = 0;
 
@@ -3077,6 +3100,10 @@ dontblock:
 			SBLASTRECORDCHK(&so->so_rcv);
 			SBLASTMBUFCHK(&so->so_rcv);
 			SOCKBUF_UNLOCK(&so->so_rcv);
+			if (mfree != NULL) {
+				m_freem(mfree);
+				mfree = NULL;
+			}
 			if ((m->m_flags & M_EXTPG) != 0)
 				error = m_unmapped_uiomove(m, moff, uio,
 				    (int)len);
@@ -3118,7 +3145,9 @@ dontblock:
 					so->so_rcv.sb_mb = m = m->m_next;
 					*mp = NULL;
 				} else {
-					so->so_rcv.sb_mb = m_free(m);
+					so->so_rcv.sb_mb = m->m_next;
+					m->m_next = mfree;
+					mfree = m;
 					m = so->so_rcv.sb_mb;
 				}
 				sockbuf_pushsync(&so->so_rcv, nextrecord);
@@ -3266,6 +3295,7 @@ dontblock:
 	if (flagsp != NULL)
 		*flagsp |= flags;
 release:
+	m_freem(mfree);
 	return (error);
 }
 
@@ -3306,7 +3336,7 @@ soreceive_stream_locked(struct socket *so, struct sockbuf *sb,
     struct mbuf **controlp, int flags)
 {
 	int len = 0, error = 0, oresid;
-	struct mbuf *m, *n = NULL;
+	struct mbuf *m, *n = NULL, *mfree = NULL;
 
 	SOCK_IO_RECV_ASSERT_LOCKED(so);
 
@@ -3432,6 +3462,10 @@ deliver:
 	} else {
 		/* NB: Must unlock socket buffer as uiomove may sleep. */
 		SOCKBUF_UNLOCK(sb);
+		if (mfree != NULL) {
+			m_freem(mfree);
+			mfree = NULL;
+		}
 		error = m_mbuftouio(uio, sb->sb_mb, len);
 		SOCKBUF_LOCK(sb);
 		if (error)
@@ -3442,17 +3476,22 @@ deliver:
 
 	/*
 	 * Remove the delivered data from the socket buffer unless we
-	 * were only peeking.
+	 * were only peeking.  The removed mbufs are freed after the
+	 * sockbuf mutex is dropped.
 	 */
 	if (!(flags & MSG_PEEK)) {
-		if (len > 0)
-			sbdrop_locked(sb, len);
+		if (len > 0) {
+			MPASS(mfree == NULL);
+			mfree = sbcut_locked(sb, len);
+		}
 
 		/* Notify protocol that we drained some data. */
 		if ((so->so_proto->pr_flags & PR_WANTRCVD) &&
 		    (((flags & MSG_WAITALL) && uio->uio_resid > 0) ||
 		     !(flags & MSG_SOCALLBCK))) {
 			SOCKBUF_UNLOCK(sb);
+			m_freem(mfree);
+			mfree = NULL;
 			VNET_SO_ASSERT(so);
 			so->so_proto->pr_rcvd(so, flags);
 			SOCKBUF_LOCK(sb);
@@ -3460,15 +3499,17 @@ deliver:
 	}
 
 	/*
-	 * For MSG_WAITALL we may have to loop again and wait for
-	 * more data to come in.
+	 * For MSG_WAITALL (and not peek) we may have to loop again
+	 * and wait for more data to come in.
 	 */
-	if ((flags & MSG_WAITALL) && uio->uio_resid > 0)
+	if ((flags & (MSG_WAITALL | MSG_PEEK)) == MSG_WAITALL &&
+	    uio->uio_resid > 0)
 		goto restart;
 out:
 	SBLASTRECORDCHK(sb);
 	SBLASTMBUFCHK(sb);
 	SOCKBUF_UNLOCK(sb);
+	m_freem(mfree);
 	return (error);
 }
 
@@ -4100,7 +4141,8 @@ stdopt:
 				error = so_splice(so, so2, &splice);
 				fdrop(fp, sopt->sopt_td);
 			} else {
-				error = so_unsplice(so, false);
+				error = so_unsplice(so, NULL,
+				    SO_UNSPLICE_SETSOCKOPT);
 			}
 			break;
 		}
@@ -4465,40 +4507,6 @@ soopt_mcopyin(struct sockopt *sopt, struct mbuf *m)
 	}
 	if (m != NULL) /* should be allocated enoughly at ip6_sooptmcopyin() */
 		panic("ip6_sooptmcopyin");
-	return (0);
-}
-
-int
-soopt_mcopyout(struct sockopt *sopt, struct mbuf *m)
-{
-	struct mbuf *m0 = m;
-	size_t valsize = 0;
-
-	if (sopt->sopt_val == NULL)
-		return (0);
-	while (m != NULL && sopt->sopt_valsize >= m->m_len) {
-		if (sopt->sopt_td != NULL) {
-			int error;
-
-			error = copyout(mtod(m, char *), sopt->sopt_val,
-			    m->m_len);
-			if (error != 0) {
-				m_freem(m0);
-				return(error);
-			}
-		} else
-			memcpy(sopt->sopt_val, mtod(m, char *), m->m_len);
-		sopt->sopt_valsize -= m->m_len;
-		sopt->sopt_val = (char *)sopt->sopt_val + m->m_len;
-		valsize += m->m_len;
-		m = m->m_next;
-	}
-	if (m != NULL) {
-		/* enough soopt buffer should be given from user-land */
-		m_freem(m0);
-		return(EINVAL);
-	}
-	sopt->sopt_valsize = valsize;
 	return (0);
 }
 

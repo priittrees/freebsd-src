@@ -485,6 +485,60 @@ xhci_reset_controller(struct xhci_softc *sc)
 	return (0);
 }
 
+static bool
+xhci_parse_protocol(struct xhci_softc *sc, uint32_t eecp, uint32_t eec)
+{
+	enum usb_revision rev;
+	uint32_t val;
+	uint16_t psiv;
+	uint8_t minor;
+	uint8_t psic;
+	uint8_t i;
+
+	minor = XHCI_XECP_MINOR(eec);
+	psic = XHCI_XECP_PSIC_GET(XREAD4(sc, capa, eecp + 0x08));
+	psiv = XHCI_PSIV_BIT(XHCI_PS_SPEED_SS);
+	rev = USB_REV_3_0;
+
+	if (psic == 0) {
+		/*
+		 * The port revision only tells which speeds the port may
+		 * have, so be careful about what we claim for the bus.
+		 */
+		if (minor >= 0x10) {
+			psiv |= XHCI_PSIV_BIT(XHCI_PS_SPEED_SS_PLUS_GEN2);
+			rev = USB_REV_3_1;
+		}
+		if (minor >= 0x20) {
+			psiv |= XHCI_PSIV_BIT(XHCI_PS_SPEED_SS_PLUS_GEN1_x2) |
+			    XHCI_PSIV_BIT(XHCI_PS_SPEED_SS_PLUS_GEN2_x2);
+		}
+	}
+
+	for (i = 0; i != psic; i++) {
+		val = XREAD4(sc, capa, eecp + 0x10 + i * 4);
+		val &= ~(XHCI_XECP_PSI_RSVD | XHCI_XECP_PSI_LP);
+		switch (val) {
+		case 0x00050134:	/* 4: 5  Gbps Gen1x1 */
+			break;
+		case 0x000a0135:	/* 5: 10 Gbps Gen2x1 */
+		case 0x000a0136:	/* 6: 10 Gbps Gen1x2 (5G/lane x 2) */
+			rev = MAX(rev, USB_REV_3_1);
+			break;
+		case 0x00140137:	/* 7: 20 Gbps Gen2x2 (10G/lane x 2) */
+			rev = USB_REV_3_2;
+			break;
+		default:
+			return (false);
+		}
+		psiv |= XHCI_PSIV_BIT(XHCI_XECP_PSIV_GET(val));
+	}
+
+	sc->sc_ss_psiv |= psiv;
+	sc->sc_bus.usbrev = MAX(sc->sc_bus.usbrev, rev);
+	return (true);
+}
+
 usb_error_t
 xhci_init(struct xhci_softc *sc, device_t self, uint8_t dma32)
 {
@@ -497,6 +551,7 @@ xhci_init(struct xhci_softc *sc, device_t self, uint8_t dma32)
 
 	/* set the bus revision */
 	sc->sc_bus.usbrev = USB_REV_3_0;
+	sc->sc_ss_psiv = XHCI_PSIV_BIT(XHCI_PS_SPEED_SS);
 
 	/* set up the bus struct */
 	sc->sc_bus.methods = &xhci_bus_methods;
@@ -519,7 +574,14 @@ xhci_init(struct xhci_softc *sc, device_t self, uint8_t dma32)
 	DPRINTF("RUNTIMEOFFSET=0x%x\n", sc->sc_runt_off);
 	DPRINTF("DOOROFFSET=0x%x\n", sc->sc_door_off);
 
-	DPRINTF("xHCI version = 0x%04x\n", XREAD2(sc, capa, XHCI_HCIVERSION));
+	/*
+	 * Use XREAD4(XHCI_CAPLENGTH) instead of XREAD2(XHCI_HCIVERSION),
+	 * some controllers want 32bits aligned accesses even when only
+	 * accessing 16bits.
+	 */
+	sc->sc_hcversion = XREAD4(sc, capa, XHCI_CAPLENGTH) >> 16;
+
+	DPRINTF("xHCI version = 0x%04x\n", sc->sc_hcversion);
 
 	if (!(XREAD4(sc, oper, XHCI_PAGESIZE) & XHCI_PAGESIZE_4K)) {
 		device_printf(sc->sc_bus.parent, "Controller does "
@@ -642,6 +704,7 @@ xhci_get_xecp(struct xhci_softc *sc)
 	uint32_t eec;
 	uint32_t eecp;
 	bool first = true;
+	bool default_psi = true;
 
 	hccp1 = XREAD4(sc, capa, XHCI_HCCPARAMS1);
 
@@ -657,7 +720,8 @@ xhci_get_xecp(struct xhci_softc *sc)
 	 * documented in Table 7.2 of eXtensible Host Controller Interface for
 	 * Universal Serial Bus (xHCI) Rev 1.2b 2023.
 	 */
-	device_printf(sc->sc_bus.parent, "xECP capabilities <");
+	device_printf(sc->sc_bus.parent, "xHCI %u.%u, xECP capabilities <",
+	    sc->sc_hcversion >> 8, (sc->sc_hcversion >> 4) & 0xF);
 
 	eec = -1;
 	for (eecp = XHCI_HCS0_XECP(hccp1) << 2;
@@ -686,6 +750,9 @@ xhci_get_xecp(struct xhci_softc *sc)
 				break;
 			case XHCI_ID_PROTOCOLS:
 				printf("PROTO");
+				if (XHCI_XECP_MAJOR(eec) == 0x03 &&
+				    !xhci_parse_protocol(sc, eecp, eec))
+					default_psi = false;
 				break;
 			case XHCI_ID_POWER_MGMT:
 				printf("POWER");
@@ -714,6 +781,13 @@ xhci_get_xecp(struct xhci_softc *sc)
 		first = false;
 	}
 	printf(">\n");
+
+	if (!default_psi) {
+		device_printf(sc->sc_bus.parent,
+		    "xECP: not support non-default mapping, fallback to usb 3.0\n");
+		sc->sc_bus.usbrev = USB_REV_3_0;
+		sc->sc_ss_psiv = XHCI_PSIV_BIT(XHCI_PS_SPEED_SS);
+	}
 }
 
 static void
@@ -909,17 +983,72 @@ xhci_skip_transfer(struct usb_xfer *xfer)
 }
 
 /*------------------------------------------------------------------------*
+ *	xhci_find_transfer
+ *
+ * Find the queued USB transfer whose current TD contains the TRB
+ * address reported by a transfer event.
+ *------------------------------------------------------------------------*/
+static struct usb_xfer *
+xhci_find_transfer(struct xhci_endpoint_ext *pepext, uint64_t td_event,
+    int64_t *poffset)
+{
+	struct usb_xfer *xfer;
+	struct xhci_td *td;
+	int64_t offset;
+	uint32_t mask;
+	uint16_t stream_id;
+	int i;
+
+	for (stream_id = 0; stream_id != XHCI_MAX_STREAMS; stream_id++) {
+		for (mask = pepext->xfer_mask[stream_id]; mask != 0;
+		    mask &= ~(1U << i)) {
+			i = ffs(mask) - 1;
+
+			xfer = pepext->xfer[i +
+			    (XHCI_MAX_TRANSFERS * stream_id)];
+			td = xfer->td_transfer_cache;
+			if (td == NULL)
+				continue;
+
+			DPRINTFN(5, "Checking if 0x%016llx == "
+			    "(0x%016llx .. 0x%016llx)\n",
+			    (long long)td_event,
+			    (long long)td->td_self,
+			    (long long)td->td_self + sizeof(td->td_trb));
+
+			/*
+			 * NOTE: Some XHCI implementations might not trigger
+			 * an event on the last LINK TRB so we need to
+			 * consider both the last and second last event
+			 * address as conditions for a successful transfer.
+			 *
+			 * NOTE: We assume that the XHCI will only trigger one
+			 * event per chain of TRBs.
+			 */
+			offset = td_event - td->td_self;
+			if (offset >= 0 &&
+			    offset < (int64_t)sizeof(td->td_trb)) {
+				*poffset = offset;
+				return (xfer);
+			}
+		}
+	}
+	return (NULL);
+}
+
+/*------------------------------------------------------------------------*
  *	xhci_check_transfer
  *------------------------------------------------------------------------*/
 static void
 xhci_check_transfer(struct xhci_softc *sc, struct xhci_trb *trb)
 {
 	struct xhci_endpoint_ext *pepext;
+	struct usb_xfer *xfer;
+	struct xhci_td *td;
 	int64_t offset;
 	uint64_t td_event;
 	uint32_t temp;
 	uint32_t remainder;
-	uint16_t stream_id = 0;
 	uint16_t i;
 	uint8_t status;
 	uint8_t halted;
@@ -954,128 +1083,95 @@ xhci_check_transfer(struct xhci_softc *sc, struct xhci_trb *trb)
 		return;
 	}
 
-	pepext = &sc->sc_hw.devs[index].endp[epno];
+	if (sc->sc_hw.devs[index] == NULL) {
+		DPRINTF("Slot not enabled.\n");
+		return;
+	}
+
+	pepext = &sc->sc_hw.devs[index]->endp[epno];
 
 	/* try to find the USB transfer that generated the event */
-	for (i = 0;; i++) {
-		struct usb_xfer *xfer;
-		struct xhci_td *td;
+	xfer = xhci_find_transfer(pepext, td_event, &offset);
+	if (xfer == NULL)
+		return;
 
-		if (i == (XHCI_MAX_TRANSFERS - 1)) {
-			if (pepext->trb_ep_mode != USB_EP_MODE_STREAMS ||
-			    stream_id == (XHCI_MAX_STREAMS - 1))
-				break;
-			stream_id++;
-			i = 0;
-			DPRINTFN(5, "stream_id=%u\n", stream_id);
-		}
+	td = xfer->td_transfer_cache;
 
-		xfer = pepext->xfer[i + (XHCI_MAX_TRANSFERS * stream_id)];
-		if (xfer == NULL)
-			continue;
+	usb_pc_cpu_invalidate(td->page_cache);
 
-		td = xfer->td_transfer_cache;
-		if (td == NULL)
-			continue;
+	/* compute rest of remainder, if any */
+	for (i = (offset / 16) + 1; i < td->ntrb; i++) {
+		temp = le32toh(td->td_trb[i].dwTrb2);
+		remainder += XHCI_TRB_2_BYTES_GET(temp);
+	}
 
-		DPRINTFN(5, "Checking if 0x%016llx == (0x%016llx .. 0x%016llx)\n",
-			(long long)td_event,
-			(long long)td->td_self,
-			(long long)td->td_self + sizeof(td->td_trb));
+	DPRINTFN(5, "New remainder: %u\n", remainder);
 
-		/*
-		 * NOTE: Some XHCI implementations might not trigger
-		 * an event on the last LINK TRB so we need to
-		 * consider both the last and second last event
-		 * address as conditions for a successful transfer.
-		 *
-		 * NOTE: We assume that the XHCI will only trigger one
-		 * event per chain of TRBs.
-		 */
-
-		offset = td_event - td->td_self;
-
-		if (offset >= 0 &&
-		    offset < (int64_t)sizeof(td->td_trb)) {
-			usb_pc_cpu_invalidate(td->page_cache);
-
-			/* compute rest of remainder, if any */
-			for (i = (offset / 16) + 1; i < td->ntrb; i++) {
-				temp = le32toh(td->td_trb[i].dwTrb2);
-				remainder += XHCI_TRB_2_BYTES_GET(temp);
-			}
-
-			DPRINTFN(5, "New remainder: %u\n", remainder);
-
-			/* clear isochronous transfer errors */
-			if (xfer->flags_int.isochronous_xfr) {
-				if (halted) {
-					halted = 0;
-					status = XHCI_TRB_ERROR_SUCCESS;
-					remainder = td->len;
-				}
-			}
-
-			/* "td->remainder" is verified later */
-			td->remainder = remainder;
-			td->status = status;
-
-			usb_pc_cpu_flush(td->page_cache);
-
-			/*
-			 * 1) Last transfer descriptor makes the
-			 * transfer done
-			 */
-			if (((void *)td) == xfer->td_transfer_last) {
-				DPRINTF("TD is last\n");
-				xhci_generic_done(xfer);
-				break;
-			}
-
-			/*
-			 * 2) Any kind of error makes the transfer
-			 * done
-			 */
-			if (halted) {
-				DPRINTF("TD has I/O error\n");
-				xhci_generic_done(xfer);
-				break;
-			}
-
-			/*
-			 * 3) If there is no alternate next transfer,
-			 * a short packet also makes the transfer done
-			 */
-			if (td->remainder > 0) {
-				if (td->alt_next == NULL) {
-					DPRINTF(
-					    "short TD has no alternate next\n");
-					xhci_generic_done(xfer);
-					break;
-				}
-				DPRINTF("TD has short pkt\n");
-				if (xfer->flags_int.short_frames_ok ||
-				    xfer->flags_int.isochronous_xfr ||
-				    xfer->flags_int.control_xfr) {
-					/* follow the alt next */
-					xfer->td_transfer_cache = td->alt_next;
-					xhci_activate_transfer(xfer);
-					break;
-				}
-				xhci_skip_transfer(xfer);
-				xhci_generic_done(xfer);
-				break;
-			}
-
-			/*
-			 * 4) Transfer complete - go to next TD
-			 */
-			DPRINTF("Following next TD\n");
-			xfer->td_transfer_cache = td->obj_next;
-			xhci_activate_transfer(xfer);
-			break;		/* there should only be one match */
+	/* clear isochronous transfer errors */
+	if (xfer->flags_int.isochronous_xfr) {
+		if (halted) {
+			halted = 0;
+			status = XHCI_TRB_ERROR_SUCCESS;
+			remainder = td->len;
 		}
 	}
+
+	/* "td->remainder" is verified later */
+	td->remainder = remainder;
+	td->status = status;
+
+	usb_pc_cpu_flush(td->page_cache);
+
+	/*
+	 * 1) Last transfer descriptor makes the
+	 * transfer done
+	 */
+	if (((void *)td) == xfer->td_transfer_last) {
+		DPRINTF("TD is last\n");
+		xhci_generic_done(xfer);
+		return;
+	}
+
+	/*
+	 * 2) Any kind of error makes the transfer
+	 * done
+	 */
+	if (halted) {
+		DPRINTF("TD has I/O error\n");
+		xhci_generic_done(xfer);
+		return;
+	}
+
+	/*
+	 * 3) If there is no alternate next transfer,
+	 * a short packet also makes the transfer done
+	 */
+	if (td->remainder > 0) {
+		if (td->alt_next == NULL) {
+			DPRINTF("short TD has no alternate next\n");
+			xhci_generic_done(xfer);
+			return;
+		}
+		DPRINTF("TD has short pkt\n");
+		if (xfer->flags_int.short_frames_ok ||
+		    xfer->flags_int.isochronous_xfr ||
+		    xfer->flags_int.control_xfr) {
+			/* follow the alt next */
+			xfer->td_transfer_cache = td->alt_next;
+			xhci_activate_transfer(xfer);
+			return;
+		}
+		xhci_skip_transfer(xfer);
+		xhci_generic_done(xfer);
+		return;
+	}
+
+	/*
+	 * 4) Transfer complete - go to next TD
+	 */
+	DPRINTF("Following next TD\n");
+	xfer->td_transfer_cache = td->obj_next;
+	xhci_activate_transfer(xfer);
 }
 
 static int
@@ -1422,7 +1518,7 @@ xhci_set_address(struct usb_device *udev, struct mtx *mtx, uint16_t address)
 
 	index = udev->controller_slot_id;
 
-	hdev = 	&sc->sc_hw.devs[index];
+	hdev = sc->sc_hw.devs[index];
 
 	if (mtx != NULL)
 		mtx_unlock(mtx);
@@ -1678,11 +1774,14 @@ xhci_interrupt(struct xhci_softc *sc)
 		DPRINTFN(16, "real interrupt (status=0x%08x)\n", status);
 	}
 
-	temp = XREAD4(sc, runt, XHCI_IMAN(0));
+	/* With MSI/MSI-X, xhci controller clear the iman. Skip it directly. */
+	if (!sc->sc_msi) {
+		temp = XREAD4(sc, runt, XHCI_IMAN(0));
 
-	/* force clearing of pending interrupts */
-	if (temp & XHCI_IMAN_INTR_PEND)
-		XWRITE4(sc, runt, XHCI_IMAN(0), temp);
+		/* force clearing of pending interrupts */
+		if (temp & XHCI_IMAN_INTR_PEND)
+			XWRITE4(sc, runt, XHCI_IMAN(0), temp);
+	}
 
 	/* check for event(s) */
 	xhci_interrupt_poll(sc);
@@ -2147,22 +2246,23 @@ xhci_setup_isoc(struct usb_xfer *xfer, struct xhci_td *td)
 	struct usb_page_search search;
 	uint32_t dword, len, cur_len, buf_offset, seg_len, npkt;
 	uint32_t mfindex, isoc_frame, isoc_delta;
-	uint8_t mult, tdpc, tbc, tlbpc, shift, ist, y;
+	uint8_t burst, tdpc, tbc, tlbpc, shift, ist, y;
 	int x, i;
 	bool is_in = !!(xfer->endpointno & UE_DIR_IN);
 	bool do_isoc_sync = false;
 	struct xhci_td *td_last;
 
-	/* Compute burst multiplier (SuperSpeed or USB 2.0 high-bandwidth) */
-	mult = xfer->endpoint->ecomp ?
-	    UE_GET_SS_ISO_MULT(xfer->endpoint->ecomp->bmAttributes) :
-	    0;
-	if (mult == 0)
-		mult = (xfer->endpoint->edesc->wMaxPacketSize[1] >> 3) & 3;
-	if (mult > 2)
-		mult = 3;
-	else
-		mult++;
+	/* Compute packets per burst (SuperSpeed or USB 2.0 high-bandwidth) */
+	if (usbd_get_speed(xfer->xroot->udev) >= USB_SPEED_SUPER) {
+		burst = (xfer->endpoint->ecomp != NULL) ?
+		    MIN(xfer->endpoint->ecomp->bMaxBurst, 15) + 1 : 1;
+	} else {
+		burst = (xfer->endpoint->edesc->wMaxPacketSize[1] >> 3) & 3;
+		if (burst > 2)
+			burst = 3;
+		else
+			burst++;
+	}
 
 	mfindex = XREAD4(sc, runt, XHCI_MFINDEX);
 	DPRINTF("MFINDEX=0x%08x IST=0x%x\n", mfindex, sc->sc_ist);
@@ -2220,13 +2320,13 @@ xhci_setup_isoc(struct usb_xfer *xfer, struct xhci_td *td)
 		/* Compute TBC and TLBPC (XHCI 1.2 §4.11.2.3) */
 		if (len == 0) {
 			tbc = 0;
-			tlbpc = mult - 1;
+			tlbpc = 0;
 		} else {
 			tdpc = howmany(len, xfer->max_packet_size);
-			tbc = howmany(tdpc, mult) - 1;
-			tlbpc = tdpc % mult;
+			tbc = howmany(tdpc, burst) - 1;
+			tlbpc = tdpc % burst;
 			if (tlbpc == 0)
-				tlbpc = mult - 1;
+				tlbpc = burst - 1;
 			else
 				tlbpc--;
 		}
@@ -2402,7 +2502,7 @@ xhci_configure_mask(struct usb_device *udev, uint32_t mask, uint8_t drop)
 
 	index = udev->controller_slot_id;
 
-	usbd_get_page(&sc->sc_hw.devs[index].input_pc, 0, &buf_inp);
+	usbd_get_page(&sc->sc_hw.devs[index]->input_pc, 0, &buf_inp);
 
 	input = XHCI_GET_CTX(sc, xhci_input_dev_ctx, ctx_input,
 	    buf_inp.buffer);
@@ -2432,10 +2532,10 @@ xhci_configure_mask(struct usb_device *udev, uint32_t mask, uint8_t drop)
 		x--;
 
 		/* figure out the maximum number of contexts */
-		if (x > sc->sc_hw.devs[index].context_num)
-			sc->sc_hw.devs[index].context_num = x;
+		if (x > sc->sc_hw.devs[index]->context_num)
+			sc->sc_hw.devs[index]->context_num = x;
 		else
-			x = sc->sc_hw.devs[index].context_num;
+			x = sc->sc_hw.devs[index]->context_num;
 
 		/* update number of contexts */
 		temp = le32toh(slot->dwSctx0);
@@ -2443,7 +2543,7 @@ xhci_configure_mask(struct usb_device *udev, uint32_t mask, uint8_t drop)
 		temp |= XHCI_SCTX_0_CTX_NUM_SET(x + 1);
 		slot->dwSctx0 = htole32(temp);
 	}
-	usb_pc_cpu_flush(&sc->sc_hw.devs[index].input_pc);
+	usb_pc_cpu_flush(&sc->sc_hw.devs[index]->input_pc);
 	return (0);
 }
 
@@ -2465,7 +2565,7 @@ xhci_configure_endpoint(struct usb_device *udev,
 
 	index = udev->controller_slot_id;
 
-	usbd_get_page(&sc->sc_hw.devs[index].input_pc, 0, &buf_inp);
+	usbd_get_page(&sc->sc_hw.devs[index]->input_pc, 0, &buf_inp);
 
 	epno = edesc->bEndpointAddress;
 	type = edesc->bmAttributes & UE_XFERTYPE;
@@ -2531,6 +2631,9 @@ xhci_configure_endpoint(struct usb_device *udev,
 
 		switch (udev->speed) {
 		case USB_SPEED_SUPER:
+		case USB_SPEED_SUPER_PLUS:
+		case USB_SPEED_SUPER_PLUS_X2:
+		case USB_SPEED_SUPER_PLUS_GEN2_X2:
 			if (mult > 3)
 				mult = 3;
 			temp |= XHCI_EPCTX_0_MULT_SET(mult - 1);
@@ -2602,7 +2705,7 @@ xhci_configure_endpoint(struct usb_device *udev,
 #ifdef USB_DEBUG
 	xhci_dump_endpoint(endp);
 #endif
-	usb_pc_cpu_flush(&sc->sc_hw.devs[index].input_pc);
+	usb_pc_cpu_flush(&sc->sc_hw.devs[index]->input_pc);
 
 	return (0);		/* success */
 }
@@ -2650,6 +2753,71 @@ xhci_configure_endpoint_by_xfer(struct usb_xfer *xfer)
 	    xfer->max_frame_size, xfer->endpoint->ep_mode));
 }
 
+static uint8_t
+xhci_ss_psiv(struct xhci_softc *sc, enum usb_dev_speed speed)
+{
+	switch (speed) {
+	case USB_SPEED_SUPER_PLUS_GEN2_X2:
+		if (sc->sc_ss_psiv &
+		    XHCI_PSIV_BIT(XHCI_PS_SPEED_SS_PLUS_GEN2_x2))
+			return (XHCI_PS_SPEED_SS_PLUS_GEN2_x2);
+		/* FALLTHROUGH */
+	case USB_SPEED_SUPER_PLUS:
+		if (sc->sc_ss_psiv & XHCI_PSIV_BIT(XHCI_PS_SPEED_SS_PLUS_GEN2))
+			return (XHCI_PS_SPEED_SS_PLUS_GEN2);
+		/* FALLTHROUGH */
+	case USB_SPEED_SUPER_PLUS_X2:
+		if (sc->sc_ss_psiv &
+		    XHCI_PSIV_BIT(XHCI_PS_SPEED_SS_PLUS_GEN1_x2))
+			return (XHCI_PS_SPEED_SS_PLUS_GEN1_x2);
+		/* FALLTHROUGH */
+	default:
+		return (XHCI_PS_SPEED_SS);
+	}
+}
+
+static enum usb_dev_speed
+xhci_ss_highest(struct xhci_softc *sc)
+{
+	switch (xhci_ss_psiv(sc, USB_SPEED_SUPER_PLUS_GEN2_X2)) {
+	case XHCI_PS_SPEED_SS_PLUS_GEN2_x2:
+		return (USB_SPEED_SUPER_PLUS_GEN2_X2);
+	case XHCI_PS_SPEED_SS_PLUS_GEN2:
+		return (USB_SPEED_SUPER_PLUS);
+	case XHCI_PS_SPEED_SS_PLUS_GEN1_x2:
+		return (USB_SPEED_SUPER_PLUS_X2);
+	default:
+		return (USB_SPEED_SUPER);
+	}
+}
+
+static struct usb_device *
+xhci_ss_parent_hub(struct xhci_softc *sc, struct usb_device *udev,
+    uint8_t *port_no)
+{
+	struct usb_device *adev = udev;
+	struct usb_device *hubdev = udev->parent_hub;
+
+	/* These fields have no Enhanced SuperSpeed meaning before xHCI 1.2. */
+	if (sc->sc_hcversion < XHCI_HCIVERSION_1_2)
+		return (NULL);
+
+	if (udev->speed >= xhci_ss_highest(sc))
+		return (NULL);
+
+	for (; hubdev != NULL && hubdev->parent_hub != NULL;
+	    hubdev = hubdev->parent_hub) {
+		if (hubdev->hub->ports[adev->port_index].ss_speed_unknown)
+			return (NULL);
+		if (hubdev->speed > udev->speed) {
+			*port_no = adev->port_no;
+			return (hubdev);
+		}
+		adev = hubdev;
+	}
+	return (NULL);
+}
+
 static usb_error_t
 xhci_configure_device(struct usb_device *udev)
 {
@@ -2664,12 +2832,13 @@ xhci_configure_device(struct usb_device *udev)
 	uint8_t is_hub;
 	uint8_t index;
 	uint8_t depth;
+	uint8_t port_no;
 
 	index = udev->controller_slot_id;
 
 	DPRINTF("index=%u\n", index);
 
-	pcinp = &sc->sc_hw.devs[index].input_pc;
+	pcinp = &sc->sc_hw.devs[index]->input_pc;
 
 	usbd_get_page(pcinp, 0, &buf_inp);
 
@@ -2707,7 +2876,7 @@ xhci_configure_device(struct usb_device *udev)
 
 	temp = XHCI_SCTX_0_ROUTE_SET(route) |
 	    XHCI_SCTX_0_CTX_NUM_SET(
-	    sc->sc_hw.devs[index].context_num + 1);
+	    sc->sc_hw.devs[index]->context_num + 1);
 
 	switch (udev->speed) {
 	case USB_SPEED_LOW:
@@ -2721,7 +2890,7 @@ xhci_configure_device(struct usb_device *udev)
 		break;
 	case USB_SPEED_HIGH:
 		temp |= XHCI_SCTX_0_SPEED_SET(3);
-		if (sc->sc_hw.devs[index].nports != 0 &&
+		if (sc->sc_hw.devs[index]->nports != 0 &&
 		    udev->ddesc.bDeviceProtocol == UDPROTO_HSHUBMTT) {
 			DPRINTF("HUB supports MTT\n");
 			temp |= XHCI_SCTX_0_MTT_SET(1);
@@ -2737,13 +2906,12 @@ xhci_configure_device(struct usb_device *udev)
 		}
 		break;
 	default:
-		temp |= XHCI_SCTX_0_SPEED_SET(4);
+		temp |= XHCI_SCTX_0_SPEED_SET(xhci_ss_psiv(sc, udev->speed));
 		break;
 	}
 
-	is_hub = sc->sc_hw.devs[index].nports != 0 &&
-	    (udev->speed == USB_SPEED_SUPER ||
-	    udev->speed == USB_SPEED_HIGH);
+	is_hub = sc->sc_hw.devs[index]->nports != 0 &&
+	    (udev->speed >= USB_SPEED_HIGH);
 
 	if (is_hub)
 		temp |= XHCI_SCTX_0_HUB_SET(1);
@@ -2754,7 +2922,7 @@ xhci_configure_device(struct usb_device *udev)
 
 	if (is_hub) {
 		temp |= XHCI_SCTX_1_NUM_PORTS_SET(
-		    sc->sc_hw.devs[index].nports);
+		    sc->sc_hw.devs[index]->nports);
 	}
 
 	slot->dwSctx1 = htole32(temp);
@@ -2763,7 +2931,7 @@ xhci_configure_device(struct usb_device *udev)
 
 	if (is_hub) {
 		temp |= XHCI_SCTX_2_TT_THINK_TIME_SET(
-		    sc->sc_hw.devs[index].tt);
+		    sc->sc_hw.devs[index]->tt);
 	}
 
 	hubdev = udev->parent_hs_hub;
@@ -2777,6 +2945,23 @@ xhci_configure_device(struct usb_device *udev)
 			    hubdev->controller_slot_id);
 			temp |= XHCI_SCTX_2_TT_PORT_NUM_SET(
 			    udev->hs_port_no);
+		}
+		break;
+	case USB_SPEED_SUPER:
+	case USB_SPEED_SUPER_PLUS:
+	case USB_SPEED_SUPER_PLUS_X2:
+	case USB_SPEED_SUPER_PLUS_GEN2_X2:
+		/*
+		 * Per xHCI 1.2 §6.2.2 the parent hub slot ID and port number
+		 * of a SS/SSP device identify the hub which isolates it, that
+		 * is the closest higher rank hub. They must be zero if there
+		 * is none. The root hub has no slot and never qualifies.
+		 */
+		hubdev = xhci_ss_parent_hub(sc, udev, &port_no);
+		if (hubdev != NULL) {
+			temp |= XHCI_SCTX_2_TT_HUB_SID_SET(
+			    hubdev->controller_slot_id);
+			temp |= XHCI_SCTX_2_TT_PORT_NUM_SET(port_no);
 		}
 		break;
 	default:
@@ -2817,8 +3002,8 @@ xhci_alloc_device_ext(struct usb_device *udev)
 
 	index = udev->controller_slot_id;
 
-	pc = &sc->sc_hw.devs[index].device_pc;
-	pg = &sc->sc_hw.devs[index].device_pg;
+	pc = &sc->sc_hw.devs[index]->device_pc;
+	pg = &sc->sc_hw.devs[index]->device_pg;
 
 	/* need to initialize the page cache */
 	pc->tag_parent = sc->sc_bus.dma_parent_tag;
@@ -2830,8 +3015,8 @@ xhci_alloc_device_ext(struct usb_device *udev)
 
 	usbd_get_page(pc, 0, &buf_dev);
 
-	pc = &sc->sc_hw.devs[index].input_pc;
-	pg = &sc->sc_hw.devs[index].input_pg;
+	pc = &sc->sc_hw.devs[index]->input_pc;
+	pg = &sc->sc_hw.devs[index]->input_pg;
 
 	/* need to initialize the page cache */
 	pc->tag_parent = sc->sc_bus.dma_parent_tag;
@@ -2845,8 +3030,8 @@ xhci_alloc_device_ext(struct usb_device *udev)
 	/* initialize all endpoint LINK TRBs */
 
 	for (i = 0; i != XHCI_MAX_ENDPOINTS; i++) {
-		pc = &sc->sc_hw.devs[index].endpoint_pc[i];
-		pg = &sc->sc_hw.devs[index].endpoint_pg[i];
+		pc = &sc->sc_hw.devs[index]->endpoint_pc[i];
+		pg = &sc->sc_hw.devs[index]->endpoint_pg[i];
 
 		/* need to initialize the page cache */
 		pc->tag_parent = sc->sc_bus.dma_parent_tag;
@@ -2895,10 +3080,19 @@ xhci_free_device_ext(struct usb_device *udev)
 	index = udev->controller_slot_id;
 	xhci_set_slot_pointer(sc, index, 0);
 
-	usb_pc_free_mem(&sc->sc_hw.devs[index].device_pc);
-	usb_pc_free_mem(&sc->sc_hw.devs[index].input_pc);
+	usb_pc_free_mem(&sc->sc_hw.devs[index]->device_pc);
+	usb_pc_free_mem(&sc->sc_hw.devs[index]->input_pc);
 	for (i = 0; i != XHCI_MAX_ENDPOINTS; i++)
-		usb_pc_free_mem(&sc->sc_hw.devs[index].endpoint_pc[i]);
+		usb_pc_free_mem(&sc->sc_hw.devs[index]->endpoint_pc[i]);
+}
+
+static bool
+xhci_has_slot(struct usb_device *udev)
+{
+	struct xhci_softc *sc = XHCI_BUS2SC(udev->bus);
+	uint8_t index = udev->controller_slot_id;
+
+	return (index <= sc->sc_noslot && sc->sc_hw.devs[index] != NULL);
 }
 
 static struct xhci_endpoint_ext *
@@ -2919,11 +3113,11 @@ xhci_get_endpoint_ext(struct usb_device *udev, struct usb_endpoint_descriptor *e
 
 	index = udev->controller_slot_id;
 
-	pc = &sc->sc_hw.devs[index].endpoint_pc[epno];
+	pc = &sc->sc_hw.devs[index]->endpoint_pc[epno];
 
 	usbd_get_page(pc, 0, &buf_ep);
 
-	pepext = &sc->sc_hw.devs[index].endp[epno];
+	pepext = &sc->sc_hw.devs[index]->endp[epno];
 	pepext->page_cache = pc;
 	pepext->trb = buf_ep.buffer;
 	pepext->physaddr = buf_ep.physaddr;
@@ -2965,6 +3159,8 @@ xhci_transfer_remove(struct usb_xfer *xfer, usb_error_t error)
 		pepext->trb_used[xfer->stream_id]--;
 
 		pepext->xfer[xfer->qh_pos] = NULL;
+		pepext->xfer_mask[xfer->stream_id] &=
+		    ~(1U << (xfer->qh_pos % XHCI_MAX_TRANSFERS));
 
 		if (error && pepext->trb_running != 0) {
 			pepext->trb_halted = 1;
@@ -3010,7 +3206,10 @@ xhci_transfer_insert(struct usb_xfer *xfer)
 		trb_limit = 1;
 		break;
 	default:
-		/* multi buffered */
+		/*
+		 * multi buffered, less the hardcoded LINK TRB and the
+		 * chain end marker
+		 */
 		trb_limit = (XHCI_MAX_TRANSFERS - 2);
 		break;
 	}
@@ -3105,6 +3304,7 @@ xhci_transfer_insert(struct usb_xfer *xfer)
 	DPRINTF("qh_pos = %u\n", i);
 
 	pepext->xfer[i] = xfer;
+	pepext->xfer_mask[id] |= 1U << (i % XHCI_MAX_TRANSFERS);
 
 	xfer->qh_pos = i;
 
@@ -3189,27 +3389,25 @@ xhci_device_generic_multi_enter(struct usb_endpoint *ep,
 
 	/*
 	 * Check if the current transfer is started and then pickup
-	 * the next one, if any. Else wait for next start event due to
+	 * the next ones, if any. Else wait for next start event due to
 	 * block on failure feature.
 	 */
 	if (!xfer->flags_int.bandwidth_reclaimed)
 		return;
 
-	xfer = TAILQ_FIRST(&ep->endpoint_q[stream_id].head);
-	if (xfer == NULL) {
-		/*
-		 * In case of enter we have to consider that the
-		 * transfer is queued by the USB core after the enter
-		 * method is called.
-		 */
-		xfer = enter_xfer;
-
-		if (xfer == NULL)
+	/*
+	 * Try to multi buffer all waiting transfers, in order.
+	 */
+	TAILQ_FOREACH(xfer, &ep->endpoint_q[stream_id].head, wait_entry) {
+		if (xfer->flags_int.bandwidth_reclaimed)
+			continue;
+		if (xhci_transfer_insert(xfer) != 0 ||
+		    !xfer->flags_int.bandwidth_reclaimed)
 			return;
 	}
 
-	/* try to multi buffer */
-	xhci_transfer_insert(xfer);
+	if (enter_xfer != NULL)
+		xhci_transfer_insert(enter_xfer);
 }
 
 static void
@@ -3277,38 +3475,94 @@ struct usb_device_descriptor xhci_devd =
 	.bNumConfigurations = 1,		/* # of configurations */
 };
 
+/* The capabilities every root HUB BOS descriptor starts with */
+#define	XHCI_BOSD_COMMON(desc, ncaps)					\
+	.bosd = {							\
+		.bLength = sizeof(desc.bosd),				\
+		.bDescriptorType = UDESC_BOS,				\
+		HSETW(.wTotalLength, sizeof(desc)),			\
+		.bNumDeviceCaps = (ncaps),				\
+	},								\
+	.usb2extd = {							\
+		.bLength = sizeof(desc.usb2extd),			\
+		.bDescriptorType = UDESC_DEVICE_CAPABILITY,		\
+		.bDevCapabilityType = 2,				\
+		.bmAttributes[0] = 2,					\
+	},								\
+	.usbdcd = {							\
+		.bLength = sizeof(desc.usbdcd),				\
+		.bDescriptorType = UDESC_DEVICE_CAPABILITY,		\
+		.bDevCapabilityType = 3,				\
+		.bmAttributes = 0, /* XXX */				\
+		HSETW(.wSpeedsSupported, 0x000C),			\
+		.bFunctionalitySupport = 8,				\
+		.bU1DevExitLat = 255,	/* dummy - not used */		\
+		.wU2DevExitLat = { 0x00, 0x08 },			\
+	},								\
+	.cidd = {							\
+		.bLength = sizeof(desc.cidd),				\
+		.bDescriptorType = UDESC_DEVICE_CAPABILITY,		\
+		.bDevCapabilityType = 4,				\
+		.bReserved = 0,						\
+		.bContainerID = 0, /* XXX */				\
+	}
+
 static const
-struct xhci_bos_desc xhci_bosd = {
-	.bosd = {
-		.bLength = sizeof(xhci_bosd.bosd),
-		.bDescriptorType = UDESC_BOS,
-		HSETW(.wTotalLength, sizeof(xhci_bosd)),
-		.bNumDeviceCaps = 3,
-	},
-	.usb2extd = {
-		.bLength = sizeof(xhci_bosd.usb2extd),
-		.bDescriptorType = 1,
-		.bDevCapabilityType = 2,
-		.bmAttributes[0] = 2,
-	},
-	.usbdcd = {
-		.bLength = sizeof(xhci_bosd.usbdcd),
+struct xhci_bos_desc xhci_30_bosd = {
+	XHCI_BOSD_COMMON(xhci_30_bosd, 3),
+};
+
+static const
+struct xhci_ssp_bos_desc xhci_ssp_bosd = {
+	XHCI_BOSD_COMMON(xhci_ssp_bosd, 4),
+	.ssplus = {
 		.bDescriptorType = UDESC_DEVICE_CAPABILITY,
-		.bDevCapabilityType = 3,
-		.bmAttributes = 0, /* XXX */
-		HSETW(.wSpeedsSupported, 0x000C),
-		.bFunctionalitySupport = 8,
-		.bU1DevExitLat = 255,	/* dummy - not used */
-		.wU2DevExitLat = { 0x00, 0x08 },
-	},
-	.cidd = {
-		.bLength = sizeof(xhci_bosd.cidd),
-		.bDescriptorType = 1,
-		.bDevCapabilityType = 4,
+		.bDevCapabilityType = USB_DEVCAP_SUPERSPEED_PLUS,
 		.bReserved = 0,
-		.bContainerID = 0, /* XXX */
+		.wFunctionalitySupport = {0x04, 0x11}, /* SSID 4, Rx: 1, Tx: 1 */
+		.wReserved = {0},
+	},
+	.caps = {
+		/* The speed is per lane */
+		[0] = {0x34, 0x00, 0x05, 0x00}, /* 4: 5   Gbps Gen1x1, Rx */
+		[1] = {0xb4, 0x00, 0x05, 0x00}, /* 4: 5   Gbps Gen1x1, Tx */
+		[2] = {0x35, 0x40, 0x0a, 0x00}, /* 5: 10  Gbps Gen2x1, Rx */
+		[3] = {0xb5, 0x40, 0x0a, 0x00}, /* 5: 10  Gbps Gen2x1, Tx */
+		[4] = {0x36, 0x40, 0x05, 0x00}, /* 6: 5   Gbps Gen1x2, Rx */
+		[5] = {0xb6, 0x40, 0x05, 0x00}, /* 6: 5   Gbps Gen1x2, Tx */
+		[6] = {0x37, 0x40, 0x0a, 0x00}, /* 7: 10  Gbps Gen2x2, Rx */
+		[7] = {0xb7, 0x40, 0x0a, 0x00}, /* 7: 10  Gbps Gen2x2, Tx */
 	},
 };
+
+static uint16_t
+xhci_ssp_bos_build(struct xhci_softc *sc)
+{
+	struct xhci_ssp_bos_desc *bos = &sc->sc_hub_desc.ssp_bos;
+	uint16_t len;
+	uint8_t i;
+	uint8_t n;
+
+	*bos = xhci_ssp_bosd;
+
+	for (i = n = 0; i != nitems(bos->caps); i += 2) {
+		if ((sc->sc_ss_psiv & XHCI_PSIV_BIT(USB_DEVCAP_SSPLUS_SSID_GET(
+		    UGETDW(xhci_ssp_bosd.caps[i])))) == 0)
+			continue;
+		memcpy(bos->caps[n], xhci_ssp_bosd.caps[i],
+		    2 * sizeof(bos->caps[0]));
+		n += 2;
+	}
+
+	len = offsetof(struct xhci_ssp_bos_desc, caps) +
+	    n * sizeof(bos->caps[0]);
+	USETW(bos->bosd.wTotalLength, len);
+	bos->ssplus.bLength = sizeof(bos->ssplus) + n * sizeof(bos->caps[0]);
+	USETDW(bos->ssplus.bmAttributes, USB_DEVCAP_SSPLUS_SSAC_SET(n - 1) |
+	    USB_DEVCAP_SSPLUS_SSIC_SET((n / 2) - 1));
+
+	return (len);
+}
 
 static const
 struct xhci_config_desc xhci_confd = {
@@ -3404,8 +3658,18 @@ xhci_roothub_exec(struct usb_device *udev,
 				err = USB_ERR_IOERROR;
 				goto done;
 			}
+			sc->sc_hub_desc.devd = xhci_devd;
+			switch (sc->sc_bus.usbrev) {
+			case USB_REV_3_2:
+				USETW(sc->sc_hub_desc.devd.bcdUSB, 0x0320);
+				break;
+			case USB_REV_3_1:
+				USETW(sc->sc_hub_desc.devd.bcdUSB, 0x0310);
+				break;
+			default:
+				break;
+			}
 			len = sizeof(xhci_devd);
-			ptr = (const void *)&xhci_devd;
 			break;
 
 		case UDESC_BOS:
@@ -3413,8 +3677,12 @@ xhci_roothub_exec(struct usb_device *udev,
 				err = USB_ERR_IOERROR;
 				goto done;
 			}
-			len = sizeof(xhci_bosd);
-			ptr = (const void *)&xhci_bosd;
+			if (sc->sc_bus.usbrev < USB_REV_3_1) {
+				len = sizeof(xhci_30_bosd);
+				ptr = (const void *)&xhci_30_bosd;
+			} else {
+				len = xhci_ssp_bos_build(sc);
+			}
 			break;
 
 		case UDESC_CONFIG:
@@ -3609,8 +3877,9 @@ xhci_roothub_exec(struct usb_device *udev,
 	case C(UR_GET_STATUS, UT_READ_CLASS_OTHER):
 		DPRINTFN(9, "UR_GET_STATUS i=%d\n", index);
 
-		if ((index < 1) ||
-		    (index > sc->sc_noport)) {
+		if ((index < 1) || (index > sc->sc_noport) ||
+		    (value != 0 && value != 2) ||
+		    (value == 2 && sc->sc_bus.usbrev < USB_REV_3_1)) {
 			err = USB_ERR_IOERROR;
 			goto done;
 		}
@@ -3650,6 +3919,18 @@ xhci_roothub_exec(struct usb_device *udev,
 #endif
 		USETW(sc->sc_hub_desc.ps.wPortStatus, i);
 
+		if (value == 2) {
+			/*
+			 * Only the default mapping gets here, where the speed
+			 * ID tells the lane count, which is zero based.
+			 */
+			i = XHCI_PS_SPEED_GET(v);
+			j = (i == XHCI_PS_SPEED_SS_PLUS_GEN1_x2 ||
+			    i == XHCI_PS_SPEED_SS_PLUS_GEN2_x2) ? 1 : 0;
+			USETDW(sc->sc_hub_desc.ext_ps.dwExtPortStatus,
+			    i | (i << 4) | (j << 8) | (j << 12));
+		}
+
 		i = 0;
 		if (v & XHCI_PS_CSC)
 			i |= UPS_C_CONNECT_STATUS;
@@ -3667,7 +3948,8 @@ xhci_roothub_exec(struct usb_device *udev,
 			i |= UPS_C_PORT_CONFIG_ERROR;
 
 		USETW(sc->sc_hub_desc.ps.wPortChange, i);
-		len = sizeof(sc->sc_hub_desc.ps);
+		len = (value == 2) ? sizeof(sc->sc_hub_desc.ext_ps) :
+		    sizeof(sc->sc_hub_desc.ps);
 		break;
 
 	case C(UR_SET_DESCRIPTOR, UT_WRITE_CLASS_DEVICE):
@@ -3889,7 +4171,7 @@ xhci_get_endpoint_state(struct usb_device *udev, uint8_t epno)
 
 	MPASS(epno != 0);
 
-	hdev =	&sc->sc_hw.devs[udev->controller_slot_id];
+	hdev = sc->sc_hw.devs[udev->controller_slot_id];
 
 	usbd_get_page(&hdev->device_pc, 0, &buf_dev);
 	endp = XHCI_GET_CTX(sc, xhci_dev_ctx, ctx_ep[epno - 1],
@@ -3923,7 +4205,7 @@ xhci_configure_reset_endpoint(struct usb_xfer *xfer)
 	udev = xfer->xroot->udev;
 	index = udev->controller_slot_id;
 
-	pcinp = &sc->sc_hw.devs[index].input_pc;
+	pcinp = &sc->sc_hw.devs[index]->input_pc;
 
 	usbd_get_page(pcinp, 0, &buf_inp);
 
@@ -4018,7 +4300,7 @@ xhci_configure_reset_endpoint(struct usb_xfer *xfer)
 			DPRINTF("Could not drop "
 			    "endpoint %u at slot %u.\n", epno, index);
 		} else {
-			sc->sc_hw.devs[index].ep_configured &= ~mask;
+			sc->sc_hw.devs[index]->ep_configured &= ~mask;
 		}
 	}
 
@@ -4028,10 +4310,10 @@ xhci_configure_reset_endpoint(struct usb_xfer *xfer)
 	 */
 	xhci_configure_mask(udev, mask | 1U, 0);
 
-	if (!(sc->sc_hw.devs[index].ep_configured & mask)) {
+	if (!(sc->sc_hw.devs[index]->ep_configured & mask)) {
 		err = xhci_cmd_configure_ep(sc, buf_inp.physaddr, 0, index);
 		if (err == 0)
-			sc->sc_hw.devs[index].ep_configured |= mask;
+			sc->sc_hw.devs[index]->ep_configured |= mask;
 	} else {
 		err = xhci_cmd_evaluate_ctx(sc, buf_inp.physaddr, index);
 	}
@@ -4162,6 +4444,9 @@ xhci_ep_init(struct usb_device *udev, struct usb_endpoint_descriptor *edesc,
 
 	ep->methods = &xhci_device_generic_methods;
 
+	if (!xhci_has_slot(udev))
+		return;
+
 	pepext = xhci_get_endpoint_ext(udev, edesc);
 
 	USB_BUS_LOCK(udev->bus);
@@ -4177,7 +4462,7 @@ xhci_ep_init(struct usb_device *udev, struct usb_endpoint_descriptor *edesc,
 		sc = XHCI_BUS2SC(udev->bus);
 		index = udev->controller_slot_id;
 		epno = XHCI_EPNO2EPID(edesc->bEndpointAddress);
-		sc->sc_hw.devs[index].ep_configured &= ~(1U << epno);
+		sc->sc_hw.devs[index]->ep_configured &= ~(1U << epno);
 	}
 	USB_BUS_UNLOCK(udev->bus);
 }
@@ -4209,19 +4494,19 @@ xhci_ep_uninit(struct usb_device *udev, struct usb_endpoint *ep)
 	epno = XHCI_EPNO2EPID(edesc->bEndpointAddress);
 	mask = 1U << epno;
 
-	if (sc->sc_hw.devs[index].ep_configured & mask) {
+	if (sc->sc_hw.devs[index]->ep_configured & mask) {
 		USB_BUS_LOCK(udev->bus);
 		xhci_configure_mask(udev, mask, 1);
 		USB_BUS_UNLOCK(udev->bus);
 
-		pcinp = &sc->sc_hw.devs[index].input_pc;
+		pcinp = &sc->sc_hw.devs[index]->input_pc;
 		usbd_get_page(pcinp, 0, &buf_inp);
 		err = xhci_cmd_configure_ep(sc, buf_inp.physaddr, 0, index);
 		if (err) {
 			DPRINTF("Unconfiguring endpoint failed: %d\n", err);
 		} else {
 			USB_BUS_LOCK(udev->bus);
-			sc->sc_hw.devs[index].ep_configured &= ~mask;
+			sc->sc_hw.devs[index]->ep_configured &= ~mask;
 			USB_BUS_UNLOCK(udev->bus);
 		}
 	}
@@ -4243,6 +4528,8 @@ xhci_ep_clear_stall(struct usb_device *udev, struct usb_endpoint *ep)
 		/* root HUB has special endpoint handling */
 		return;
 	}
+	if (!xhci_has_slot(udev))
+		return;
 
 	pepext = xhci_get_endpoint_ext(udev, ep->edesc);
 
@@ -4261,6 +4548,7 @@ static usb_error_t
 xhci_device_init(struct usb_device *udev)
 {
 	struct xhci_softc *sc = XHCI_BUS2SC(udev->bus);
+	struct xhci_hw_dev *hdev;
 	usb_error_t err;
 	uint8_t temp;
 
@@ -4283,12 +4571,16 @@ xhci_device_init(struct usb_device *udev)
 		return (err);
 	}
 
-	if (temp > sc->sc_noslot) {
+	/*
+	 * Slot IDs start at 1.  xhci_has_slot() relies on slot 0 never
+	 * being allocated, because a new udev has controller_slot_id 0.
+	 */
+	if (temp == 0 || temp > sc->sc_noslot) {
 		XHCI_CMD_UNLOCK(sc);
 		return (USB_ERR_BAD_ADDRESS);
 	}
 
-	if (sc->sc_hw.devs[temp].state != XHCI_ST_DISABLED) {
+	if (sc->sc_hw.devs[temp] != NULL) {
 		DPRINTF("slot %u already allocated.\n", temp);
 		XHCI_CMD_UNLOCK(sc);
 		return (USB_ERR_BAD_ADDRESS);
@@ -4298,13 +4590,14 @@ xhci_device_init(struct usb_device *udev)
 
 	udev->controller_slot_id = temp;
 
-	/* reset data structure */
+	/* allocate data structure and mark slot allocated */
 
-	memset(&sc->sc_hw.devs[temp], 0, sizeof(sc->sc_hw.devs[0]));
+	hdev = malloc(sizeof(*hdev), M_USB, M_WAITOK | M_ZERO);
+	hdev->state = XHCI_ST_ENABLED;
 
-	/* set mark slot allocated */
-
-	sc->sc_hw.devs[temp].state = XHCI_ST_ENABLED;
+	USB_BUS_LOCK(&sc->sc_bus);
+	sc->sc_hw.devs[temp] = hdev;
+	USB_BUS_UNLOCK(&sc->sc_bus);
 
 	err = xhci_alloc_device_ext(udev);
 
@@ -4322,6 +4615,7 @@ static void
 xhci_device_uninit(struct usb_device *udev)
 {
 	struct xhci_softc *sc = XHCI_BUS2SC(udev->bus);
+	struct xhci_hw_dev *hdev;
 	uint8_t index;
 
 	/* no init for root HUB */
@@ -4334,10 +4628,16 @@ xhci_device_uninit(struct usb_device *udev)
 
 	if (index <= sc->sc_noslot) {
 		xhci_cmd_disable_slot(sc, index);
-		sc->sc_hw.devs[index].state = XHCI_ST_DISABLED;
 
 		/* free device extension */
 		xhci_free_device_ext(udev);
+
+		USB_BUS_LOCK(&sc->sc_bus);
+		hdev = sc->sc_hw.devs[index];
+		sc->sc_hw.devs[index] = NULL;
+		USB_BUS_UNLOCK(&sc->sc_bus);
+
+		free(hdev, M_USB);
 	}
 
 	XHCI_CMD_UNLOCK(sc);
@@ -4357,26 +4657,36 @@ static void
 xhci_device_resume(struct usb_device *udev)
 {
 	struct xhci_softc *sc = XHCI_BUS2SC(udev->bus);
+	struct xhci_hw_dev *hdev;
 	uint8_t index;
 	uint8_t n;
 	uint8_t p;
+	uint8_t nstreams;
 
 	DPRINTF("\n");
 
 	/* check for root HUB */
 	if (udev->parent_hub == NULL)
 		return;
+	if (!xhci_has_slot(udev))
+		return;
 
 	index = udev->controller_slot_id;
+	hdev = sc->sc_hw.devs[index];
 
 	XHCI_CMD_LOCK(sc);
 
-	/* blindly resume all endpoints */
+	/* Resume all enabled endpoints. */
 
 	USB_BUS_LOCK(udev->bus);
 
 	for (n = 1; n != XHCI_MAX_ENDPOINTS; n++) {
-		for (p = 0; p != XHCI_MAX_STREAMS; p++) {
+		if (xhci_get_endpoint_state(udev, n) ==
+		    XHCI_EPCTX_0_EPSTATE_DISABLED)
+			continue;
+		nstreams = (hdev->endp[n].trb_ep_mode == USB_EP_MODE_STREAMS) ?
+		    XHCI_MAX_STREAMS : 1;
+		for (p = 0; p != nstreams; p++) {
 			XWRITE4(sc, door, XHCI_DOORBELL(index),
 			    n | XHCI_DB_SID_SET(p));
 		}
@@ -4400,14 +4710,19 @@ xhci_device_suspend(struct usb_device *udev)
 	/* check for root HUB */
 	if (udev->parent_hub == NULL)
 		return;
+	if (!xhci_has_slot(udev))
+		return;
 
 	index = udev->controller_slot_id;
 
 	XHCI_CMD_LOCK(sc);
 
-	/* blindly suspend all endpoints */
+	/* Stop all running endpoints. */
 
 	for (n = 1; n != XHCI_MAX_ENDPOINTS; n++) {
+		if (xhci_get_endpoint_state(udev, n) !=
+		    XHCI_EPCTX_0_EPSTATE_RUNNING)
+			continue;
 		err = xhci_cmd_stop_ep(sc, 1, n, index);
 		if (err != 0) {
 			DPRINTF("Failed to suspend endpoint "
@@ -4441,25 +4756,25 @@ xhci_device_state_change(struct usb_device *udev)
 	DPRINTF("\n");
 
 	if (usb_get_device_state(udev) == USB_STATE_CONFIGURED) {
-		err = uhub_query_info(udev, &sc->sc_hw.devs[index].nports, 
-		    &sc->sc_hw.devs[index].tt);
+		err = uhub_query_info(udev, &sc->sc_hw.devs[index]->nports,
+		    &sc->sc_hw.devs[index]->tt);
 		if (err != 0)
-			sc->sc_hw.devs[index].nports = 0;
+			sc->sc_hw.devs[index]->nports = 0;
 	}
 
 	XHCI_CMD_LOCK(sc);
 
 	switch (usb_get_device_state(udev)) {
 	case USB_STATE_POWERED:
-		if (sc->sc_hw.devs[index].state == XHCI_ST_DEFAULT)
+		if (sc->sc_hw.devs[index]->state == XHCI_ST_DEFAULT)
 			break;
 
 		/* set default state */
-		sc->sc_hw.devs[index].state = XHCI_ST_DEFAULT;
-		sc->sc_hw.devs[index].ep_configured = 3U;
+		sc->sc_hw.devs[index]->state = XHCI_ST_DEFAULT;
+		sc->sc_hw.devs[index]->ep_configured = 3U;
 
 		/* reset number of contexts */
-		sc->sc_hw.devs[index].context_num = 0;
+		sc->sc_hw.devs[index]->context_num = 0;
 
 		err = xhci_cmd_reset_dev(sc, index);
 
@@ -4470,11 +4785,11 @@ xhci_device_state_change(struct usb_device *udev)
 		break;
 
 	case USB_STATE_ADDRESSED:
-		if (sc->sc_hw.devs[index].state == XHCI_ST_ADDRESSED)
+		if (sc->sc_hw.devs[index]->state == XHCI_ST_ADDRESSED)
 			break;
 
-		sc->sc_hw.devs[index].state = XHCI_ST_ADDRESSED;
-		sc->sc_hw.devs[index].ep_configured = 3U;
+		sc->sc_hw.devs[index]->state = XHCI_ST_ADDRESSED;
+		sc->sc_hw.devs[index]->ep_configured = 3U;
 
 		/* set configure mask to slot only */
 		xhci_configure_mask(udev, 1, 0);
@@ -4489,7 +4804,7 @@ xhci_device_state_change(struct usb_device *udev)
 		break;
 
 	case USB_STATE_CONFIGURED:
-		if (sc->sc_hw.devs[index].state == XHCI_ST_CONFIGURED) {
+		if (sc->sc_hw.devs[index]->state == XHCI_ST_CONFIGURED) {
 			/* deconfigure all endpoints, except EP0 */
 			err = xhci_cmd_configure_ep(sc, 0, 1, index);
 
@@ -4500,13 +4815,13 @@ xhci_device_state_change(struct usb_device *udev)
 		}
 
 		/* set configured state */
-		sc->sc_hw.devs[index].state = XHCI_ST_CONFIGURED;
-		sc->sc_hw.devs[index].ep_configured = 3U;
+		sc->sc_hw.devs[index]->state = XHCI_ST_CONFIGURED;
+		sc->sc_hw.devs[index]->ep_configured = 3U;
 
 		/* reset number of contexts */
-		sc->sc_hw.devs[index].context_num = 0;
+		sc->sc_hw.devs[index]->context_num = 0;
 
-		usbd_get_page(&sc->sc_hw.devs[index].input_pc, 0, &buf_inp);
+		usbd_get_page(&sc->sc_hw.devs[index]->input_pc, 0, &buf_inp);
 
 		xhci_configure_mask(udev, 3, 0);
 
@@ -4537,9 +4852,9 @@ xhci_set_endpoint_mode(struct usb_device *udev, struct usb_endpoint *ep,
 	case USB_EP_MODE_DEFAULT:
 		return (0);
 	case USB_EP_MODE_STREAMS:
-		if (xhcistreams == 0 || 
+		if (xhcistreams == 0 ||
 		    (ep->edesc->bmAttributes & UE_XFERTYPE) != UE_BULK ||
-		    udev->speed != USB_SPEED_SUPER)
+		    udev->speed < USB_SPEED_SUPER)
 			return (USB_ERR_INVAL);
 		return (0);
 	default:

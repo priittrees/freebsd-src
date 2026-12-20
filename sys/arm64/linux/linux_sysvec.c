@@ -98,7 +98,7 @@ static void	linux_vdso_deinstall(const void *param);
 static void	linux_vdso_reloc(char *mapping, Elf_Addr offset);
 static void	linux_set_syscall_retval(struct thread *td, int error);
 static int	linux_fetch_syscall_args(struct thread *td);
-static void	linux_exec_setregs(struct thread *td, struct image_params *imgp,
+static int	linux_exec_setregs(struct thread *td, struct image_params *imgp,
 		    uintptr_t stack);
 static void	linux_exec_sysvec_init(void *param);
 static int	linux_on_exec_vmspace(struct proc *p,
@@ -164,7 +164,7 @@ linux64_arch_copyout_auxargs(struct image_params *imgp, Elf_Auxinfo **pos)
 /*
  * Reset registers to default values on exec.
  */
-static void
+static int
 linux_exec_setregs(struct thread *td, struct image_params *imgp,
     uintptr_t stack)
 {
@@ -187,6 +187,7 @@ linux_exec_setregs(struct thread *td, struct image_params *imgp,
 	 * Clear debug register state. It is not applicable to the new process.
 	 */
 	bzero(&pcb->pcb_dbg_regs, sizeof(pcb->pcb_dbg_regs));
+	return (0);
 }
 
 static bool
@@ -448,8 +449,7 @@ struct sysentvec elf_linux_sysvec = {
 	.sv_setregs	= linux_exec_setregs,
 	.sv_fixlimit	= NULL,
 	.sv_maxssiz	= NULL,
-	.sv_flags	= SV_ABI_LINUX | SV_LP64 | SV_SHP | SV_SIG_DISCIGN |
-	    SV_SIG_WAITNDQ | SV_TIMEKEEP,
+	.sv_flags	= SV_ABI_LINUX_FLAGS | SV_LP64,
 	.sv_set_syscall_retval = linux_set_syscall_retval,
 	.sv_fetch_syscall_args = linux_fetch_syscall_args,
 	.sv_syscallnames = linux_syscallnames,
@@ -462,6 +462,7 @@ struct sysentvec elf_linux_sysvec = {
 	.sv_hwcap2	= &linux_elf_hwcap2,
 	.sv_hwcap3	= &linux_elf_hwcap3,
 	.sv_hwcap4	= &linux_elf_hwcap4,
+	.sv_onexec_old	= linux_on_exec_old,
 	.sv_onexec	= linux_on_exec_vmspace,
 	.sv_onexit	= linux_on_exit,
 	.sv_ontdexit	= linux_thread_dtor,
@@ -601,7 +602,8 @@ static const Elf64_Brandinfo linux_glibc2brand = {
 	.sysvec		= &elf_linux_sysvec,
 	.interp_newpath	= NULL,
 	.brand_note	= &linux64_brandnote,
-	.flags		= BI_CAN_EXEC_DYN | BI_BRAND_NOTE
+	.flags		= BI_CAN_EXEC_DYN | BI_BRAND_NOTE |
+	    LINUX_BI_FUTEX_REQUEUE,
 };
 
 const Elf64_Brandinfo *linux_brandlist[] = {

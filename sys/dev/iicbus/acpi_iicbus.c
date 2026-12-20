@@ -36,10 +36,8 @@
 
 #include <machine/resource.h>
 
-#include <contrib/dev/acpica/include/acpi.h>
-#include <contrib/dev/acpica/include/accommon.h>
-#include <contrib/dev/acpica/include/amlcode.h>
 #include <dev/acpica/acpivar.h>
+#include <contrib/dev/acpica/include/amlcode.h>
 
 #include <dev/iicbus/iiconf.h>
 #include <dev/iicbus/iicbus.h>
@@ -73,6 +71,7 @@ struct acpi_iicbus_softc {
 struct acpi_iicbus_ivars {
 	struct iicbus_ivar	super_ivar;
 	ACPI_HANDLE		handle;
+	struct acpi_device	ad;	/* _DSD cache */
 };
 
 static int install_space_handler = 1;
@@ -518,7 +517,13 @@ acpi_iicbus_enumerate_child(ACPI_HANDLE handle, UINT32 level,
 		return (AE_OK);
 	}
 
-	iicbus_set_addr(child, sb.SlaveAddress);
+	/*
+	 * ACPI reports the 7-bit slave address; iicbus(4) stores and passes
+	 * around the 8-bit form, as ofw_iicbus(4) does when it shifts a
+	 * device-tree "reg" value.  The AML space handler above already
+	 * shifts for the same reason.
+	 */
+	iicbus_set_addr(child, sb.SlaveAddress << 1);
 	acpi_set_handle(child, handle);
 	(void)acpi_iicbus_parse_resources(handle, child);
 
@@ -670,8 +675,30 @@ acpi_iicbus_child_deleted(device_t bus, device_t child)
 {
 	struct acpi_iicbus_ivars *devi = device_get_ivars(child);
 
+	if (devi == NULL)
+		return;
 	if (acpi_get_device(devi->handle) == child)
 		AcpiDetachData(devi->handle, acpi_fake_objhandler);
+	if (devi->ad.dsd.Pointer != NULL)
+		AcpiOsFree(devi->ad.dsd.Pointer);
+	iicbus_child_deleted(bus, child);
+}
+
+static ssize_t
+acpi_iicbus_get_property(device_t bus, device_t child, const char *propname,
+    void *propvalue, size_t size, device_property_type_t type)
+{
+	struct acpi_iicbus_ivars *devi;
+
+	/* Deeper devices do not carry our ivars. */
+	if (device_get_parent(child) != bus)
+		return (-1);
+	devi = device_get_ivars(child);
+	if (devi->handle == NULL)
+		return (-1);
+	devi->ad.ad_handle = devi->handle;
+	return (acpi_ad_get_property(&devi->ad, propname, propvalue, size,
+	    type));
 }
 
 static int
@@ -765,6 +792,7 @@ static device_method_t acpi_iicbus_methods[] = {
 	DEVMETHOD(bus_child_location,	acpi_iicbus_child_location),
 	DEVMETHOD(bus_child_pnpinfo,	acpi_iicbus_child_pnpinfo),
 	DEVMETHOD(bus_get_device_path,	acpi_get_acpi_device_path),
+	DEVMETHOD(bus_get_property,	acpi_iicbus_get_property),
 
 	DEVMETHOD_END,
 };

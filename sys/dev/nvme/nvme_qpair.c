@@ -814,34 +814,19 @@ nvme_abort_complete(void *arg, const struct nvme_completion *status)
 	struct nvme_tracker     *tr = arg;
 
 	/*
-	 * If cdw0 bit 0 == 1, the controller was not able to abort the command
-	 * we requested.  We still need to check the active tracker array, to
-	 * cover race where I/O timed out at same time controller was completing
-	 * the I/O. An abort command always is on the admin queue, but affects
-	 * either an admin or an I/O queue, so take the appropriate qpair lock
-	 * for the original command's queue, since we'll need it to avoid races
-	 * with the completion code and to complete the command manually.
+	 * On IANP or Abort failure the command may still complete through
+	 * a deferred abort: the tracker stays live to keep its CID
+	 * reserved, and the timeout handler escalates to a reset.
 	 */
+	atomic_subtract_int(&tr->qpair->ctrlr->outstanding_aborts, 1);
 	mtx_lock(&tr->qpair->lock);
-	if ((status->cdw0 & 1) == 1 && tr->qpair->act_tr[tr->cid] != NULL) {
-		/*
-		 * An I/O has timed out, and the controller was unable to abort
-		 * it for some reason.  And we've not processed a completion for
-		 * it yet. Construct a fake completion status, and then complete
-		 * the I/O's tracker manually.
-		 */
+	if ((nvme_completion_is_error(status) || (status->cdw0 & 1) == 1) &&
+	    tr->qpair->act_tr[tr->cid] == tr &&
+	    tr->abort_state == NVME_ABORT_SENT) {
 		nvme_printf(tr->qpair->ctrlr,
-		    "abort command failed, aborting command manually\n");
-		nvme_qpair_manual_complete_tracker(tr,
-		    NVME_SCT_GENERIC, NVME_SC_ABORTED_BY_REQUEST, 0, ERROR_PRINT_ALL);
+		    "abort command failed, resetting on next timeout pass\n");
+		tr->abort_state = NVME_ABORT_FAILED;
 	}
-	/*
-	 * XXX We don't check status for the possible 'Could not abort because
-	 * excess aborts were submitted to the controller'. We don't prevent
-	 * that, either. Document for the future here, since the standard is
-	 * squishy and only says 'may generate' but implies anything is possible
-	 * including hangs if you exceed the ACL.
-	 */
 	mtx_unlock(&tr->qpair->lock);
 }
 
@@ -851,11 +836,13 @@ nvme_qpair_timeout(void *arg)
 	struct nvme_qpair	*qpair = arg;
 	struct nvme_controller	*ctrlr = qpair->ctrlr;
 	struct nvme_tracker	*tr;
+	struct nvme_tracker	*abort_tr[NVME_MAX_ABORTS_PER_PASS];
 	sbintime_t		now;
 	bool			idle = true;
 	bool			is_admin = qpair == &ctrlr->adminq;
 	bool			fast;
 	uint32_t		csts;
+	u_int			i, naborts;
 	uint8_t			cfs;
 
 	mtx_assert(&qpair->recovery, MA_OWNED);
@@ -969,6 +956,7 @@ do_reset:
 		 */
 		mtx_lock(&qpair->lock);
 		idle = true;
+		naborts = 0;
 		TAILQ_FOREACH(tr, &qpair->outstanding_tr, tailq) {
 			/*
 			 * Skip async commands, they are posted to the card for
@@ -992,6 +980,7 @@ do_reset:
 			 * Timeout expired, abort it or reset controller.
 			 */
 			if (ctrlr->enable_aborts &&
+			    tr->abort_state == NVME_ABORT_NONE &&
 			    tr->req->cb_fn != nvme_abort_complete) {
 				/*
 				 * This isn't an abort command, ask for a
@@ -999,9 +988,11 @@ do_reset:
 				 * queue which will reset the card if it
 				 * times out.
 				 */
-				nvme_ctrlr_cmd_abort(ctrlr,
-				    qpair->cid_base + tr->cid, qpair->id,
-				    nvme_abort_complete, tr);
+				if (naborts < nitems(abort_tr))
+					abort_tr[naborts++] = tr;
+			} else if (ctrlr->enable_aborts &&
+			    tr->abort_state == NVME_ABORT_SENT) {
+				continue;
 			} else {
 				/*
 				 * We have a live command in the card (either
@@ -1012,7 +1003,33 @@ do_reset:
 				goto do_reset;
 			}
 		}
+		for (i = 0; i < naborts; i++) {
+			if (atomic_fetchadd_int(&ctrlr->outstanding_aborts,
+			    1) > (int)ctrlr->cdata.acl) {
+				atomic_subtract_int(
+				    &ctrlr->outstanding_aborts, 1);
+				break;
+			}
+			abort_tr[i]->abort_state = NVME_ABORT_SENT;
+		}
+		naborts = i;
 		mtx_unlock(&qpair->lock);
+
+		for (i = 0; i < naborts; i++) {
+			tr = abort_tr[i];
+			if (nvme_ctrlr_cmd_abort(ctrlr,
+			    qpair->cid_base + tr->cid, qpair->id,
+			    nvme_abort_complete, tr) == 0)
+				continue;
+
+			/* Not sent; retry on a later pass. */
+			mtx_lock(&qpair->lock);
+			if (qpair->act_tr[tr->cid] == tr &&
+			    tr->abort_state == NVME_ABORT_SENT)
+				tr->abort_state = NVME_ABORT_NONE;
+			mtx_unlock(&qpair->lock);
+			atomic_subtract_int(&ctrlr->outstanding_aborts, 1);
+		}
 		break;
 
 	case RECOVERY_WAITING:
@@ -1048,22 +1065,28 @@ nvme_qpair_submit_tracker(struct nvme_qpair *qpair, struct nvme_tracker *tr)
 {
 	struct nvme_request	*req;
 	struct nvme_controller	*ctrlr;
-	int timeout;
+	uint32_t timeout_ms;
 
 	mtx_assert(&qpair->lock, MA_OWNED);
 
 	req = tr->req;
 	qpair->act_tr[tr->cid] = tr;
+	tr->abort_state = NVME_ABORT_NONE;
 	ctrlr = qpair->ctrlr;
 
-	if (req->timeout) {
+	if (req->timeout_ms != NVME_TIMEOUT_NONE) {
 		if (req->cb_fn == nvme_completion_poll_cb)
-			timeout = 1;
+			timeout_ms = 1000;
+		else if (req->timeout_ms != NVME_TIMEOUT_DEFAULT)
+			timeout_ms = req->timeout_ms;
+		else if (qpair->id == 0 && req->cmd.opc == NVME_OPC_FORMAT_NVM)
+			timeout_ms = ctrlr->format_timeout_period * 1000;
 		else if (qpair->id == 0)
-			timeout = ctrlr->admin_timeout_period;
+			timeout_ms = ctrlr->admin_timeout_period * 1000;
 		else
-			timeout = ctrlr->timeout_period;
-		tr->deadline = getsbinuptime() + timeout * SBT_1S;
+			timeout_ms = ctrlr->timeout_period * 1000;
+		tr->deadline = getsbinuptime() +
+		    (sbintime_t)timeout_ms * SBT_1MS;
 		if (!qpair->timer_armed) {
 			qpair->timer_armed = true;
 			callout_reset_sbt_on(&qpair->timer, SBT_1S / 2, SBT_1S / 2,

@@ -62,6 +62,7 @@
 #include <sys/zil.h>
 #include <sys/sa_impl.h>
 #include <linux/mm_compat.h>
+#include <linux/pagemap_compat.h>
 
 /*
  * Programming rules.
@@ -221,8 +222,6 @@ zfs_close(struct inode *ip, int flag, cred_t *cr)
 	return (0);
 }
 
-#if defined(_KERNEL)
-
 static int zfs_fillpage(struct inode *ip, struct page *pp);
 
 /*
@@ -240,6 +239,17 @@ update_pages(znode_t *zp, int64_t start, int len, objset_t *os)
 		uint64_t nbytes = MIN(PAGE_SIZE - off, len);
 
 		struct page *pp = find_lock_page(mp, start >> PAGE_SHIFT);
+		if (pp != NULL && !PageUptodate(pp) && !PageDirty(pp)) {
+			/*
+			 * Nobody has filled this page yet.  Copying in only
+			 * the bytes written here would mark the rest of it up
+			 * to date.  Its filler needs the range lock our caller
+			 * holds as writer, so it will read this data instead.
+			 */
+			unlock_page(pp);
+			put_page(pp);
+			pp = NULL;
+		}
 		if (pp) {
 			if (mapping_writably_mapped(mp))
 				flush_dcache_page(pp);
@@ -354,8 +364,6 @@ mappedread(znode_t *zp, int nbytes, zfs_uio_t *uio)
 
 	return (error);
 }
-#endif /* _KERNEL */
-
 static unsigned long zfs_delete_blocks = DMU_MAX_DELETEBLKCNT;
 
 /*
@@ -613,7 +621,7 @@ zfs_get_name(znode_t *dzp, char *name, znode_t *zp)
 int
 zfs_create_idmap(znode_t *dzp, char *name, vattr_t *vap, int excl,
     int mode, znode_t **zpp, cred_t *cr, int flag, vsecattr_t *vsecp,
-    zidmap_t *idmap)
+    const zidmap_t *idmap)
 {
 	znode_t		*zp;
 	zfsvfs_t	*zfsvfs = ZTOZSB(dzp);
@@ -622,8 +630,8 @@ zfs_create_idmap(znode_t *dzp, char *name, vattr_t *vap, int excl,
 	zfs_dirlock_t	*dl;
 	dmu_tx_t	*tx;
 	int		error;
-	uid_t		uid;
-	gid_t		gid;
+	uid_t		uid = crgetuid(cr);
+	gid_t		gid = crgetgid(cr);
 	zfs_acl_ids_t   acl_ids;
 	boolean_t	fuid_dirtied;
 	boolean_t	have_acl = B_FALSE;
@@ -634,10 +642,6 @@ zfs_create_idmap(znode_t *dzp, char *name, vattr_t *vap, int excl,
 	 * If we have an ephemeral id, ACL, or XVATTR then
 	 * make sure file system is at proper version
 	 */
-
-	gid = crgetgid(cr);
-	uid = crgetuid(cr);
-
 	if (zfsvfs->z_use_fuids == B_FALSE &&
 	    (vsecp || IS_EPHEMERAL(uid) || IS_EPHEMERAL(gid)))
 		return (SET_ERROR(EINVAL));
@@ -657,8 +661,8 @@ zfs_create_idmap(znode_t *dzp, char *name, vattr_t *vap, int excl,
 	}
 
 	if (vap->va_mask & ATTR_XVATTR) {
-		if ((error = secpolicy_xvattr((xvattr_t *)vap,
-		    crgetuid(cr), cr, vap->va_mode)) != 0) {
+		if ((error = secpolicy_xvattr((xvattr_t *)vap, uid, cr,
+		    vap->va_mode)) != 0) {
 			zfs_exit(zfsvfs, FTAG);
 			return (error);
 		}
@@ -839,17 +843,18 @@ out:
 	if (dl)
 		zfs_dirent_unlock(dl);
 
-	if (error) {
-		if (zp)
-			zrele(zp);
-	} else {
+	if (error == 0) {
 		zfs_znode_update_vfs(dzp);
 		zfs_znode_update_vfs(zp);
-		*zpp = zp;
+
+		if (zfsvfs->z_os->os_sync == ZFS_SYNC_ALWAYS)
+			error = zil_commit(zilog, 0);
 	}
 
-	if (error == 0 && zfsvfs->z_os->os_sync == ZFS_SYNC_ALWAYS)
-		error = zil_commit(zilog, 0);
+	if (error == 0)
+		*zpp = zp;
+	else if (zp != NULL)
+		zrele(zp);
 
 	zfs_exit(zfsvfs, FTAG);
 	return (error);
@@ -865,7 +870,7 @@ zfs_create(znode_t *dzp, char *name, vattr_t *vap, int excl,
 int
 zfs_tmpfile_idmap(struct inode *dip, vattr_t *vap, int excl,
     int mode, struct inode **ipp, cred_t *cr, int flag, vsecattr_t *vsecp,
-    zidmap_t *idmap)
+    const zidmap_t *idmap)
 {
 	(void) excl, (void) mode, (void) flag;
 	znode_t		*zp = NULL, *dzp = ITOZ(dip);
@@ -873,8 +878,8 @@ zfs_tmpfile_idmap(struct inode *dip, vattr_t *vap, int excl,
 	objset_t	*os;
 	dmu_tx_t	*tx;
 	int		error;
-	uid_t		uid;
-	gid_t		gid;
+	uid_t		uid = crgetuid(cr);
+	gid_t		gid = crgetgid(cr);
 	zfs_acl_ids_t   acl_ids;
 	uint64_t	projid = ZFS_DEFAULT_PROJID;
 	boolean_t	fuid_dirtied;
@@ -885,10 +890,6 @@ zfs_tmpfile_idmap(struct inode *dip, vattr_t *vap, int excl,
 	 * If we have an ephemeral id, ACL, or XVATTR then
 	 * make sure file system is at proper version
 	 */
-
-	gid = crgetgid(cr);
-	uid = crgetuid(cr);
-
 	if (zfsvfs->z_use_fuids == B_FALSE &&
 	    (vsecp || IS_EPHEMERAL(uid) || IS_EPHEMERAL(gid)))
 		return (SET_ERROR(EINVAL));
@@ -898,8 +899,8 @@ zfs_tmpfile_idmap(struct inode *dip, vattr_t *vap, int excl,
 	os = zfsvfs->z_os;
 
 	if (vap->va_mask & ATTR_XVATTR) {
-		if ((error = secpolicy_xvattr((xvattr_t *)vap,
-		    crgetuid(cr), cr, vap->va_mode)) != 0) {
+		if ((error = secpolicy_xvattr((xvattr_t *)vap, uid, cr,
+		    vap->va_mode)) != 0) {
 			zfs_exit(zfsvfs, FTAG);
 			return (error);
 		}
@@ -1255,7 +1256,7 @@ out:
  */
 int
 zfs_mkdir_idmap(znode_t *dzp, char *dirname, vattr_t *vap, znode_t **zpp,
-    cred_t *cr, int flags, vsecattr_t *vsecp, zidmap_t *idmap)
+    cred_t *cr, int flags, vsecattr_t *vsecp, const zidmap_t *idmap)
 {
 	znode_t		*zp;
 	zfsvfs_t	*zfsvfs = ZTOZSB(dzp);
@@ -1265,7 +1266,7 @@ zfs_mkdir_idmap(znode_t *dzp, char *dirname, vattr_t *vap, znode_t **zpp,
 	dmu_tx_t	*tx;
 	int		error;
 	int		zf = ZNEW;
-	uid_t		uid;
+	uid_t		uid = crgetuid(cr);
 	gid_t		gid = crgetgid(cr);
 	zfs_acl_ids_t   acl_ids;
 	boolean_t	fuid_dirtied;
@@ -1277,8 +1278,6 @@ zfs_mkdir_idmap(znode_t *dzp, char *dirname, vattr_t *vap, znode_t **zpp,
 	 * If we have an ephemeral id, ACL, or XVATTR then
 	 * make sure file system is at proper version
 	 */
-
-	uid = crgetuid(cr);
 	if (zfsvfs->z_use_fuids == B_FALSE &&
 	    (vsecp || IS_EPHEMERAL(uid) || IS_EPHEMERAL(gid)))
 		return (SET_ERROR(EINVAL));
@@ -1304,8 +1303,8 @@ zfs_mkdir_idmap(znode_t *dzp, char *dirname, vattr_t *vap, znode_t **zpp,
 		zf |= ZCILOOK;
 
 	if (vap->va_mask & ATTR_XVATTR) {
-		if ((error = secpolicy_xvattr((xvattr_t *)vap,
-		    crgetuid(cr), cr, vap->va_mode)) != 0) {
+		if ((error = secpolicy_xvattr((xvattr_t *)vap, uid, cr,
+		    vap->va_mode)) != 0) {
 			zfs_exit(zfsvfs, FTAG);
 			return (error);
 		}
@@ -1400,8 +1399,6 @@ top:
 	if (fuid_dirtied)
 		zfs_fuid_sync(zfsvfs, tx);
 
-	*zpp = zp;
-
 	txtype = zfs_log_create_txtype(Z_DIR, vsecp, vap);
 	if (flags & FIGNORECASE)
 		txtype |= TX_CI;
@@ -1415,16 +1412,19 @@ out:
 
 	zfs_dirent_unlock(dl);
 
-	if (error != 0) {
-		zrele(zp);
-	} else {
+	if (error == 0) {
 		zfs_znode_update_vfs(dzp);
 		zfs_znode_update_vfs(zp);
 
 		if (zfsvfs->z_os->os_sync == ZFS_SYNC_ALWAYS)
 			error = zil_commit(zilog, 0);
-
 	}
+
+	if (error == 0)
+		*zpp = zp;
+	else
+		zrele(zp);
+
 	zfs_exit(zfsvfs, FTAG);
 	return (error);
 }
@@ -1739,7 +1739,7 @@ out:
  *	RETURN:	0 (always succeeds)
  */
 int
-zfs_getattr_fast(zidmap_t *idmap, u32 request_mask, struct inode *ip,
+zfs_getattr_fast(const zidmap_t *idmap, u32 request_mask, struct inode *ip,
     struct kstat *sp)
 {
 	znode_t *zp = ITOZ(ip);
@@ -1773,16 +1773,66 @@ zfs_getattr_fast(zidmap_t *idmap, u32 request_mask, struct inode *ip,
 		sp->blksize = zfsvfs->z_max_blksz;
 	}
 
+#ifdef STATX_CHANGE_COOKIE
+	if (request_mask & STATX_CHANGE_COOKIE) {
+		/*
+		 * knfsd uses the STATX_CHANGE_COOKIE to surface to clients
+		 * change_info4 data, which is used to implement NFS client
+		 * name caching (see RFC 8881 Section 10.8). This number
+		 * should always increase with changes and should not be
+		 * reused. We cannot simply present ctime here because
+		 * ZFS uses a coarse timer to set them, which may cause
+		 * clients to fail to detect changes and invalidate cache.
+		 *
+		 * z_seq is a per-file 64-bit counter bumped on every change
+		 * and persisted across znode eviction, so it is presented
+		 * directly as a monotonic change cookie. Files that predate
+		 * persistence are seeded from ctime on load so the cookie
+		 * never moves backward across the upgrade.
+		 *
+		 * STATX_ATTR_CHANGE_MONOTONIC is advertised
+		 * to prevent knfsd from generating the change cookie
+		 * based on ctime. C.f. nfsd4_change_attribute in
+		 * fs/nfsd/nfsfh.c.
+		 *
+		 * The cookie is read here, under z_lock and the teardown
+		 * lock. setattr, ACL changes and link/unlink store their
+		 * changes and bump z_seq under z_lock, so the cookie
+		 * returned always matches the attributes returned with it.
+		 */
+		sp->change_cookie = atomic_load_64(&zp->z_seq);
+		sp->attributes |= STATX_ATTR_CHANGE_MONOTONIC;
+		sp->result_mask |= STATX_CHANGE_COOKIE;
+	}
+#endif
+
 	mutex_exit(&zp->z_lock);
+
+#ifdef STATX_BTIME
+	if (request_mask & STATX_BTIME) {
+		sp->btime = zp->z_btime;
+		sp->result_mask |= STATX_BTIME;
+	}
+#endif
 
 	/*
 	 * Required to prevent NFS client from detecting different inode
 	 * numbers of snapshot root dentry before and after snapshot mount.
+	 * Likewise report the snapshot creation time as the birth time,
+	 * matching the unmounted '.zfs/snapshot/<name>' directory.
 	 */
 	if (zfsvfs->z_issnap) {
-		if (ip->i_sb->s_root->d_inode == ip)
+		if (ip->i_sb->s_root->d_inode == ip) {
 			sp->ino = ZFSCTL_INO_SNAPDIRS -
 			    dmu_objset_id(zfsvfs->z_os);
+#ifdef STATX_BTIME
+			if (request_mask & STATX_BTIME) {
+				sp->btime.tv_sec = dsl_get_creation(
+				    dmu_objset_ds(zfsvfs->z_os));
+				sp->btime.tv_nsec = 0;
+			}
+#endif
+		}
 	}
 
 	zfs_exit(zfsvfs, FTAG);
@@ -1823,7 +1873,7 @@ zfs_setattr_dir(znode_t *dzp)
 	while ((err = zap_cursor_retrieve(&zc, zap)) == 0) {
 		count = 0;
 		if (zap->za_integer_length != 8 || zap->za_num_integers != 1) {
-			err = ENXIO;
+			err = SET_ERROR(ENXIO);
 			break;
 		}
 
@@ -1944,7 +1994,7 @@ next:
  */
 int
 zfs_setattr_idmap(znode_t *zp, vattr_t *vap, int flags, cred_t *cr,
-    zidmap_t *idmap)
+    const zidmap_t *idmap)
 {
 	struct inode	*ip;
 	zfsvfs_t	*zfsvfs = ZTOZSB(zp);
@@ -2102,8 +2152,12 @@ top:
 		 * block if there are locks present... this
 		 * should be addressed in openat().
 		 */
-		/* XXX - would it be OK to generate a log record here? */
-		err = zfs_freesp(zp, vap->va_size, 0, 0, FALSE);
+		/*
+		 * Log the size change as TX_TRUNCATE under the range lock
+		 * that covers it, not in TX_SETATTR below: a write logged in
+		 * between would be cut off when TX_SETATTR is replayed.
+		 */
+		err = zfs_freesp(zp, vap->va_size, 0, 0, TRUE);
 		if (err)
 			goto out3;
 	}
@@ -2124,8 +2178,8 @@ top:
 		int	idmask = (mask & (ATTR_UID|ATTR_GID));
 		int	take_owner;
 		int	take_group;
-		uid_t	uid;
-		gid_t	gid;
+		uid_t	owner;
+		gid_t	group;
 
 		/*
 		 * NOTE: even if a new mode is being set,
@@ -2139,13 +2193,13 @@ top:
 		 * Take ownership or chgrp to group we are a member of
 		 */
 
-		uid = zfs_uid_to_vfsuid(idmap, zfs_i_user_ns(ip),
+		owner = zfs_uid_to_vfsuid(idmap, zfs_i_user_ns(ip),
 		    vap->va_uid);
-		gid = zfs_gid_to_vfsgid(idmap, zfs_i_user_ns(ip),
+		group = zfs_gid_to_vfsgid(idmap, zfs_i_user_ns(ip),
 		    vap->va_gid);
-		take_owner = (mask & ATTR_UID) && (uid == crgetuid(cr));
+		take_owner = (mask & ATTR_UID) && (owner == crgetuid(cr));
 		take_group = (mask & ATTR_GID) &&
-		    zfs_groupmember(zfsvfs, gid, cr);
+		    zfs_groupmember(zfsvfs, group, cr);
 
 		/*
 		 * If both ATTR_UID and ATTR_GID are set then take_owner and
@@ -2354,7 +2408,7 @@ top:
 		    zfs_id_overquota(zfsvfs, DMU_PROJECTUSED_OBJECT, projid)) {
 			if (attrzp)
 				zrele(attrzp);
-			err = EDQUOT;
+			err = SET_ERROR(EDQUOT);
 			goto out2;
 		}
 	}
@@ -2367,7 +2421,7 @@ top:
 
 		if (ZTOZSB(zp)->z_acl_mode == ZFS_ACL_RESTRICTED &&
 		    !(zp->z_pflags & ZFS_ACL_TRIVIAL)) {
-			err = EPERM;
+			err = SET_ERROR(EPERM);
 			goto out;
 		}
 
@@ -2613,10 +2667,18 @@ top:
 		zfs_fuid_sync(zfsvfs, tx);
 
 	if (mask != 0) {
-		zfs_log_setattr(zilog, tx, TX_SETATTR, zp, vap, mask, fuidp);
 		/*
-		 * ATTR_MODE bumps via zfs_aclset_common -> tstamp_update_setup;
-		 * ATTR_SIZE goes through zfs_freesp(log=FALSE) which does not.
+		 * zfs_freesp() has logged the size.  Log the mtime that
+		 * ATTR_SIZE set above as ATTR_MTIME.
+		 */
+		uint_t log_mask = mask;
+
+		if (log_mask & ATTR_SIZE)
+			log_mask = (log_mask & ~ATTR_SIZE) | ATTR_MTIME;
+		zfs_log_setattr(zilog, tx, TX_SETATTR, zp, vap, log_mask,
+		    fuidp);
+		/*
+		 * ATTR_MODE bumps via zfs_aclset_common -> tstamp_update_setup.
 		 */
 		if (!(mask & ATTR_MODE))
 			atomic_inc_64(&zp->z_seq);
@@ -2802,7 +2864,8 @@ zfs_rename_lock(znode_t *szp, znode_t *tdzp, znode_t *sdzp, zfs_zlock_t **zlpp)
  */
 int
 zfs_rename_idmap(znode_t *sdzp, char *snm, znode_t *tdzp, char *tnm,
-    cred_t *cr, int flags, uint64_t rflags, vattr_t *wo_vap, zidmap_t *idmap)
+    cred_t *cr, int flags, uint64_t rflags, vattr_t *wo_vap,
+    const zidmap_t *idmap)
 {
 	znode_t		*szp, *tzp;
 	zfsvfs_t	*zfsvfs = ZTOZSB(sdzp);
@@ -2981,7 +3044,7 @@ top:
 			rw_exit(&sdzp->z_name_lock);
 
 		if (strcmp(snm, "..") == 0)
-			serr = EINVAL;
+			serr = SET_ERROR(EINVAL);
 		zfs_exit(zfsvfs, FTAG);
 		return (serr);
 	}
@@ -2993,7 +3056,7 @@ top:
 			rw_exit(&sdzp->z_name_lock);
 
 		if (strcmp(tnm, "..") == 0)
-			terr = EINVAL;
+			terr = SET_ERROR(EINVAL);
 		zfs_exit(zfsvfs, FTAG);
 		return (terr);
 	}
@@ -3321,6 +3384,7 @@ commit_link_szp:
 		VERIFY0(zfs_drop_nlink(szp, tx, NULL));
 	goto commit;
 }
+
 int
 zfs_rename(znode_t *sdzp, char *snm, znode_t *tdzp, char *tnm,
     cred_t *cr, int flags, uint64_t rflags, vattr_t *wo_vap)
@@ -3349,7 +3413,7 @@ zfs_rename(znode_t *sdzp, char *snm, znode_t *tdzp, char *tnm,
  */
 int
 zfs_symlink_idmap(znode_t *dzp, char *name, vattr_t *vap, char *link,
-    znode_t **zpp, cred_t *cr, int flags, zidmap_t *idmap)
+    znode_t **zpp, cred_t *cr, int flags, const zidmap_t *idmap)
 {
 	znode_t		*zp;
 	zfs_dirlock_t	*dl;
@@ -3489,14 +3553,13 @@ top:
 
 	zfs_dirent_unlock(dl);
 
-	if (error == 0) {
-		*zpp = zp;
+	if (error == 0 && zfsvfs->z_os->os_sync == ZFS_SYNC_ALWAYS)
+		error = zil_commit(zilog, 0);
 
-		if (zfsvfs->z_os->os_sync == ZFS_SYNC_ALWAYS)
-			error = zil_commit(zilog, 0);
-	} else {
+	if (error == 0)
+		*zpp = zp;
+	else
 		zrele(zp);
-	}
 
 	zfs_exit(zfsvfs, FTAG);
 	return (error);
@@ -3827,8 +3890,10 @@ zfs_putpage(struct inode *ip, struct page *pp, struct writeback_control *wbc,
 	int		cnt = 0;
 	struct address_space *mapping;
 
-	if ((err = zfs_enter_verify_zp(zfsvfs, zp, FTAG)) != 0)
+	if ((err = zfs_enter_verify_zp(zfsvfs, zp, FTAG)) != 0) {
+		unlock_page(pp);
 		return (err);
+	}
 
 	ASSERT(PageLocked(pp));
 
@@ -3861,7 +3926,7 @@ zfs_putpage(struct inode *ip, struct page *pp, struct writeback_control *wbc,
 	    (zp->z_projid != ZFS_DEFAULT_PROJID &&
 	    zfs_id_overblockquota(zfsvfs, DMU_PROJECTUSED_OBJECT,
 	    zp->z_projid))) {
-		err = EDQUOT;
+		err = SET_ERROR(EDQUOT);
 	}
 #endif
 
@@ -4315,6 +4380,108 @@ zfs_getpage(struct inode *ip, struct page *pp)
 	return (error);
 }
 
+#ifndef HAVE_VFS_READPAGES
+/*
+ * Fill a readahead batch from one hold of the dbufs behind it, rather than
+ * one zfs_getpage() per page.
+ *
+ * The pages of the batch arrive locked, so the range lock is only tried:
+ * waiting for it with the batch held would deadlock against zfs_write() ->
+ * update_pages(), which holds the range lock and then locks pages. On
+ * contention, or anything else in the way, the pages not yet filled are
+ * left where they are, untaken. Every page taken from the batch is filled
+ * and marked up to date, so none is left behind locked out of its data.
+ */
+void
+zfs_getpages(struct inode *ip, struct readahead_control *ractl)
+{
+	znode_t *zp = ITOZ(ip);
+	zfsvfs_t *zfsvfs = ITOZSB(ip);
+	uint64_t off = readahead_pos(ractl);
+	uint64_t stop = off + readahead_length(ractl);
+	zfs_locked_range_t *lr;
+	uint64_t isize, filled = 0;
+
+	if (stop == off || zfs_enter_verify_zp(zfsvfs, zp, FTAG) != 0)
+		return;
+
+	lr = zfs_rangelock_tryenter(&zp->z_rangelock, off, stop - off,
+	    RL_READER);
+	if (lr == NULL)
+		goto out;
+
+	/*
+	 * A file of a single block whose size is not a power of two cannot
+	 * be held past the end of that block: read zeroes there, as
+	 * dmu_read() does.
+	 */
+	isize = i_size_read(ip);
+	if (!ISP2(zp->z_blksz))
+		isize = MIN(isize, zp->z_blksz);
+
+	while (off < stop) {
+		uint64_t limit = MIN(stop, off + DMU_MAX_ACCESS / 2);
+		uint64_t end = MIN(limit, isize);
+		dmu_buf_t **dbp = NULL;
+		int numbufs = 0, di = 0;
+
+		if (end > off && dmu_buf_hold_array_by_bonus(
+		    sa_get_db(zp->z_sa_hdl), off, end - off, B_TRUE, FTAG,
+		    &numbufs, &dbp, DMU_READ_PREFETCH) != 0)
+			break;
+
+		for (; off < limit; off += PAGE_SIZE) {
+			struct page *pp = readahead_page(ractl);
+			uint64_t pgoff = 0;
+			void *va;
+
+			if (pp == NULL) {
+				stop = off;
+				break;
+			}
+			ASSERT3U(page_offset(pp), ==, off);
+
+			va = kmap(pp);
+			while (pgoff < PAGE_SIZE && off + pgoff < end) {
+				dmu_buf_t *db;
+				uint64_t bufoff, tocpy;
+
+				ASSERT3S(di, <, numbufs);
+				db = dbp[di];
+				bufoff = off + pgoff - db->db_offset;
+				tocpy = MIN(db->db_size - bufoff,
+				    PAGE_SIZE - pgoff);
+				tocpy = MIN(tocpy, end - off - pgoff);
+				ASSERT(db->db_data != NULL);
+				memcpy((char *)va + pgoff,
+				    (char *)db->db_data + bufoff, tocpy);
+				pgoff += tocpy;
+				if (bufoff + tocpy == db->db_size)
+					di++;
+			}
+			if (pgoff < PAGE_SIZE)
+				memset((char *)va + pgoff, 0,
+				    PAGE_SIZE - pgoff);
+			kunmap(pp);
+
+			ClearPageError(pp);
+			SetPageUptodate(pp);
+			unlock_page(pp);
+			put_page(pp);
+			filled += pgoff;
+		}
+
+		dmu_buf_rele_array(dbp, numbufs, FTAG);
+	}
+
+	if (filled > 0)
+		dataset_kstats_update_read_kstats(&zfsvfs->z_kstat, filled);
+	zfs_rangelock_exit(lr);
+out:
+	zfs_exit(zfsvfs, FTAG);
+}
+#endif
+
 /*
  * Check ZFS specific permissions to memory map a section of a file.
  *
@@ -4481,7 +4648,6 @@ zfs_fid(struct inode *ip, fid_t *fidp)
 	return (0);
 }
 
-#if defined(_KERNEL)
 EXPORT_SYMBOL(zfs_open);
 EXPORT_SYMBOL(zfs_close);
 EXPORT_SYMBOL(zfs_lookup);
@@ -4507,4 +4673,3 @@ EXPORT_SYMBOL(zfs_map);
 
 module_param(zfs_delete_blocks, ulong, 0644);
 MODULE_PARM_DESC(zfs_delete_blocks, "Delete files larger than N blocks async");
-#endif

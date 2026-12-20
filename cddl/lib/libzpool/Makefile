@@ -138,6 +138,7 @@ KERNEL_C = \
 	uberblock.c \
 	unique.c \
 	vdev.c \
+	vdev_anyraid.c \
 	vdev_draid.c \
 	vdev_draid_rand.c \
 	vdev_file.c \
@@ -192,6 +193,7 @@ KERNEL_C = \
 	zio_checksum.c \
 	zio_compress.c \
 	zio_crypt.c \
+	zio_crypt_os_icp.c \
 	zio_inject.c \
 	zle.c \
 	zrlock.c \

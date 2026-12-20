@@ -111,6 +111,28 @@
 #define	EFER_AIBRSE	0x000200000	/* Automatic IBRS */
 
 /*
+ * Bits in AMD64 special registers. HWCR is 64 bits wide
+ */
+#define	HWCR_SMMLOCK			0x00000001	/* SMM code lock (R/W) */
+#define	HWCR_TLBCACHEDIS		0x00000008	/* Cacheable memory disable (R/W) */
+#define	HWCR_INVDWBINVD			0x00000010	/* INVD to WBINVD conversion (R/W) */
+#define	HWCR_ALLOWFERRONNE		0x00000080	/* Allow FERR on NE (R/W) */
+#define	HWCR_IGNNEEM			0x00000100	/* IGNNE port emulation enable (R/W) */
+#define	HWCR_MONMWAITDIS		0x00000200	/* MONITOR and MWAIT disable (R/W) */
+#define	HWCR_MONMWAITUSEREN		0x00000400	/* MONITOR/MWAIT user mode enable (R/W) */
+#define	HWCR_SMISPCYCDIS		0x00002000	/* SMI special bus cycle disable */
+#define	HWCR_RSMSPCYCDIS		0x00004000	/* RSM special bus cycle disable */
+#define	HWCR_WRAP32DIS			0x00020000	/* 32-bit address wrap disable (R/W) */
+#define	HWCR_MCSTATUSWREN		0x00040000	/* Machine check status write enable (R/W) */
+#define	HWCR_IOCFGGPFAULT		0x00100000	/* IO-space configuration causes a GP fault (R/W) */
+#define	HWCR_LOCKTSCTOCURRENTP0		0x00200000	/* Lock the TSC to the current P0 frequency (R/W) */
+#define	HWCR_TSCFREQSEL			0x01000000	/* TSC frequency select (R) */
+#define	HWCR_CPBDIS			0x02000000	/* Core performance boost disable (R/W) */
+#define	HWCR_EFFFREQCNTMWAIT		0x04000000	/* Effective frequency counting during mwait (R/W) */
+#define	HWCR_EFFFREQREADONLYLOCK	0x08000000	/* Read-only effective frequency counter lock */
+#define	HWCR_IRPERFEN			0x40000000	/* Enable instructions retired counter (R/W) */
+
+/*
  * Intel Extended Features registers
  */
 #define	XCR0	0		/* XFEATURE_ENABLED_MASK register */
@@ -380,6 +402,10 @@
 #define	CPUID_TYPE_INVAL	0
 #define	CPUID_TYPE_SMT		1
 #define	CPUID_TYPE_CORE		2
+#define	CPUID_TYPE_MODULE	3
+#define	CPUID_TYPE_TILE		4
+#define	CPUID_TYPE_DIE		5
+#define	CPUID_TYPE_DIEGRP	6
 
 /*
  * CPUID instruction 0xd Processor Extended State Enumeration Sub-leaf 1
@@ -466,6 +492,39 @@
 #define	AMDID_INVLPGB_MAXCNT	0x0000ffff
 #define	AMDID_RDPRU_SHIFT	16
 #define	AMDID_RDPRU_ID		0xffff0000
+
+/*
+ * AMD extended function 8000_0021h eax info (amd_extended_feature2)
+ */
+#define	AMDFE2_NO_NESTED_DATA_BP 0x00000001
+#define	AMDFE2_FSGSKGSBASE_NS	0x00000002
+#define	AMDFE2_LFENCE_SERIALIZE	0x00000004
+#define	AMDFE2_SMM_PGCFG_LOCK	0x00000008
+#define	AMDFE2_TLBSYNC_SFW_NO	0x00000010
+#define	AMDFE2_VERW_CLEAR	0x00000020
+#define	AMDFE2_NULL_SEL_CLR_BASE 0x00000040
+#define	AMDFE2_UAI		0x00000080
+#define	AMDFE2_AUTOIBRS		0x00000100
+#define	AMDFE2_NO_SMM_CTL_MSR	0x00000200
+#define	AMDFE2_L2TLB_SIZE_X32	0x00004000
+#define	AMDFE2_CPUID_USER_DIS	0x00020000
+#define	AMDFE2_PREFETCHI	0x00100000
+#define	AMDFE2_WORKLOAD_CLASS	0x00400000
+#define	AMDFE2_AVX512_BMM	0x00800000
+#define	AMDFE2_ERAPS		0x01000000
+#define	AMDFE2_SBPB		0x08000000
+#define	AMDFE2_IBPB_BRTYPE	0x10000000
+#define	AMDFE2_SRSO_NO		0x20000000
+#define	AMDFE2_SRSO_USER_KERNEL_NO 0x40000000
+#define	AMDFE2_SRSO_BP_SPEC_REDUCE 0x80000000
+
+/*
+ * AMD extended function 8000_0021h ecx info (amd_extended_feature2_ecx)
+ */
+#define	AMDFE2_ECX_TSA_SQ_NO	0x00000002
+#define	AMDFE2_ECX_TSA_L1_NO	0x00000004
+#define	AMDFE2_ECX_TSA_FILL_NO	0x00000080
+#define	AMDFE2_ECX_BTB_CTX_ISOLATION 0x00000100
 
 /*
  * CPUID instruction 7 Structured Extended Features, leaf 0 ebx info
@@ -559,6 +618,11 @@
 #define	CPUID_STDEXT4_NMISRC		0x00100000
 #define	CPUID_STDEXT4_LAM		0x04000000
 
+/*
+ * CPUID instruction 7 Structured Extended Features, leaf 1 ecx info
+ */
+#define	CPUID_STDEXT5_MSR_IMM		0x00000020
+
 /* CPUID_HYBRID_ID leaf 0x1a */
 #define	CPUID_HYBRID_CORE_MASK	0xff000000
 #define	CPUID_HYBRID_SMALL_CORE	0x20000000
@@ -575,9 +639,15 @@
 #define	IA32_ARCH_CAP_TSX_CTRL	0x00000080
 #define	IA32_ARCH_CAP_TAA_NO	0x00000100
 
+/* MSR IA32_CORE_CAP bits (platform) */
+#define	IA32_CORE_CAP_SPLITLOCK	0x00000020
+
 /* MSR IA32_TSX_CTRL bits */
 #define	IA32_TSX_CTRL_RTM_DISABLE	0x00000001
 #define	IA32_TSX_CTRL_TSX_CPUID_CLEAR	0x00000002
+
+/* MSR MEMORY_CTL platform bits */
+#define	MSR_MEMORY_CTL_SPLITLOCK	0x20000000
 
 /*
  * CPUID manufacturers identifiers
@@ -607,6 +677,7 @@
 #define	MSR_APICBASE		0x01b
 #define	MSR_EBL_CR_POWERON	0x02a
 #define	MSR_TEST_CTL		0x033
+#define	MSR_MEMORY_CTL		0x033	/* Platform, same index as TEST */
 #define	MSR_IA32_FEATURE_CONTROL 0x03a
 #define	MSR_IA32_SPEC_CTRL	0x048
 #define	MSR_IA32_PRED_CMD	0x049
@@ -618,6 +689,7 @@
 #define	MSR_PERFCTR0		0x0c1
 #define	MSR_PERFCTR1		0x0c2
 #define	MSR_PLATFORM_INFO	0x0ce
+#define	MSR_IA32_CORE_CAP	0x0cf
 #define	MSR_MPERF		0x0e7
 #define	MSR_APERF		0x0e8
 #define	MSR_IA32_EXT_CONFIG	0x0ee	/* Undocumented. Core Solo/Duo only */
@@ -714,6 +786,41 @@
 #define	MSR_IA32_HWP_INTERRUPT		0x773
 #define	MSR_IA32_HWP_REQUEST	0x774
 #define	MSR_IA32_HWP_STATUS	0x777
+
+/*
+ * C-state MSRs
+ *
+ * Grouped by applicable scope and ordered by C-states, the common value being
+ * listed first in the case of differing MSR indexes for different CPUs.  Only
+ * a single name is not suffixed with a particular CPU model for a given MSR
+ * index.
+ */
+/* Core scope. */
+#define	MSR_CORE_C1_RESIDENCY		0x660
+#define	MSR_CORE_C3_RESIDENCY		0x3fc
+#define	MSR_CORE_C6_RESIDENCY		0x3fd
+#define	MSR_CORE_C6_RESIDENCY_PHI	0x3ff
+#define	MSR_CORE_C7_RESIDENCY		0x3fe
+
+/* Module (cores sharing cache) scope. */
+#define	MSR_MC0_RESIDENCY_PHI		0x3fc
+/* Atom Silvermont, Airmont, and Gen12 and Gen13: 1MHz frequency, else TSC. */
+#define	MSR_MC6_RESIDENCY		0x664
+#define	MSR_MC6_RESIDENCY_PHI		0x3fd
+
+/* Package scope. */
+#define	MSR_PKG_CST_CONFIG_CONTROL	0x0e2
+#define	MSR_PKG_C2_RESIDENCY		0x60d
+#define	MSR_PKG_C2_RESIDENCY_ATOM	0x3f8	/* Atom 06_27h */
+#define	MSR_PKG_C3_RESIDENCY		0x3f8
+#define	MSR_PKG_C4_RESIDENCY_ATOM	0x3f9	/* Atom 06_27h */
+#define	MSR_PKG_C6_RESIDENCY		0x3f9
+/* Atom 06_27h, Silvermont, Airmont */
+#define	MSR_PKG_C6_RESIDENCY_ATOM	0x3fa
+#define	MSR_PKG_C7_RESIDENCY		0x3fa
+#define	MSR_PKG_C8_RESIDENCY		0x630
+#define	MSR_PKG_C9_RESIDENCY		0x631
+#define	MSR_PKG_C10_RESIDENCY		0x632
 
 /*
  * VMX MSRs
@@ -948,7 +1055,7 @@
 /* MSR IA32_FRED_CONFIG */
 #define	IA32_FRED_CONFIG_CSL_MASK			0x00000003
 #define	IA32_FRED_CONFIG_DECR_SSP			0x00000008
-#define	IA32_FRED_CONFIG_REDZONESZ_MASK			0x000000e0
+#define	IA32_FRED_CONFIG_REDZONESZ_MASK			0x000001c0
 #define	IA32_FRED_CONFIG_REDZONESZ_SHIFT		6
 #define	IA32_FRED_CONFIG_REDZONESZ_MULT			64
 #define	IA32_FRED_CONFIG_EXTINT_SLC_MASK		0x00000600
@@ -1240,6 +1347,7 @@
 #define	MSR_LSTAR	0xc0000082	/* long mode SYSCALL target rip */
 #define	MSR_CSTAR	0xc0000083	/* compat mode SYSCALL target rip */
 #define	MSR_SF_MASK	0xc0000084	/* syscall flags mask */
+#define	MSR_IRPERF	0xc00000e9	/* instructions retired performance count */
 #define	MSR_FSBASE	0xc0000100	/* base address of the %fs "segment" */
 #define	MSR_GSBASE	0xc0000101	/* base address of the %gs "segment" */
 #define	MSR_KGSBASE	0xc0000102	/* base address of the kernel %gs */
@@ -1281,6 +1389,10 @@
 #define	MSR_LS_CFG	0xc0011020
 #define	MSR_IC_CFG	0xc0011021	/* Instruction Cache Configuration */
 #define	MSR_DE_CFG	0xc0011029	/* Decode Configuration */
+#define	MSR_AMD_IBS_FETCH_CTL	0xc0011030
+#define	MSR_AMD_IBS_OP_CTL	0xc0011033
+#define	MSR_AMD_IBS_OP_CTL2	0xc001103e
+#define	MSR_AMD_IBS_FETCH_CTL2	0xc001103f
 
 /* MSR_AMDK8_IPM */
 #define	AMDK8_SMIONCMPHALT	(1ULL << 27)

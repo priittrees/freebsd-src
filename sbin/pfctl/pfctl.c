@@ -349,8 +349,9 @@ usage(void)
 	fprintf(stderr,
 "usage: %s [-AdeghMmNnOPqRSrvz] [-a anchor] [-D macro=value] [-F modifier]\n"
 	"\t[-f file] [-i interface] [-K host | network]\n"
-	"\t[-k host | network | gateway | label | id] [-o level] [-p device]\n"
-	"\t[-s modifier] [-t table -T command [address ...]] [-x level]\n",
+	"\t[-k host | network | gateway | label | id] [-l fd] [-o level]\n"
+	"\t[-p device] [-s modifier] [-t table -T command [address ...]]\n"
+	"\t[-x level]\n",
 	    __progname);
 
 	exit(1);
@@ -620,18 +621,24 @@ pfctl_flush_nat(int dev, int opts, char *anchorname)
 int
 pfctl_clear_altq(int dev, int opts)
 {
-	struct pfr_buffer t;
+	struct pfctl_trans *t;
 
 	if (!altqsupport)
 		return (-1);
-	memset(&t, 0, sizeof(t));
-	t.pfrb_type = PFRB_TRANS;
-	if (pfctl_add_trans(&t, PF_RULESET_ALTQ, "") ||
-	    pfctl_trans(dev, &t, DIOCXBEGIN, 0) ||
-	    pfctl_trans(dev, &t, DIOCXCOMMIT, 0))
+
+	t = pfctl_trans_alloc();
+	if (t == NULL)
+		return (ENOMEM);
+
+	if (pfctl_trans_add(t, PF_RULESET_ALTQ, "") ||
+	    pfctl_trans_begin(pfh, t, 0) ||
+	    pfctl_trans_commit(pfh, t, 0))
 		err(1, "pfctl_clear_altq");
 	if ((opts & PF_OPT_QUIET) == 0)
 		fprintf(stderr, "altq cleared\n");
+
+	pfctl_trans_free(t);
+
 	return (0);
 }
 
@@ -1110,7 +1117,7 @@ int
 pfctl_get_pool(int dev, struct pfctl_pool *pool, u_int32_t nr,
     u_int32_t ticket, int r_action, const char *anchorname, int which)
 {
-	struct pfioc_pooladdr pp;
+	struct pfctlioc_pooladdr pp;
 	struct pfctl_pooladdr *pa;
 	u_int32_t pnr, mpnr;
 	int ret;
@@ -1146,17 +1153,6 @@ pfctl_move_pool(struct pfctl_pool *src, struct pfctl_pool *dst)
 	while ((pa = TAILQ_FIRST(&src->list)) != NULL) {
 		TAILQ_REMOVE(&src->list, pa, entries);
 		TAILQ_INSERT_TAIL(&dst->list, pa, entries);
-	}
-}
-
-void
-pfctl_clear_pool(struct pfctl_pool *pool)
-{
-	struct pfctl_pooladdr *pa;
-
-	while ((pa = TAILQ_FIRST(&pool->list)) != NULL) {
-		TAILQ_REMOVE(&pool->list, pa, entries);
-		free(pa);
 	}
 }
 
@@ -1724,9 +1720,7 @@ pfctl_show_rules(int dev, char *path, int opts, enum pfctl_show format,
 		case PFCTL_SHOW_NOTHING:
 			break;
 		}
-		pfctl_clear_pool(&rule.rdr);
-		pfctl_clear_pool(&rule.nat);
-		pfctl_clear_pool(&rule.route);
+		pfctl_rule_clear_pools(&rule);
 	}
 	ret = pfctl_get_rules_info_h(pfh, &ri, PF_PASS, path);
 	if (ret != 0) {
@@ -1816,8 +1810,7 @@ pfctl_show_rules(int dev, char *path, int opts, enum pfctl_show format,
 		case PFCTL_SHOW_NOTHING:
 			break;
 		}
-		pfctl_clear_pool(&rule.rdr);
-		pfctl_clear_pool(&rule.nat);
+		pfctl_rule_clear_pools(&rule);
 	}
 
  error:
@@ -2234,13 +2227,13 @@ int
 pfctl_eth_ruleset_trans(struct pfctl *pf, char *path,
     struct pfctl_eth_anchor *a)
 {
-	int osize = pf->trans->pfrb_size;
+	int osize = pfctl_trans_size(pf->trans);
 
 	if ((pf->loadopt & PFCTL_FLAG_ETH) != 0) {
-		if (pfctl_add_trans(pf->trans, PF_RULESET_ETH, path))
+		if (pfctl_trans_add(pf->trans, PF_RULESET_ETH, path))
 			return (1);
 	}
-	if (pfctl_trans(pf->dev, pf->trans, DIOCXBEGIN, osize))
+	if (pfctl_trans_begin(pf->h, pf->trans, osize))
 		return (5);
 
 	return (0);
@@ -2249,32 +2242,32 @@ pfctl_eth_ruleset_trans(struct pfctl *pf, char *path,
 int
 pfctl_ruleset_trans(struct pfctl *pf, char *path, struct pfctl_anchor *a, bool do_eth)
 {
-	int osize = pf->trans->pfrb_size;
+	int osize = pfctl_trans_size(pf->trans);
 
 	if ((pf->loadopt & PFCTL_FLAG_ETH) != 0 && do_eth) {
-		if (pfctl_add_trans(pf->trans, PF_RULESET_ETH, path))
+		if (pfctl_trans_add(pf->trans, PF_RULESET_ETH, path))
 			return (1);
 	}
 	if ((pf->loadopt & PFCTL_FLAG_NAT) != 0) {
-		if (pfctl_add_trans(pf->trans, PF_RULESET_NAT, path) ||
-		    pfctl_add_trans(pf->trans, PF_RULESET_BINAT, path) ||
-		    pfctl_add_trans(pf->trans, PF_RULESET_RDR, path))
+		if (pfctl_trans_add(pf->trans, PF_RULESET_NAT, path) ||
+		    pfctl_trans_add(pf->trans, PF_RULESET_BINAT, path) ||
+		    pfctl_trans_add(pf->trans, PF_RULESET_RDR, path))
 			return (1);
 	}
 	if (a == pf->astack[0] && ((altqsupport &&
 	    (pf->loadopt & PFCTL_FLAG_ALTQ) != 0))) {
-		if (pfctl_add_trans(pf->trans, PF_RULESET_ALTQ, path))
+		if (pfctl_trans_add(pf->trans, PF_RULESET_ALTQ, path))
 			return (2);
 	}
 	if ((pf->loadopt & PFCTL_FLAG_FILTER) != 0) {
-		if (pfctl_add_trans(pf->trans, PF_RULESET_SCRUB, path) ||
-		    pfctl_add_trans(pf->trans, PF_RULESET_FILTER, path))
+		if (pfctl_trans_add(pf->trans, PF_RULESET_SCRUB, path) ||
+		    pfctl_trans_add(pf->trans, PF_RULESET_FILTER, path))
 			return (3);
 	}
 	if (pf->loadopt & PFCTL_FLAG_TABLE)
-		if (pfctl_add_trans(pf->trans, PF_RULESET_TABLE, path))
+		if (pfctl_trans_add(pf->trans, PF_RULESET_TABLE, path))
 			return (4);
-	if (pfctl_trans(pf->dev, pf->trans, DIOCXBEGIN, osize))
+	if (pfctl_trans_begin(pf->h, pf->trans, osize))
 		return (5);
 
 	return (0);
@@ -2471,12 +2464,12 @@ pfctl_load_tables(struct pfctl *pf, char *path, struct pfctl_anchor *a,
 			    path, anchor_path);
 		}
 		ukt = (struct pfr_uktable *)kt;
-		e = pfr_ina_define(&ukt->pfrukt_t, ukt->pfrukt_addrs.pfrb_caddr,
+		e = pfctl_ina_define(pfh, &ukt->pfrukt_t, ukt->pfrukt_addrs.pfrb_caddr,
 		    ukt->pfrukt_addrs.pfrb_size, NULL, NULL,
 		    pf->anchor->ruleset.tticket,
 		    ukt->pfrukt_init_addr ? PFR_FLAG_ADDRSTOO : 0);
 		if (e != 0)
-			err(1, "%s pfr_ina_define() %s@%s", __func__,
+			errc(1, e, "%s pfctl_ina_define() %s@%s", __func__,
 			    kt->pfrkt_name, kt->pfrkt_anchor);
 		RB_REMOVE(pfr_ktablehead, &pfr_ktables, kt);
 		pfr_buf_clear(&ukt->pfrukt_addrs);
@@ -2628,8 +2621,7 @@ pfctl_load_rule(struct pfctl *pf, char *path, struct pfctl_rule *r, int depth)
 			printf(" -- rule was already present\n");
 	}
 	path[len] = '\0';
-	pfctl_clear_pool(&r->rdr);
-	pfctl_clear_pool(&r->nat);
+	pfctl_rule_clear_pools(r);
 	return (0);
 }
 
@@ -2657,12 +2649,12 @@ pfctl_add_altq(struct pfctl *pf, struct pf_altq *a)
 
 int
 pfctl_rules(int dev, char *filename, int opts, int optimize,
-    char *anchorname, struct pfr_buffer *trans)
+    char *anchorname, struct pfctl_trans *trans)
 {
 #define ERR(...) do { warn(__VA_ARGS__); goto _error; } while(0)
 #define ERRX(...) do { warnx(__VA_ARGS__); goto _error; } while(0)
 
-	struct pfr_buffer	*t, buf;
+	struct pfctl_trans	*t;
 	struct pfioc_altq	 pa;
 	struct pfctl		 pf;
 	struct pfctl_ruleset	*rs;
@@ -2683,14 +2675,11 @@ pfctl_rules(int dev, char *filename, int opts, int optimize,
 	pf_eth_main_anchor.ruleset.anchor = &pf_eth_main_anchor;
 
 	if (trans == NULL) {
-		bzero(&buf, sizeof(buf));
-		buf.pfrb_type = PFRB_TRANS;
-		pf.trans = &buf;
-		t = &buf;
+		t = pfctl_trans_alloc();
 		osize = 0;
 	} else {
 		t = trans;
-		osize = t->pfrb_size;
+		osize = pfctl_trans_size(t);
 	}
 
 	memset(&pa, 0, sizeof(pa));
@@ -2812,9 +2801,10 @@ pfctl_rules(int dev, char *filename, int opts, int optimize,
 		if ((opts & PF_OPT_NOACTION) == 0) {
 			if (!anchorname[0] && pfctl_load_options(&pf))
 				goto _error;
-			if (pfctl_trans(dev, t, DIOCXCOMMIT, osize))
+			if (pfctl_trans_commit(pfh, t, osize))
 				ERR("DIOCXCOMMIT");
 		}
+		pfctl_trans_free(t);
 	}
 	free(path);
 	return (0);
@@ -2822,7 +2812,7 @@ pfctl_rules(int dev, char *filename, int opts, int optimize,
 _error:
 	if (trans == NULL) {	/* main ruleset */
 		if ((opts & PF_OPT_NOACTION) == 0)
-			if (pfctl_trans(dev, t, DIOCXROLLBACK, osize))
+			if (pfctl_trans_rollback(pfh, t, osize))
 				err(1, "DIOCXROLLBACK");
 		exit(1);
 	} else {		/* sub ruleset */
@@ -3618,7 +3608,7 @@ void
 pfctl_reset(int dev, int opts)
 {
 	struct pfctl pf;
-	struct pfr_buffer t;
+	struct pfctl_trans *t;
 	int i;
 
 	memset(&pf, 0, sizeof(pf));
@@ -3635,9 +3625,11 @@ pfctl_reset(int dev, int opts)
 		err(1, "%s: strdup", __func__);
 	pf.ifname_set = 1;
 
-	memset(&t, 0, sizeof(t));
-	t.pfrb_type = PFRB_TRANS;
-	if (pfctl_trans(dev, &t, DIOCXBEGIN, 0))
+	t = pfctl_trans_alloc();
+	if (t == NULL)
+		err(1, "%s: pfctl_trans_alloc()", __func__);
+
+	if (pfctl_trans_begin(pfh, t, 0))
 		err(1, "%s: DIOCXBEGIN", __func__);
 
 	for (i = 0; pf_limits[i].name; i++)
@@ -3648,8 +3640,10 @@ pfctl_reset(int dev, int opts)
 
 	pfctl_load_options(&pf);
 
-	if (pfctl_trans(dev, &t, DIOCXCOMMIT, 0))
+	if (pfctl_trans_commit(pfh, t, 0))
 		err(1, "%s: DIOCXCOMMIT", __func__);
+
+	pfctl_trans_free(t);
 
 	pfctl_clear_interface_flags(dev, opts);
 }
@@ -3663,6 +3657,7 @@ main(int argc, char *argv[])
 	int	 optimize = PF_OPTIMIZE_BASIC;
 	char	 anchorname[MAXPATHLEN];
 	int	 anchor_wildcard = 0;
+	int	 nl_fd = -1;
 	char	*path;
 	const char	*idopt = NULL;
 
@@ -3670,7 +3665,7 @@ main(int argc, char *argv[])
 		usage();
 
 	while ((ch = getopt(argc, argv,
-	    "a:AdD:eqf:F:ghi:I:k:K:mMnNOo:Pp:rRs:St:T:vx:z")) != -1) {
+	    "a:AdD:eqf:F:ghi:I:k:K:l:mMnNOo:Pp:rRs:St:T:vx:z")) != -1) {
 		switch (ch) {
 		case 'a':
 			anchoropt = optarg;
@@ -3723,6 +3718,15 @@ main(int argc, char *argv[])
 			src_node_kill[src_node_killers++] = optarg;
 			mode = O_RDWR;
 			break;
+		case 'l': {
+			const char *errstr;
+
+			nl_fd = strtonum(optarg, 0, INT_MAX, &errstr);
+			if (errstr != NULL)
+				errx(1, "invalid netlink descriptor: %s",
+				    errstr);
+			break;
+		}
 		case 'm':
 			opts |= PF_OPT_MERGE;
 			break;
@@ -3886,7 +3890,7 @@ main(int argc, char *argv[])
 		altqsupport = 1;
 #endif
 	}
-	pfh = pfctl_open(pf_device);
+	pfh = pfctl_open_from_nl_fd(pf_device, nl_fd);
 	if (pfh == NULL)
 		err(1, "Failed to open netlink");
 

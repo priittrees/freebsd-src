@@ -128,7 +128,6 @@ pathconnect(int fd, int s, const char *path)
  * rather than relying on the host's /dev/fd keeps the fdescfs cases
  * self-contained: they exercise real fdescfs lookups regardless of how the
  * host is set up, and the mode-specific behaviour below is then well defined.
- * Skips if the kernel has no fdescfs.
  */
 static void
 mount_fdescfs(const char * const *opts)
@@ -154,8 +153,6 @@ mount_fdescfs(const char * const *opts)
 
 	errmsg[0] = '\0';
 	error = nmount(iov, iovlen, 0);
-	if (error != 0 && errno == ENODEV)
-		atf_tc_skip("no fdescfs support in the kernel");
 	ATF_REQUIRE_MSG(error == 0, "mount fdescfs on %s: %s", FDDIR,
 	    errmsg[0] != '\0' ? errmsg : strerror(errno));
 
@@ -183,6 +180,7 @@ fdpath(char *buf, size_t len, int fd)
 	ATF_TC_HEAD(name, tc)						\
 	{								\
 		atf_tc_set_md_var(tc, "require.user", "root");		\
+		atf_tc_set_md_var(tc, "require.kmods", "fdescfs");	\
 	}								\
 	ATF_TC_CLEANUP(name, tc)					\
 	{								\
@@ -297,43 +295,6 @@ ATF_TC_BODY(bind_after_listen, tc)
 	ATF_REQUIRE_EQ(0, close(a));
 	ATF_REQUIRE_EQ(0, close(s));
 	ATF_REQUIRE_EQ(0, close(l));
-}
-
-/*
- * A socket whose connection has gone away may become a listener in its own
- * right: unp_soisdisconnected() leaves only SS_ISDISCONNECTED set, which
- * solisten_proto_check() does not reject, and unp_disconnect() has already
- * cleared unp_conn.  Only the bind requirement stood in the way, and then only
- * for the usual client socket, which has no name.
- *
- * Note: this case is here only to document the current behavior and to catch
- * it changing in the future.  Such socket reuse is not covered by the
- * specification, and is discouraged and should not be utilized in real-world
- * programs.
- */
-ATF_TC_WITHOUT_HEAD(listen_after_disconnect);
-ATF_TC_BODY(listen_after_disconnect, tc)
-{
-	int l, c, s, a;
-
-	/* Connect a pair, then drop the accepted end to disconnect 'c'. */
-	ATF_REQUIRE((l = socket(PF_UNIX, SOCK_STREAM, 0)) >= 0);
-	ATF_REQUIRE_MSG(listen(l, 1) == 0, "listen: %s", strerror(errno));
-	ATF_REQUIRE((c = socket(PF_UNIX, SOCK_STREAM, 0)) >= 0);
-	ATF_REQUIRE_EQ(0, fdconnect(l, c));
-	ATF_REQUIRE((a = accept(l, NULL, NULL)) >= 0);
-	ATF_REQUIRE_EQ(0, close(a));
-	ATF_REQUIRE_EQ(0, close(l));
-
-	/* The survivor listens, and takes a connection of its own. */
-	ATF_REQUIRE_MSG(listen(c, 1) == 0, "listen: %s", strerror(errno));
-	ATF_REQUIRE((s = socket(PF_UNIX, SOCK_STREAM, 0)) >= 0);
-	ATF_REQUIRE_EQ(0, fdconnect(c, s));
-	ATF_REQUIRE((a = accept(c, NULL, NULL)) >= 0);
-
-	ATF_REQUIRE_EQ(0, close(a));
-	ATF_REQUIRE_EQ(0, close(s));
-	ATF_REQUIRE_EQ(0, close(c));
 }
 
 /* Connect a datagram socket to an unbound peer by its fd. */
@@ -780,7 +741,6 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, stream_bound);
 	ATF_TP_ADD_TC(tp, listen_unbound);
 	ATF_TP_ADD_TC(tp, bind_after_listen);
-	ATF_TP_ADD_TC(tp, listen_after_disconnect);
 	ATF_TP_ADD_TC(tp, dgram);
 	ATF_TP_ADD_TC(tp, empty_path_vnode);
 	ATF_TP_ADD_TC(tp, path);

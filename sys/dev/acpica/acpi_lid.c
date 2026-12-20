@@ -37,9 +37,6 @@
 #include <sys/bus.h>
 #include <sys/proc.h>
 
-#include <contrib/dev/acpica/include/acpi.h>
-#include <contrib/dev/acpica/include/accommon.h>
-
 #include <dev/acpica/acpivar.h>
 
 #ifdef EVDEV_SUPPORT
@@ -116,6 +113,9 @@ acpi_lid_status_update(struct acpi_lid_softc *sc)
 
 	/* Send notification via devd */
 	acpi_UserNotify("Lid", sc->lid_handle, sc->lid_status);
+
+	/* Notify in-kernel consumers */
+	EVENTHANDLER_INVOKE(acpi_lid_event, sc->lid_status);
 
 #ifdef EVDEV_SUPPORT
 	/* Notify evdev about lid status */

@@ -171,7 +171,7 @@ static SYSCTL_NODE(_debug_umtx, OID_AUTO, chains, CTLFLAG_RD | CTLFLAG_MPSAFE, 0
     "umtx chain stats");
 #endif
 
-static inline void umtx_abs_timeout_init2(struct umtx_abs_timeout *timo,
+static inline int umtx_abs_timeout_init2(struct umtx_abs_timeout *timo,
     const struct _umtx_time *umtxtime);
 
 static void umtx_shm_init(void);
@@ -390,6 +390,36 @@ umtxq_getchain(struct umtx_key *key)
 	if (key->type <= TYPE_SEM)
 		return (&umtxq_chains[1][key->hash]);
 	return (&umtxq_chains[0][key->hash]);
+}
+
+void
+umtxq_lock_pair(struct umtx_key *key1, struct umtx_key *key2)
+{
+	struct umtxq_chain *uc1, *uc2;
+
+	uc1 = umtxq_getchain(key1);
+	uc2 = umtxq_getchain(key2);
+	if (uc1 == uc2) {
+		mtx_lock(&uc1->uc_lock);
+	} else if ((uintptr_t)uc1 < (uintptr_t)uc2) {
+		mtx_lock(&uc1->uc_lock);
+		mtx_lock(&uc2->uc_lock);
+	} else {
+		mtx_lock(&uc2->uc_lock);
+		mtx_lock(&uc1->uc_lock);
+	}
+}
+
+void
+umtxq_unlock_pair(struct umtx_key *key1, struct umtx_key *key2)
+{
+	struct umtxq_chain *uc1, *uc2;
+
+	uc1 = umtxq_getchain(key1);
+	uc2 = umtxq_getchain(key2);
+	mtx_unlock(&uc1->uc_lock);
+	if (uc1 != uc2)
+		mtx_unlock(&uc2->uc_lock);
 }
 
 /*
@@ -678,15 +708,58 @@ tstohz(const struct timespec *tsp)
 	return tvtohz(&tv);
 }
 
-void
+/*
+ * Clocks that umtx_abs_timeout_getsbt() can wait on.
+ *
+ * The process CPU-time clocks CLOCK_VIRTUAL, CLOCK_PROF, and
+ * CLOCK_PROCESS_CPUTIME_ID advance while other threads of the process
+ * run.  CLOCK_THREAD_CPUTIME_ID is not accepted because the CPU time
+ * of the sleeping thread does not advance.
+ *
+ * The clock ids from clock_getcpuclockid(3) and
+ * pthread_getcpuclockid(3) are not accepted, at least for now.
+ * Reading the CPU time of another process takes sleepable locks,
+ * while the timeout is checked with the umtx chain lock held.
+ */
+static int
+umtx_check_clockid(clockid_t clockid)
+{
+	switch (clockid) {
+	case CLOCK_REALTIME:
+	case CLOCK_REALTIME_PRECISE:
+	case CLOCK_REALTIME_FAST:
+	case CLOCK_MONOTONIC:
+	case CLOCK_MONOTONIC_PRECISE:
+	case CLOCK_MONOTONIC_FAST:
+	case CLOCK_UPTIME:
+	case CLOCK_UPTIME_PRECISE:
+	case CLOCK_UPTIME_FAST:
+	case CLOCK_SECOND:
+	case CLOCK_VIRTUAL:
+	case CLOCK_PROF:
+	case CLOCK_PROCESS_CPUTIME_ID:
+	case CLOCK_TAI:
+		return (0);
+	default:
+		return (EINVAL);
+	}
+}
+
+int
 umtx_abs_timeout_init(struct umtx_abs_timeout *timo, int clockid,
     int absolute, const struct timespec *timeout)
 {
+	int error;
 
+	error = umtx_check_clockid(clockid);
+	if (error != 0)
+		return (error);
+	error = kern_clock_gettime(curthread, clockid, &timo->cur);
+	if (error != 0)
+		return (error);
 	timo->clockid = clockid;
 	if (!absolute) {
 		timo->is_abs_real = false;
-		kern_clock_gettime(curthread, timo->clockid, &timo->cur);
 		timespecadd(&timo->cur, timeout, &timo->end);
 	} else {
 		timo->end = *timeout;
@@ -696,15 +769,17 @@ umtx_abs_timeout_init(struct umtx_abs_timeout *timo, int clockid,
 		    clockid == CLOCK_TAI ||
 		    clockid == CLOCK_SECOND;
 	}
+	return (0);
 }
 
-static void
+static int
 umtx_abs_timeout_init2(struct umtx_abs_timeout *timo,
     const struct _umtx_time *umtxtime)
 {
-
-	umtx_abs_timeout_init(timo, umtxtime->_clockid,
-	    (umtxtime->_flags & UMTX_ABSTIME) != 0, &umtxtime->_timeout);
+	if (umtxtime == NULL)
+		return (0);
+	return (umtx_abs_timeout_init(timo, umtxtime->_clockid,
+	    (umtxtime->_flags & UMTX_ABSTIME) != 0, &umtxtime->_timeout));
 }
 
 static void
@@ -727,6 +802,7 @@ umtx_abs_timeout_getsbt(struct umtx_abs_timeout *timo, sbintime_t *sbt,
 	struct bintime bt, bbt;
 	struct timespec tts;
 	sbintime_t rem;
+	int error;
 
 	switch (timo->clockid) {
 
@@ -790,7 +866,10 @@ umtx_abs_timeout_getsbt(struct umtx_abs_timeout *timo, sbintime_t *sbt,
 	case CLOCK_PROCESS_CPUTIME_ID:
 	case CLOCK_TAI: /* Boot time is not necessarily stable in TAI */
 	default:
-		kern_clock_gettime(curthread, timo->clockid, &timo->cur);
+		error = kern_clock_gettime(curthread, timo->clockid,
+		    &timo->cur);
+		if (error != 0)
+			return (error);
 		if (timespeccmp(&timo->end, &timo->cur, <=))
 			return (ETIMEDOUT);
 		timespecsub(&timo->end, &timo->cur, &tts);
@@ -839,6 +918,15 @@ umtxq_sleep(struct umtx_q *uq, const char *wmesg,
 			error = umtx_abs_timeout_getsbt(timo, &sbt, &flags);
 			if (error != 0)
 				break;
+
+			/*
+			 * msleep() treats zero timeout as no timeout,
+			 * return ETIMEDOUT right away.
+			 */
+			if ((flags & C_ABSOLUTE) != 0 && sbt == 0) {
+				error = ETIMEDOUT;
+				break;
+			}
 		}
 		error = msleep_sbt(uq, &uc->uc_lock, PCATCH | PDROP, wmesg,
 		    sbt, 0, flags);
@@ -927,8 +1015,12 @@ do_lock_umtx(struct thread *td, struct umtx *umtx, u_long id,
 	int error = 0;
 
 	uq = td->td_umtxq;
-	if (timeout != NULL)
-		umtx_abs_timeout_init(&timo, CLOCK_REALTIME, 0, timeout);
+	if (timeout != NULL) {
+		error = umtx_abs_timeout_init(&timo, CLOCK_REALTIME, 0,
+		    timeout);
+		if (error != 0)
+			return (error);
+	}
 
 	/*
 	 * Care must be exercised when dealing with umtx structure. It
@@ -1109,8 +1201,12 @@ do_lock_umtx32(struct thread *td, uint32_t *m, uint32_t id,
 
 	uq = td->td_umtxq;
 
-	if (timeout != NULL)
-		umtx_abs_timeout_init(&timo, CLOCK_REALTIME, 0, timeout);
+	if (timeout != NULL) {
+		error = umtx_abs_timeout_init(&timo, CLOCK_REALTIME, 0,
+		    timeout);
+		if (error != 0)
+			return (error);
+	}
 
 	/*
 	 * Care must be exercised when dealing with umtx structure. It
@@ -1288,13 +1384,14 @@ do_wait(struct thread *td, void *addr, u_long id,
 	uint32_t tmp32;
 	int error = 0;
 
+	error = umtx_abs_timeout_init2(&timo, timeout);
+	if (error != 0)
+		return (error);
+
 	uq = td->td_umtxq;
 	if ((error = umtx_key_get(addr, TYPE_SIMPLE_WAIT,
 	    is_private ? THREAD_SHARE : AUTO_SHARE, &uq->uq_key)) != 0)
 		return (error);
-
-	if (timeout != NULL)
-		umtx_abs_timeout_init2(&timo, timeout);
 
 	umtxq_lock(&uq->uq_key);
 	umtxq_insert(uq);
@@ -1362,9 +1459,9 @@ do_lock_normal(struct thread *td, struct umutex *m, uint32_t flags,
 
 	id = td->td_tid;
 	uq = td->td_umtxq;
-	error = 0;
-	if (timeout != NULL)
-		umtx_abs_timeout_init2(&timo, timeout);
+	error = umtx_abs_timeout_init2(&timo, timeout);
+	if (error != 0)
+		return (error);
 
 	/*
 	 * Care must be exercised when dealing with umtx structure. It
@@ -1621,6 +1718,9 @@ again:
 
 	if ((owner & ~UMUTEX_CONTESTED) != 0 && owner != UMUTEX_RB_OWNERDEAD &&
 	    owner != UMUTEX_RB_NOTRECOV)
+		return (0);
+
+	if (owner == UMUTEX_UNOWNED)
 		return (0);
 
 	error = fueword32(&m->m_flags, &flags);
@@ -2250,6 +2350,10 @@ do_lock_pi(struct thread *td, struct umutex *m, uint32_t flags,
 	uint32_t id, old_owner, owner, old;
 	int error, rv;
 
+	error = umtx_abs_timeout_init2(&timo, timeout);
+	if (error != 0)
+		return (error);
+
 	id = td->td_tid;
 	uq = td->td_umtxq;
 
@@ -2257,9 +2361,6 @@ do_lock_pi(struct thread *td, struct umutex *m, uint32_t flags,
 	    TYPE_PI_ROBUST_UMUTEX : TYPE_PI_UMUTEX, GET_SHARE(flags),
 	    &uq->uq_key)) != 0)
 		return (error);
-
-	if (timeout != NULL)
-		umtx_abs_timeout_init2(&timo, timeout);
 
 	umtxq_lock(&uq->uq_key);
 	pi = umtx_pi_lookup(&uq->uq_key);
@@ -2547,15 +2648,16 @@ do_lock_pp(struct thread *td, struct umutex *m, uint32_t flags,
 	int error, pri, old_inherited_pri, new_pri, rv;
 	bool su;
 
+	error = umtx_abs_timeout_init2(&timo, timeout);
+	if (error != 0)
+		return (error);
+
 	id = td->td_tid;
 	uq = td->td_umtxq;
 	if ((error = umtx_key_get(m, (flags & UMUTEX_ROBUST) != 0 ?
 	    TYPE_PP_ROBUST_UMUTEX : TYPE_PP_UMUTEX, GET_SHARE(flags),
 	    &uq->uq_key)) != 0)
 		return (error);
-
-	if (timeout != NULL)
-		umtx_abs_timeout_init2(&timo, timeout);
 
 	su = (priv_check(td, PRIV_SCHED_RTPRIO) == 0);
 	for (;;) {
@@ -3090,6 +3192,10 @@ do_rw_rdlock(struct thread *td, struct urwlock *rwlock, long fflag,
 	int32_t blocked_readers;
 	int error, error1, rv;
 
+	error = umtx_abs_timeout_init2(&timo, timeout);
+	if (error != 0)
+		return (error);
+
 	uq = td->td_umtxq;
 	error = fueword32(&rwlock->rw_flags, &flags);
 	if (error == -1)
@@ -3097,9 +3203,6 @@ do_rw_rdlock(struct thread *td, struct urwlock *rwlock, long fflag,
 	error = umtx_key_get(rwlock, TYPE_RWLOCK, GET_SHARE(flags), &uq->uq_key);
 	if (error != 0)
 		return (error);
-
-	if (timeout != NULL)
-		umtx_abs_timeout_init2(&timo, timeout);
 
 	wrflags = URWLOCK_WRITE_OWNER;
 	if (!(fflag & URWLOCK_PREFER_READER) && !(flags & URWLOCK_PREFER_READER))
@@ -3278,6 +3381,10 @@ do_rw_wrlock(struct thread *td, struct urwlock *rwlock, struct _umtx_time *timeo
 	int32_t blocked_readers;
 	int error, error1, rv;
 
+	error = umtx_abs_timeout_init2(&timo, timeout);
+	if (error != 0)
+		return (error);
+
 	uq = td->td_umtxq;
 	error = fueword32(&rwlock->rw_flags, &flags);
 	if (error == -1)
@@ -3285,9 +3392,6 @@ do_rw_wrlock(struct thread *td, struct urwlock *rwlock, struct _umtx_time *timeo
 	error = umtx_key_get(rwlock, TYPE_RWLOCK, GET_SHARE(flags), &uq->uq_key);
 	if (error != 0)
 		return (error);
-
-	if (timeout != NULL)
-		umtx_abs_timeout_init2(&timo, timeout);
 
 	blocked_readers = 0;
 	for (;;) {
@@ -3572,6 +3676,10 @@ do_sem_wait(struct thread *td, struct _usem *sem, struct _umtx_time *timeout)
 	uint32_t flags, count, count1;
 	int error, rv, rv1;
 
+	error = umtx_abs_timeout_init2(&timo, timeout);
+	if (error != 0)
+		return (error);
+
 	uq = td->td_umtxq;
 	error = fueword32(&sem->_flags, &flags);
 	if (error == -1)
@@ -3579,9 +3687,6 @@ do_sem_wait(struct thread *td, struct _usem *sem, struct _umtx_time *timeout)
 	error = umtx_key_get(sem, TYPE_SEM, GET_SHARE(flags), &uq->uq_key);
 	if (error != 0)
 		return (error);
-
-	if (timeout != NULL)
-		umtx_abs_timeout_init2(&timo, timeout);
 
 again:
 	umtxq_lock(&uq->uq_key);
@@ -3683,9 +3788,9 @@ do_sem2_wait(struct thread *td, struct _usem2 *sem, struct _umtx_time *timeout)
 
 	uq = td->td_umtxq;
 	flags = fuword32(&sem->_flags);
-	if (timeout != NULL)
-		umtx_abs_timeout_init2(&timo, timeout);
-
+	error = umtx_abs_timeout_init2(&timo, timeout);
+	if (error != 0)
+		return (error);
 again:
 	error = umtx_key_get(sem, TYPE_SEM, GET_SHARE(flags), &uq->uq_key);
 	if (error != 0)
@@ -4143,6 +4248,7 @@ __umtx_op_cv_wait(struct thread *td, struct _umtx_op_args *uap,
 	    (wflags & CVWAIT_UMTX_TIME) != 0))
 		return (EINVAL);
 
+	error = 0;
 	if ((wflags & CVWAIT_UMTX_TIME) == 0) {
 		/* Allow a null timespec (wait forever). */
 		if (uap->uaddr2 == NULL) {
@@ -4161,8 +4267,10 @@ __umtx_op_cv_wait(struct thread *td, struct _umtx_op_args *uap,
 			clockid = CLOCK_REALTIME;
 		}
 		if (ts != NULL) {
-			umtx_abs_timeout_init(&timo, clockid,
+			error = umtx_abs_timeout_init(&timo, clockid,
 			    (wflags & CVWAIT_ABSTIME) != 0, ts);
+			if (error != 0)
+				return (error);
 			timop = &timo;
 		} else {
 			timop = NULL;
@@ -4175,13 +4283,10 @@ __umtx_op_cv_wait(struct thread *td, struct _umtx_op_args *uap,
 		if (error != 0)
 			return (error);
 		timop = &timo;
-		umtx_abs_timeout_init2(timop, &umtime);
+		error = umtx_abs_timeout_init2(timop, &umtime);
+		if (error != 0)
+			return (error);
 	}
-	/* only HW clock id will work. */
-	if (timop != NULL && (timop->clockid < CLOCK_REALTIME ||
-	    timop->clockid >= CLOCK_THREAD_CPUTIME_ID) &&
-	    timop->clockid != CLOCK_TAI)
-		return (EINVAL);
 
 	return (do_cv_wait(td, cv, uap->uaddr1, timop, wflags));
 }
@@ -4740,7 +4845,7 @@ __umtx_op_set_min_timeout(struct thread *td, struct _umtx_op_args *uap,
 	return (0);
 }
 
-#if defined(__i386__) || defined(__amd64__)
+#if defined(__amd64__)
 /*
  * Provide the standard 32-bit definitions for x86, since native/compat32 use a
  * 32-bit time_t there.  Other architectures just need the i386 definitions
@@ -4757,11 +4862,9 @@ struct umtx_timex32 {
 	uint32_t		_clockid;
 };
 
-#ifndef __i386__
 #define	timespeci386	timespec32
 #define	umtx_timei386	umtx_time32
-#endif
-#else /* !__i386__ && !__amd64__ */
+#else /* !__amd64__ */
 /* 32-bit architectures can emulate i386, so define these almost everywhere. */
 struct timespeci386 {
 	int32_t			tv_sec;
@@ -4799,7 +4902,6 @@ umtx_copyin_robust_lists32(const void *uaddr, size_t size,
 	return (0);
 }
 
-#ifndef __i386__
 static inline int
 umtx_copyin_timeouti386(const void *uaddr, struct timespec *tsp)
 {
@@ -4858,9 +4960,8 @@ umtx_copyout_timeouti386(void *uaddr, size_t sz, struct timespec *tsp)
 
 	return (copyout(&remain32, uaddr, sizeof(remain32)));
 }
-#endif /* !__i386__ */
 
-#if defined(__i386__) || defined(__LP64__)
+#if defined(__LP64__)
 static inline int
 umtx_copyin_timeoutx32(const void *uaddr, struct timespec *tsp)
 {
@@ -4919,7 +5020,7 @@ umtx_copyout_timeoutx32(void *uaddr, size_t sz, struct timespec *tsp)
 
 	return (copyout(&remain32, uaddr, sizeof(remain32)));
 }
-#endif /* __i386__ || __LP64__ */
+#endif /* __LP64__ */
 
 typedef int (*_umtx_op_func)(struct thread *td, struct _umtx_op_args *uap,
     const struct umtx_copyops *umtx_ops);
@@ -4975,7 +5076,6 @@ static const struct umtx_copyops umtx_native_ops = {
 	.umtx_time_sz = sizeof(struct _umtx_time),
 };
 
-#ifndef __i386__
 static const struct umtx_copyops umtx_native_opsi386 = {
 	.copyin_timeout = umtx_copyin_timeouti386,
 	.copyin_umtx_time = umtx_copyin_umtx_timei386,
@@ -4985,10 +5085,8 @@ static const struct umtx_copyops umtx_native_opsi386 = {
 	.umtx_time_sz = sizeof(struct umtx_timei386),
 	.compat32 = true,
 };
-#endif
 
-#if defined(__i386__) || defined(__LP64__)
-/* i386 can emulate other 32-bit archs, too! */
+#if defined(__LP64__)
 static const struct umtx_copyops umtx_native_opsx32 = {
 	.copyin_timeout = umtx_copyin_timeoutx32,
 	.copyin_umtx_time = umtx_copyin_umtx_timex32,
@@ -5006,7 +5104,7 @@ static const struct umtx_copyops umtx_native_opsx32 = {
 #define	umtx_native_ops32	umtx_native_opsx32
 #endif
 #endif /* COMPAT_FREEBSD32 */
-#endif /* __i386__ || __LP64__ */
+#endif /* __LP64__ */
 
 #define	UMTX_OP__FLAGS	(UMTX_OP__32BIT | UMTX_OP__I386)
 
@@ -5040,14 +5138,10 @@ sys__umtx_op(struct thread *td, struct _umtx_op_args *uap)
 		else
 			umtx_ops = &umtx_native_opsx32;
 	}
-#elif !defined(__i386__)
-	/* We consider UMTX_OP__32BIT a nop on !i386 ILP32. */
+#else
+	/* We consider UMTX_OP__32BIT a nop on ILP32. */
 	if ((uap->op & UMTX_OP__I386) != 0)
 		umtx_ops = &umtx_native_opsi386;
-#else
-	/* Likewise, UMTX_OP__I386 is a nop on i386. */
-	if ((uap->op & UMTX_OP__32BIT) != 0)
-		umtx_ops = &umtx_native_opsx32;
 #endif
 	return (kern__umtx_op(td, uap->obj, uap->op, uap->val, uap->uaddr1,
 	    uap->uaddr2, umtx_ops));

@@ -424,6 +424,7 @@ Moreover, there are some mice whose two wheels are both mounted vertically,
 and the direction of the second vertical wheel does not match the
 first one.
 .El
+.El
 .Ss Multiple Mice
 The
 .Nm
@@ -483,7 +484,6 @@ The daemon can be started without the
 option as well.
 .Pp
 .Dl "moused -f -d -g -p /dev/input/event0"
-.Ed
 .Pp
 Start the mouse daemon on the
 .Pa /dev/input/event0
@@ -515,7 +515,6 @@ file, and bind
 to a key in your window manager, you can suspend mouse events on your laptop if
 you keep brushing over the mouse pad while typing.
 .Sh SEE ALSO
-.Xr moused.conf 5 ,
 .Xr kill 1 ,
 .Xr vidcontrol 1 ,
 .Xr xset 1 ,
@@ -523,6 +522,7 @@ you keep brushing over the mouse pad while typing.
 .Xr psm 4 ,
 .Xr sysmouse 4 ,
 .Xr ums 4 ,
+.Xr moused.conf 5 ,
 .Xr devd 8
 .Sh HISTORY
 The

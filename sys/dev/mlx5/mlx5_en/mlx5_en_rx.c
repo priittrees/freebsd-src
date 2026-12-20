@@ -85,10 +85,17 @@ mlx5e_alloc_rx_wqe(struct mlx5e_rq *rq,
 	for (i = 1; i != nsegs; i++) {
 		wqe->data[i].addr = cpu_to_be64(segs[i].ds_addr);
 		wqe->data[i].byte_count = cpu_to_be32(segs[i].ds_len);
+		/*
+		 * This entry may have terminated the previous mapping of this
+		 * reused WQE. Restore the normal memory key for active entries.
+		 */
+		wqe->data[i].lkey = wqe->data[0].lkey;
 	}
 	for (; i < rq->nsegs; i++) {
 		wqe->data[i].addr = 0;
 		wqe->data[i].byte_count = 0;
+		wqe->data[i].lkey = rq->channel->priv->mdev->
+		    special_contexts.terminate_scatter_list_mkey;
 	}
 
 	rq->mbuf[ix].mbuf = mb;
@@ -261,11 +268,11 @@ static uint64_t
 mlx5e_mbuf_tstmp(struct mlx5e_priv *priv, uint64_t hw_tstmp)
 {
 	struct mlx5e_clbr_point *cp, dcp;
-	uint64_t tstmp_sec, tstmp_nsec;
 	uint64_t hw_clocks;
-	uint64_t rt_cur_to_prev, res_s, res_n, res_s_modulo, res;
+	uint64_t rt_cur_to_prev, res_ivl, res_hi, res_lo, res_hi_modulo, res;
 	uint64_t hw_clk_div;
 	u_int gen;
+	bool sub;
 
 	do {
 		cp = &priv->clbr_points[priv->clbr_curr];
@@ -285,45 +292,68 @@ mlx5e_mbuf_tstmp(struct mlx5e_priv *priv, uint64_t hw_tstmp)
 	 * With the constraints that we cannot use float and we
 	 * don't want to overflow the uint64_t numbers we are using.
 	 *
-	 * The plan is to take the clocking value of the hw timestamps
-	 * and split them into seconds and nanosecond equivalent portions.
-	 * Then we operate on the two portions seperately making sure to
-	 * bring back the carry over from the seconds when we divide.
+	 * The plan is to first take out of the hw timestamp delta the
+	 * whole calibration intervals it contains.  Each of them
+	 * converts to exactly (cur_time - prev_time), and what is left
+	 * is shorter than one calibration interval, so the rest of the
+	 * computation does not depend on how far the timestamp is from
+	 * the calibration point.
 	 *
-	 * First up lets get the two divided into separate entities
-	 * i.e. the seconds. We use the clock frequency for this.
-	 * Note that priv->cclk was setup with the clock frequency
-	 * in hz so we are all set to go.
+	 * Then we split what is left into high and low parts at
+	 * 2^MLX5E_TSTMP_SPLIT clocks, and operate on the two parts
+	 * seperately, making sure to bring back the carry over from the
+	 * high part when we divide.  The low part is less than
+	 * 2^MLX5E_TSTMP_SPLIT and is multiplied by the calibration
+	 * interval in nanoseconds.  The carry over is less than the
+	 * calibration interval in clocks and is multiplied by
+	 * 2^MLX5E_TSTMP_SPLIT.  The split must be small enough to keep
+	 * both products within uint64_t for fast clocks and long
+	 * calibration intervals.
+	 *
+	 * hw_clk_div cannot be zero, mlx5e_calibration_callout() does
+	 * not publish a calibration point unless the hw clock advanced.
 	 */
-	hw_clocks = hw_tstmp - dcp.clbr_hw_prev;
-	tstmp_sec = hw_clocks / priv->cclk;
-	tstmp_nsec = hw_clocks % priv->cclk;
-	/* Now work with them separately */
-	rt_cur_to_prev = (dcp.base_curr - dcp.base_prev);
-	res_s = tstmp_sec * rt_cur_to_prev;
-	res_n = tstmp_nsec * rt_cur_to_prev;
-	/* Now lets get our divider */
+	rt_cur_to_prev = dcp.base_curr - dcp.base_prev;
 	hw_clk_div = dcp.clbr_hw_curr - dcp.clbr_hw_prev;
-	/* Make sure to save the remainder from the seconds divide */
-	res_s_modulo = res_s % hw_clk_div;
-	res_s /= hw_clk_div;
-	/* scale the remainder to where it should be */
-	res_s_modulo *= priv->cclk;
-	/* Now add in the remainder */
-	res_n += res_s_modulo;
+
+	/*
+	 * RX completion might be processed more than one calibration
+	 * interval after the hardware stamped it.
+	 */
+	if (__predict_false(hw_tstmp < dcp.clbr_hw_prev)) {
+		sub = true;
+		hw_clocks = dcp.clbr_hw_prev - hw_tstmp;
+	} else {
+		sub = false;
+		hw_clocks = hw_tstmp - dcp.clbr_hw_prev;
+	}
+	/* Take out the whole calibration intervals */
+	res_ivl = (hw_clocks / hw_clk_div) * rt_cur_to_prev;
+	hw_clocks %= hw_clk_div;
+	/* Now split the rest and work with the parts separately */
+	res_hi = (hw_clocks >> MLX5E_TSTMP_SPLIT) * rt_cur_to_prev;
+	res_lo = (hw_clocks & ((1ULL << MLX5E_TSTMP_SPLIT) - 1)) *
+	    rt_cur_to_prev;
+	/* Make sure to save the remainder from the high part divide */
+	res_hi_modulo = res_hi % hw_clk_div;
+	res_hi /= hw_clk_div;
+	/* Scale the remainder to where it should be and add it in */
+	res_lo += res_hi_modulo << MLX5E_TSTMP_SPLIT;
 	/* Now do the divide */
-	res_n /= hw_clk_div;
-	res_s *= priv->cclk;
-	/* Recombine the two */
-	res = res_s + res_n;
+	res_lo /= hw_clk_div;
+	/* Recombine the three */
+	res = res_ivl + (res_hi << MLX5E_TSTMP_SPLIT) + res_lo;
 	/* And now add in the base time to get to the real timestamp */
-	res += dcp.base_prev;
+	if (__predict_false(sub))
+		res = dcp.base_prev - res;
+	else
+		res += dcp.base_prev;
 	return (res);
 }
 
 static inline void
 mlx5e_build_rx_mbuf(struct mlx5_cqe64 *cqe, struct mlx5e_rq *rq,
-    struct mbuf *mb, struct mlx5e_rq_mbuf *mr, u32 cqe_bcnt)
+    struct mbuf *mb, struct mlx5e_rq_mbuf *mr, u32 cqe_bcnt, bool *tcp)
 {
 	if_t ifp = rq->ifp;
 	struct mlx5e_channel *c;
@@ -463,6 +493,17 @@ mlx5e_build_rx_mbuf(struct mlx5_cqe64 *cqe, struct mlx5e_rq *rq,
 		break;
 	}
 
+	switch (get_cqe_l4_hdr_type(cqe)) {
+	case CQE_L4_HDR_TYPE_TCP_NO_ACK:
+	case CQE_L4_HDR_TYPE_TCP_ACK_NO_DATA:
+	case CQE_L4_HDR_TYPE_TCP_ACK_AND_DATA:
+		*tcp = true;
+		break;
+	default:
+		*tcp = false;
+		break;
+	}
+
 	mlx5e_accel_ipsec_handle_rx(ifp, mb, cqe, mr);
 }
 
@@ -544,6 +585,7 @@ mlx5e_poll_rx_cq(struct mlx5e_rq *rq, int budget)
 {
 	struct pfil_head *pfil;
 	int i, rv;
+	bool tcp;
 
 	CURVNET_SET_QUIET(if_getvnet(rq->ifp));
 	pfil = rq->channel->priv->pfil;
@@ -629,7 +671,7 @@ mlx5e_poll_rx_cq(struct mlx5e_rq *rq, int budget)
 		}
 rx_common:
 		mlx5e_build_rx_mbuf(cqe, rq, mb, &rq->mbuf[wqe_counter],
-		    byte_cnt);
+		    byte_cnt, &tcp);
 		rq->stats.bytes += byte_cnt;
 		rq->stats.packets++;
 #ifdef NUMA
@@ -637,9 +679,12 @@ rx_common:
 #endif
 
 #if !defined(HAVE_TCP_LRO_RX)
-		tcp_lro_queue_mbuf(&rq->lro, mb);
+		if (tcp)
+			tcp_lro_queue_mbuf(&rq->lro, mb);
+		else
+			if_input(rq->ifp, mb);
 #else
-		if (mb->m_pkthdr.csum_flags == 0 ||
+		if (mb->m_pkthdr.csum_flags == 0 || !tcp ||
 		    (if_getcapenable(rq->ifp) & IFCAP_LRO) == 0 ||
 		    rq->lro.lro_cnt == 0 ||
 		    tcp_lro_rx(&rq->lro, mb, 0) != 0) {

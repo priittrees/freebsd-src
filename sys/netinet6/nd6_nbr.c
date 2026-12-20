@@ -116,6 +116,19 @@ VNET_DEFINE_STATIC(int, dad_maxtry) = 15;	/* max # of *tries* to
 						   transmit DAD packet */
 #define	V_dad_maxtry			VNET(dad_maxtry)
 
+#define MAX_DAD_RESTARTS	    10 /* Maximum restarts */
+#define DAD_RESTART_INTERVAL	30 /* In seconds */
+
+/*
+ * Maximum DAD restarts per address: 1 to 10 (default 10).  A value of 0
+ * disables restarts.
+ */
+VNET_DEFINE_STATIC(u_int, max_dad_restarts) = MAX_DAD_RESTARTS;
+#define V_max_dad_restarts		VNET(max_dad_restarts)
+
+SYSCTL_UINT(_net_inet6_ip6, OID_AUTO, dad_restart, CTLFLAG_VNET | CTLFLAG_RW,
+    &VNET_NAME(max_dad_restarts), 0, "Maximum DAD restart attempts per address");
+
 VNET_DEFINE_STATIC(int, nd6_onlink_ns_rfc4861) = 0;
 #define	V_nd6_onlink_ns_rfc4861		VNET(nd6_onlink_ns_rfc4861)
 SYSCTL_INT(_net_inet6_icmp6, ICMPV6CTL_ND6_ONLINKNSRFC4861,
@@ -154,6 +167,7 @@ nd6_ns_input(struct mbuf *m, int off, int icmp6len)
 	int rflag, tentative, tlladdr;
 	u_int lladdr_pad, lladdrlen;
 	uint32_t dflags;
+	bool optimistic;
 
 	ifa = NULL;
 
@@ -172,15 +186,12 @@ nd6_ns_input(struct mbuf *m, int off, int icmp6len)
 		goto bads;
 	}
 
-	if (m->m_len < off + icmp6len) {
-		m = m_pullup(m, off + icmp6len);
-		if (m == NULL) {
-			IP6STAT_INC(ip6s_exthdrtoolong);
-			return;
-		}
+	if ((m = m_pullup(m, off + icmp6len)) == NULL) {
+		IP6STAT_INC(ip6s_exthdrtoolong);
+		return;
 	}
 	ip6 = mtod(m, struct ip6_hdr *);
-	nd_ns = (struct nd_neighbor_solicit *)((caddr_t)ip6 + off);
+	nd_ns = (struct nd_neighbor_solicit *)((char *)ip6 + off);
 
 	saddr6 = ip6->ip6_src;
 	daddr6 = ip6->ip6_dst;
@@ -214,7 +225,7 @@ nd6_ns_input(struct mbuf *m, int off, int icmp6len)
 		 * to be a neighbor otherwise.  This point is expected to be
 		 * clarified in future revisions of the specification.
 		 */
-		bzero(&src_sa6, sizeof(src_sa6));
+		memset(&src_sa6, 0, sizeof(src_sa6));
 		src_sa6.sin6_family = AF_INET6;
 		src_sa6.sin6_len = sizeof(src_sa6);
 		src_sa6.sin6_addr = saddr6;
@@ -299,6 +310,7 @@ nd6_ns_input(struct mbuf *m, int off, int icmp6len)
 		dflags |= ND6_QUEUE_FLAG_ANYCAST;
 	myaddr6 = *IFA_IN6(ifa);
 	tentative = ((struct in6_ifaddr *)ifa)->ia6_flags & IN6_IFF_TENTATIVE;
+	optimistic = ((struct in6_ifaddr *)ifa)->ia6_flags & IN6_IFF_OPTIMISTIC;
 	if (((struct in6_ifaddr *)ifa)->ia6_flags & IN6_IFF_DUPLICATED)
 		goto freeit;
 
@@ -318,7 +330,7 @@ nd6_ns_input(struct mbuf *m, int off, int icmp6len)
 
 	/*
 	 * We have neighbor solicitation packet, with target address equals to
-	 * one of my tentative address.
+	 * one of my tentative/optimistic address.
 	 *
 	 * src addr	how to process?
 	 * ---		---
@@ -328,27 +340,30 @@ nd6_ns_input(struct mbuf *m, int off, int icmp6len)
 	 *
 	 * The processing is defined in RFC 2462.
 	 */
-	if (tentative) {
+	if (tentative || optimistic) {
 		/*
 		 * If source address is unspecified address, it is for
 		 * duplicate address detection.
 		 *
 		 * If not, the packet is for addess resolution;
+		 * Therefore, if the target address is not optimistic,
 		 * silently ignore it.
 		 */
-		if (IN6_IS_ADDR_UNSPECIFIED(&saddr6))
+		if (IN6_IS_ADDR_UNSPECIFIED(&saddr6)) {
 			nd6_dad_ns_input(ifa, ndopts.nd_opts_nonce);
-
-		goto freeit;
+			goto freeit;
+		}
+		if (tentative)
+			goto freeit;
 	}
 
 	/*
-	 * If the Target Address is either an anycast address or a unicast
-	 * address for which the node is providing proxy service, or the Target
-	 * Link-Layer Address option is not included, the Override flag SHOULD
+	 * If the Target Address is an anycast address, an optimistic address,
+	 * or a unicast address for which the node is providing proxy service,
+	 * or the Target LLA option is not included, the Override flag SHOULD
 	 * be set to zero.  Otherwise, the Override flag SHOULD be set to one.
 	 */
-	if (dflags == 0 && (tlladdr & ND6_NA_OPT_LLA) != 0)
+	if (dflags == 0 && !optimistic && (tlladdr & ND6_NA_OPT_LLA) != 0)
 		rflag |= ND_NA_FLAG_OVERRIDE;
 	/*
 	 * If the source address is unspecified address, entries must not
@@ -408,7 +423,7 @@ nd6_proxy_fill_sdl(struct ifnet *ifp, const struct in6_addr *taddr6,
 	if ((ln->la_flags & (LLE_PUB | LLE_VALID)) == (LLE_PUB | LLE_VALID)) {
 		link_init_sdl(ifp, (struct sockaddr *)sdl, ifp->if_type);
 		sdl->sdl_alen = ifp->if_addrlen;
-		bcopy(ln->ll_addr, &sdl->sdl_data, ifp->if_addrlen);
+		memcpy(&sdl->sdl_data, ln->ll_addr, ifp->if_addrlen);
 		LLE_RUNLOCK(ln);
 		ifa = (struct ifaddr *)in6ifa_ifpforlinklocal(ifp,
 		    IN6_IFF_NOTREADY|IN6_IFF_ANYCAST);
@@ -510,9 +525,16 @@ nd6_ns_output_fib(struct ifnet *ifp, const struct in6_addr *saddr6,
 		 * We use the source address for the prompting packet
 		 * (saddr6), if saddr6 belongs to the outgoing interface.
 		 * Otherwise, we perform the source address selection as usual.
+		 *
+		 * RFC 4429 3.2: NS cannot be sent from Optimistic Addresses.
 		 */
 		if (saddr6 != NULL)
 			ifa = (struct ifaddr *)in6ifa_ifpwithaddr(ifp, saddr6);
+		if (ifa != NULL && (((struct in6_ifaddr *)ifa)->ia6_flags &
+		    (IN6_IFF_NOTREADY | IN6_IFF_OPTIMISTIC)) != 0) {
+			ifa_free(ifa);
+			ifa = NULL;
+		}
 		if (ifa == NULL) {
 			int error;
 
@@ -524,6 +546,20 @@ nd6_ns_output_fib(struct ifnet *ifp, const struct in6_addr *saddr6,
 				    ip6_sprintf(ip6buf, &ip6->ip6_dst),
 				    error));
 				goto bad;
+			}
+			ifa = (struct ifaddr *)in6ifa_ifpwithaddr(ifp, &ip6->ip6_src);
+			if (ifa != NULL && (((struct in6_ifaddr *)ifa)->ia6_flags &
+			    (IN6_IFF_NOTREADY | IN6_IFF_OPTIMISTIC)) != 0) {
+				ifa_free(ifa);
+				ifa = (struct ifaddr *)in6ifa_ifpforlinklocal(ifp,
+				    IN6_IFF_NOTREADY | IN6_IFF_ANYCAST | IN6_IFF_OPTIMISTIC);
+				if (ifa == NULL) {
+					nd6log((LOG_DEBUG, "%s: no non-optimistic "
+					    "source address: dst=%s\n", __func__,
+					    ip6_sprintf(ip6buf, &ip6->ip6_dst)));
+					goto bad;
+				}
+				ip6->ip6_src = *IFA_IN6(ifa);
 			}
 		} else
 			ip6->ip6_src = *saddr6;
@@ -559,7 +595,7 @@ nd6_ns_output_fib(struct ifnet *ifp, const struct in6_addr *saddr6,
 		 * above), but we do so here explicitly to make the intention
 		 * clearer.
 		 */
-		bzero(&ip6->ip6_src, sizeof(ip6->ip6_src));
+		memset(&ip6->ip6_src, 0, sizeof(ip6->ip6_src));
 	}
 	nd_ns = (struct nd_neighbor_solicit *)(ip6 + 1);
 	nd_ns->nd_ns_type = ND_NEIGHBOR_SOLICIT;
@@ -601,7 +637,7 @@ nd6_ns_output_fib(struct ifnet *ifp, const struct in6_addr *saddr6,
 			m->m_pkthdr.len += optlen;
 			m->m_len += optlen;
 			icmp6len += optlen;
-			bzero(nd_opt, optlen);
+			memset(nd_opt, 0, optlen);
 			nd_opt->nd_opt_type = ND_OPT_SOURCE_LINKADDR;
 			nd_opt->nd_opt_len = optlen >> 3;
 			memcpy((char *)(nd_opt + 1) + pad, mac,
@@ -623,10 +659,10 @@ nd6_ns_output_fib(struct ifnet *ifp, const struct in6_addr *saddr6,
 		m->m_pkthdr.len += optlen;
 		m->m_len += optlen;
 		icmp6len += optlen;
-		bzero((caddr_t)nd_opt, optlen);
+		bzero(nd_opt, optlen);
 		nd_opt->nd_opt_type = ND_OPT_NONCE;
 		nd_opt->nd_opt_len = optlen >> 3;
-		bcopy(nonce, (caddr_t)(nd_opt + 1), ND_OPT_NONCE_LEN);
+		bcopy(nonce, nd_opt + 1, ND_OPT_NONCE_LEN);
 	}
 	ip6->ip6_plen = htons((u_short)icmp6len);
 	nd_ns->nd_ns_cksum = 0;
@@ -687,10 +723,12 @@ nd6_na_input(struct mbuf *m, int off, int icmp6len)
 	int flags, is_override, is_router, is_solicited;
 	int lladdr_off, checklink;
 	u_int lladdr_pad, lladdrlen;
-	bool flush_holdchain = false;
+	bool drop_router, flush_holdchain;
 
 	NET_EPOCH_ASSERT();
 
+	drop_router = false;
+	flush_holdchain = false;
 	chain = NULL;
 	ln = NULL;
 	checklink = 0;
@@ -710,15 +748,12 @@ nd6_na_input(struct mbuf *m, int off, int icmp6len)
 		goto bad;
 	}
 
-	if (m->m_len < off + icmp6len) {
-		m = m_pullup(m, off + icmp6len);
-		if (m == NULL) {
-			IP6STAT_INC(ip6s_exthdrtoolong);
-			return;
-		}
+	if ((m = m_pullup(m, off + icmp6len)) == NULL) {
+		IP6STAT_INC(ip6s_exthdrtoolong);
+		return;
 	}
 	ip6 = mtod(m, struct ip6_hdr *);
-	nd_na = (struct nd_neighbor_advert *)((caddr_t)ip6 + off);
+	nd_na = (struct nd_neighbor_advert *)((char *)ip6 + off);
 
 	flags = nd_na->nd_na_flags_reserved;
 	is_router = ((flags & ND_NA_FLAG_ROUTER) != 0);
@@ -778,14 +813,14 @@ nd6_na_input(struct mbuf *m, int off, int icmp6len)
 	/*
 	 * Target address matches one of my interface address.
 	 *
-	 * If my address is tentative, this means that there's somebody
+	 * If my address is tentative/optimistic, means that there's somebody
 	 * already using the same address as mine.  This indicates DAD failure.
 	 * This is defined in RFC 2462.
 	 *
 	 * Otherwise, process as defined in RFC 2461.
 	 */
 	if (ifa
-	 && (((struct in6_ifaddr *)ifa)->ia6_flags & IN6_IFF_TENTATIVE)) {
+	 && (((struct in6_ifaddr *)ifa)->ia6_flags & IN6_IFF_NEED_DAD)) {
 		nd6_dad_na_input(ifa);
 		ifa_free(ifa);
 		goto freeit;
@@ -861,7 +896,8 @@ nd6_na_input(struct mbuf *m, int off, int icmp6len)
 			llchange = 0;
 		else {
 			if (ln->la_flags & LLE_VALID) {
-				if (bcmp(lladdr, ln->ll_addr, ifp->if_addrlen))
+				if (memcmp(lladdr, ln->ll_addr,
+				    ifp->if_addrlen))
 					llchange = 1;
 				else
 					llchange = 0;
@@ -927,26 +963,8 @@ nd6_na_input(struct mbuf *m, int off, int icmp6len)
 			}
 		}
 
-		if (ln->ln_router && !is_router) {
-			/*
-			 * The peer dropped the router flag.
-			 * Remove the sender from the Default Router List and
-			 * update the Destination Cache entries.
-			 */
-			struct ifnet *nd6_ifp;
-
-			nd6_ifp = lltable_get_ifp(ln->lle_tbl);
-			if (!defrouter_remove(&ln->r_l3addr.addr6, nd6_ifp) &&
-			    (nd6_ifp->if_inet6->nd_flags &
-			     ND6_IFF_ACCEPT_RTADV) != 0)
-				/*
-				 * Even if the neighbor is not in the default
-				 * router list, the neighbor may be used as a
-				 * next hop for some destinations (e.g. redirect
-				 * case). So we must call rt6_flush explicitly.
-				 */
-				rt6_flush(&ip6->ip6_src, ifp);
-		}
+		if (ln->ln_router && !is_router)
+			drop_router = true;
 		ln->ln_router = is_router;
 	}
         /* XXX - QL
@@ -959,6 +977,20 @@ nd6_na_input(struct mbuf *m, int off, int icmp6len)
  freeit:
 	if (ln != NULL)
 		LLE_WUNLOCK(ln);
+
+	/*
+	 * The peer dropped the router flag.  Remove the sender from the Default
+	 * Router List and update the Destination Cache entries.
+	 */
+	if (drop_router && !defrouter_remove(&taddr6, ifp) &&
+	    (ifp->if_inet6->nd_flags & ND6_IFF_ACCEPT_RTADV) != 0) {
+		/*
+		 * Even if the neighbor is not in the default router list, the
+		 * neighbor may be used as a next hop for some destinations
+		 * (e.g., redirect case). So we must call rt6_flush() explicitly.
+		 */
+		rt6_flush(&ip6->ip6_src, ifp);
+	}
 
 	if (chain != NULL)
 		nd6_flush_holdchain(ifp, ln, chain);
@@ -1004,7 +1036,7 @@ nd6_na_output_fib(struct ifnet *ifp, const struct in6_addr *daddr6_0,
 	NET_EPOCH_ASSERT();
 
 	int icmp6len, maxlen, error;
-	caddr_t mac = NULL;
+	char *mac = NULL;
 
 	daddr6 = *daddr6_0;	/* make a local copy for modification */
 
@@ -1104,7 +1136,7 @@ nd6_na_output_fib(struct ifnet *ifp, const struct in6_addr *daddr6_0,
 		m->m_pkthdr.len += optlen;
 		m->m_len += optlen;
 		icmp6len += optlen;
-		bzero((caddr_t)nd_opt, optlen);
+		memset(nd_opt, 0, optlen);
 		nd_opt->nd_opt_type = ND_OPT_TARGET_LINKADDR;
 		nd_opt->nd_opt_len = optlen >> 3;
 		memcpy((char *)(nd_opt + 1) + pad, mac, ifp->if_addrlen);
@@ -1149,7 +1181,7 @@ nd6_na_output(struct ifnet *ifp, const struct in6_addr *daddr6_0,
 }
 #endif
 
-caddr_t
+char *
 nd6_ifptomac(struct ifnet *ifp)
 {
 	switch (ifp->if_type) {
@@ -1313,7 +1345,7 @@ nd6_dad_start(struct ifaddr *ifa, int delay)
 	struct dadq *dp;
 	char ip6buf[INET6_ADDRSTRLEN];
 
-	KASSERT((ia->ia6_flags & IN6_IFF_TENTATIVE) != 0,
+	KASSERT((ia->ia6_flags & IN6_IFF_NEED_DAD) != 0,
 	    ("starting DAD on non-tentative address %p", ifa));
 
 	/*
@@ -1325,7 +1357,7 @@ nd6_dad_start(struct ifaddr *ifa, int delay)
 	if ((ia->ia6_flags & IN6_IFF_ANYCAST) != 0 ||
 	    V_ip6_dad_count == 0 ||
 	    (ifa->ifa_ifp->if_inet6->nd_flags & ND6_IFF_NO_DAD) != 0) {
-		ia->ia6_flags &= ~IN6_IFF_TENTATIVE;
+		ia->ia6_flags &= ~IN6_IFF_NEED_DAD;
 		return;
 	}
 	if ((ifa->ifa_ifp->if_flags & IFF_UP) == 0 ||
@@ -1377,6 +1409,33 @@ nd6_dad_start(struct ifaddr *ifa, int delay)
 	nd6_dad_add(dp);
 	nd6_dad_starttimer(dp, delay);
 	DADQ_WUNLOCK();
+}
+
+/*
+ * Restarts the Duplicate Address Detection (DAD) process for an IPv6 interface address.
+ *
+ * This function reinitializes the DAD process for the specified IPv6 interface
+ * address (`ia6`). It is typically invoked when a DAD failure occurs or when
+ * the DAD process needs to be retried due to changes in the network state or
+ * configuration.
+ */
+void
+nd6_dad_restart(struct in6_ifaddr *ia6)
+{
+	if (((ia6->ia6_flags & IN6_IFF_DUPLICATED) == 0) ||
+	    (ia6->ia6_dad_lastattempt == 0) ||
+	    (ia6->ia6_dad_restarts >= V_max_dad_restarts)) {
+		return;
+	}
+
+	if (((time_uptime - ia6->ia6_dad_lastattempt) >= DAD_RESTART_INTERVAL) &&
+	    ((ia6->ia6_flags & IN6_IFF_DETACHED) == 0)) {
+		ia6->ia6_dad_lastattempt = 0;
+		ia6->ia6_dad_restarts++;
+		ia6->ia6_flags &= ~IN6_IFF_DUPLICATED;
+		ia6->ia6_flags |= IN6_IFF_TENTATIVE;
+		nd6_dad_start(&ia6->ia_ifa, arc4random() % (MAX_RTR_SOLICITATION_DELAY * hz));
+	}
 }
 
 /*
@@ -1433,7 +1492,7 @@ nd6_dad_timer(void *arg)
 			ifa->ifa_ifp ? if_name(ifa->ifa_ifp) : "???");
 		goto err;
 	}
-	if ((ia->ia6_flags & IN6_IFF_TENTATIVE) == 0) {
+	if ((ia->ia6_flags & IN6_IFF_NEED_DAD) == 0) {
 		log(LOG_ERR, "nd6_dad_timer: called with non-tentative address "
 			"%s(%s)\n",
 			ip6_sprintf(ip6buf, &ia->ia_addr.sin6_addr),
@@ -1499,10 +1558,12 @@ nd6_dad_timer(void *arg)
 			 * again in case that it is changed between the
 			 * beginning of this function and here.
 			 *
-			 * Reset DAD failures counter if using stable addresses.
+			 * Reset the DAD restart counter, and the DAD failures
+			 * counter if using stable addresses.
 			 */
 			if ((ifp->if_inet6->nd_flags & ND6_IFF_IFDISABLED) == 0) {
-				ia->ia6_flags &= ~IN6_IFF_TENTATIVE;
+				ia->ia6_flags &= ~IN6_IFF_NEED_DAD;
+				ia->ia6_dad_restarts = 0;
 				if ((ifp->if_inet6->nd_flags & ND6_IFF_STABLEADDR) && !(ia->ia6_flags & IN6_IFF_TEMPORARY))
 					atomic_store_int(&DAD_FAILURES(ifp), 0);
 				/*
@@ -1548,8 +1609,9 @@ nd6_dad_duplicated(struct ifaddr *ifa, struct dadq *dp)
 	    dp->dad_ns_icount, dp->dad_ns_ocount, dp->dad_ns_lcount,
 	    dp->dad_na_icount);
 
-	ia->ia6_flags &= ~IN6_IFF_TENTATIVE;
+	ia->ia6_flags &= ~IN6_IFF_NEED_DAD;
 	ia->ia6_flags |= IN6_IFF_DUPLICATED;
+	ia->ia6_dad_lastattempt = time_uptime;
 
 	log(LOG_ERR, "%s: DAD complete for %s - duplicate found\n",
 	    if_name(ifp), ip6_sprintf(ip6buf, &ia->ia_addr.sin6_addr));
@@ -1561,13 +1623,18 @@ nd6_dad_duplicated(struct ifaddr *ifa, struct dadq *dp)
 	if ((ifp->if_inet6->nd_flags & ND6_IFF_STABLEADDR) && !(ia->ia6_flags & IN6_IFF_TEMPORARY)) {
 		u_int dad_failures = atomic_load_int(&DAD_FAILURES(ifp));
 
-		if (dad_failures <= V_ip6_stableaddr_maxretries) {
+		if (ia->ia6_dad_restarts == 0 &&
+		    dad_failures <= V_ip6_stableaddr_maxretries) {
 			atomic_add_int(&DAD_FAILURES(ifp), 1);
 			/* if retries exhausted, output an informative error message */
 			if (dad_failures == V_ip6_stableaddr_maxretries)
 				log(LOG_ERR, "%s: manual intervention required, consider disabling \"stableaddr\" on the interface"
 				    " or checking hostuuid for uniqueness\n",
 				    if_name(ifp));
+			else if ((ia->ia6_flags & IN6_IFF_AUTOCONF) != 0) {
+				/* Disable periodic DAD while SLAAC can regenerate. */
+				ia->ia6_dad_lastattempt = 0;
+			}
 		}
 	} else {
 		log(LOG_ERR, "%s: manual intervention required\n",
@@ -1716,6 +1783,18 @@ nd6_queue_timer(void *arg)
 	CURVNET_SET(ifp->if_vnet);
 	NET_EPOCH_ENTER(et);
 
+	/*
+	 * An address may have become tentative or duplicated after
+	 * its GRAND advertisement was queued.
+	 */
+	if ((ndq->ndq_flags & ND6_QUEUE_GRAND_MASK) != 0 &&
+	    (((struct in6_ifaddr *)ifa)->ia6_flags & IN6_IFF_NOTREADY) != 0) {
+		nd6_queue_rel(ndq);
+		NET_EPOCH_EXIT(et);
+		CURVNET_RESTORE();
+		return;
+	}
+
 	daddr = ndq->ndq_daddr;
 	taddr = ndq->ndq_taddr;
 	tlladdr = ND6_NA_OPT_LLA;
@@ -1728,11 +1807,6 @@ nd6_queue_timer(void *arg)
 	 * then the Override flag SHOULD NOT be set.
 	 */
 	if ((ndq->ndq_flags & ND6_QUEUE_FLAG_NEWGUA) != 0) {
-		/*
-		 * XXX: If the address is in the Optimistic state,
-		 * then the Override flag MUST NOT be set.
-		 * We don't support RFC 4429 yet.
-		 */
 		if ((ifp->if_inet6->nd_flags & ND6_IFF_PREFER_SOURCE) == 0)
 			flags |= ND_NA_FLAG_OVERRIDE;
 	}
@@ -1742,6 +1816,13 @@ nd6_queue_timer(void *arg)
 	 */
 	if ((ndq->ndq_flags & ND6_QUEUE_FLAG_LLADDR) != 0)
 		flags |= ND_NA_FLAG_OVERRIDE;
+	/*
+	 * RFC 9131 Section 6.1.2 and RFC 4429 Section 2.2: If the address
+	 * is Optimistic or anycast, the Override flag MUST NOT be set.
+	 */
+	if ((((struct in6_ifaddr *)ifa)->ia6_flags &
+	   (IN6_IFF_OPTIMISTIC | IN6_IFF_ANYCAST)) != 0)
+		flags &= ~ND_NA_FLAG_OVERRIDE;
 	/* anycast advertisement delay rule (RFC 4861 7.2.7, SHOULD) */
 	if ((ndq->ndq_flags & ND6_QUEUE_FLAG_ANYCAST) != 0)
 		flags |= ND_NA_FLAG_SOLICITED;
@@ -1857,7 +1938,8 @@ nd6_grand_start(struct ifaddr *ifa, uint32_t flags)
 	NET_EPOCH_ASSERT();
 	/* If we don't need GRAND, don't do it. */
 	if (V_ip6_grand_count == 0 ||
-	    ifa->ifa_carp != NULL)
+	    ifa->ifa_carp != NULL ||
+	    (((struct in6_ifaddr *)ifa)->ia6_flags & IN6_IFF_NOTREADY) != 0)
 		return;
 
 	/* Check if new address is global */

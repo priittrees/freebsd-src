@@ -582,8 +582,7 @@ hostap_input(struct ieee80211_node *ni, struct mbuf *m,
 	switch (type) {
 	case IEEE80211_FC0_TYPE_DATA:
 		hdrspace = ieee80211_hdrspace(ic, wh);
-		if (m->m_len < hdrspace &&
-		    (m = m_pullup(m, hdrspace)) == NULL) {
+		if ((m = m_pullup(m, hdrspace)) == NULL) {
 			IEEE80211_DISCARD_MAC(vap, IEEE80211_MSG_ANY,
 			    ni->ni_macaddr, NULL,
 			    "data too short: expecting %u", hdrspace);
@@ -2502,7 +2501,9 @@ ieee80211_recv_pspoll(struct ieee80211_node *ni, struct mbuf *m0)
 	 * call ieee80211_vap_xmitpkt().
 	 */
 	if (m->m_flags & M_ENCAP) {
+		IEEE80211_TX_LOCK(ic);
 		(void) ieee80211_parent_xmitpkt(ic, m);
+		IEEE80211_TX_UNLOCK(ic);
 	} else {
 		(void) ieee80211_vap_xmitpkt(vap, m);
 	}

@@ -31,6 +31,7 @@
 #include <sys/cdefs.h>
 #include "opt_inet.h"
 #include "opt_inet6.h"
+#include "opt_ipstealth.h"
 #include "opt_pf.h"
 
 #include <sys/param.h>
@@ -1142,6 +1143,21 @@ pf_refragment6(struct ifnet *ifp, struct mbuf **m0, struct m_tag *mtag,
 			}
 		} else if (forward) {
 			MPASS(m->m_pkthdr.rcvif != NULL);
+			/*
+			 * The forwarding path decremented the hop limit before
+			 * its outbound hooks, and ip6_forward() would do it
+			 * again, so give the hop back.  A hop limit raised to
+			 * the maximum (scrub min-ttl 255) has no room for it,
+			 * and the packet leaves with one less.
+			 */
+#ifdef IPSTEALTH
+			if (!V_ip6stealth)
+#endif
+			{
+				hdr = mtod(m, struct ip6_hdr *);
+				if (hdr->ip6_hlim < IPV6_MAXHLIM)
+					hdr->ip6_hlim += IPV6_HLIMDEC;
+			}
 			ip6_forward(m, 0);
 		} else {
 			(void)ip6_output(m, NULL, NULL, 0, NULL, NULL,
@@ -1183,7 +1199,7 @@ pf_normalize_ip(u_short *reason, struct pf_pdesc *pd)
 	 */
 	scrub_compat = (r != NULL);
 	while (r != NULL) {
-		pf_counter_u64_add(&r->evaluations, 1);
+		counter_u64_add(r->evaluations, 1);
 		if (pfi_kkif_match(r->kif, pd->kif) == r->ifnot)
 			r = r->skip[PF_SKIP_IFP];
 		else if (r->direction && r->direction != pd->dir)
@@ -1213,10 +1229,8 @@ pf_normalize_ip(u_short *reason, struct pf_pdesc *pd)
 		if (r == NULL || r->action == PF_NOSCRUB)
 			return (PF_PASS);
 
-		pf_counter_u64_critical_enter();
-		pf_counter_u64_add_protected(&r->packets[pd->dir == PF_OUT], 1);
-		pf_counter_u64_add_protected(&r->bytes[pd->dir == PF_OUT], pd->tot_len);
-		pf_counter_u64_critical_exit();
+		counter_u64_add(r->packets[pd->dir == PF_OUT], 1);
+		counter_u64_add(r->bytes[pd->dir == PF_OUT], pd->tot_len);
 		pf_rule_to_actions(r, &pd->act);
 	}
 
@@ -1337,7 +1351,7 @@ pf_normalize_ip6(int off, u_short *reason,
 	 */
 	scrub_compat = (r != NULL);
 	while (r != NULL) {
-		pf_counter_u64_add(&r->evaluations, 1);
+		counter_u64_add(r->evaluations, 1);
 		if (pfi_kkif_match(r->kif, pd->kif) == r->ifnot)
 			r = r->skip[PF_SKIP_IFP];
 		else if (r->direction && r->direction != pd->dir)
@@ -1364,10 +1378,8 @@ pf_normalize_ip6(int off, u_short *reason,
 		if (r == NULL || r->action == PF_NOSCRUB)
 			return (PF_PASS);
 
-		pf_counter_u64_critical_enter();
-		pf_counter_u64_add_protected(&r->packets[pd->dir == PF_OUT], 1);
-		pf_counter_u64_add_protected(&r->bytes[pd->dir == PF_OUT], pd->tot_len);
-		pf_counter_u64_critical_exit();
+		counter_u64_add(r->packets[pd->dir == PF_OUT], 1);
+		counter_u64_add(r->bytes[pd->dir == PF_OUT], pd->tot_len);
 		pf_rule_to_actions(r, &pd->act);
 	}
 
@@ -1411,7 +1423,7 @@ pf_normalize_tcp(struct pf_pdesc *pd)
 	 * packet normalization operation just like in OpenBSD. */
 	srs = (r != NULL);
 	while (r != NULL) {
-		pf_counter_u64_add(&r->evaluations, 1);
+		counter_u64_add(r->evaluations, 1);
 		if (pfi_kkif_match(r->kif, pd->kif) == r->ifnot)
 			r = r->skip[PF_SKIP_IFP];
 		else if (r->direction && r->direction != pd->dir)
@@ -1448,10 +1460,8 @@ pf_normalize_tcp(struct pf_pdesc *pd)
 		if (rm == NULL || rm->action == PF_NOSCRUB)
 			return (PF_PASS);
 
-		pf_counter_u64_critical_enter();
-		pf_counter_u64_add_protected(&r->packets[pd->dir == PF_OUT], 1);
-		pf_counter_u64_add_protected(&r->bytes[pd->dir == PF_OUT], pd->tot_len);
-		pf_counter_u64_critical_exit();
+		counter_u64_add(r->packets[pd->dir == PF_OUT], 1);
+		counter_u64_add(r->bytes[pd->dir == PF_OUT], pd->tot_len);
 		pf_rule_to_actions(rm, &pd->act);
 	}
 
@@ -1601,7 +1611,8 @@ pf_normalize_sctp_init(struct pf_pdesc *pd, struct pf_state_peer *src,
 
 	dst->scrub = uma_zalloc(V_pf_state_scrub_z, M_ZERO | M_NOWAIT);
 	if (dst->scrub == NULL) {
-		uma_zfree(V_pf_state_scrub_z, src);
+		uma_zfree(V_pf_state_scrub_z, src->scrub);
+		src->scrub = NULL;
 		return (1);
 	}
 
@@ -2166,7 +2177,7 @@ pf_normalize_sctp(struct pf_pdesc *pd)
 	 * packet normalization operation just like in OpenBSD. */
 	srs = (r != NULL);
 	while (r != NULL) {
-		pf_counter_u64_add(&r->evaluations, 1);
+		counter_u64_add(r->evaluations, 1);
 		if (pfi_kkif_match(r->kif, pd->kif) == r->ifnot)
 			r = r->skip[PF_SKIP_IFP];
 		else if (r->direction && r->direction != pd->dir)
@@ -2199,10 +2210,8 @@ pf_normalize_sctp(struct pf_pdesc *pd)
 		if (rm == NULL || rm->action == PF_NOSCRUB)
 			return (PF_PASS);
 
-		pf_counter_u64_critical_enter();
-		pf_counter_u64_add_protected(&r->packets[pd->dir == PF_OUT], 1);
-		pf_counter_u64_add_protected(&r->bytes[pd->dir == PF_OUT], pd->tot_len);
-		pf_counter_u64_critical_exit();
+		counter_u64_add(r->packets[pd->dir == PF_OUT], 1);
+		counter_u64_add(r->bytes[pd->dir == PF_OUT], pd->tot_len);
 	}
 
 	/* Verify we're a multiple of 4 bytes long */

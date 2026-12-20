@@ -71,11 +71,8 @@
 #include <security/audit/audit.h>
 #include <security/mac/mac_framework.h>
 
-static int sendit(struct thread *td, int s, struct msghdr *mp, int flags);
 static int recvit(struct thread *td, int s, struct msghdr *mp, void *namelenp);
 
-static int accept1(struct thread *td, int s, struct sockaddr *uname,
-		   socklen_t *anamelen, int flags);
 static int sockargs(struct mbuf **, char *, socklen_t, int);
 
 /*
@@ -125,9 +122,6 @@ getsock(struct thread *td, int fd, const cap_rights_t *rightsp,
 /*
  * System call interface to the socket abstraction.
  */
-#if defined(COMPAT_43)
-#define COMPAT_OLDSOCK
-#endif
 
 int
 sys_socket(struct thread *td, struct socket_args *uap)
@@ -185,12 +179,19 @@ kern_socket(struct thread *td, int domain, int type, int protocol)
 int
 sys_bind(struct thread *td, struct bind_args *uap)
 {
+	return (user_bind(td, uap->s, uap->name, uap->namelen));
+}
+
+int
+user_bind(struct thread *td, int s, const struct sockaddr *name,
+    socklen_t namelen)
+{
 	struct sockaddr *sa;
 	int error;
 
-	error = getsockaddr(&sa, uap->name, uap->namelen);
+	error = getsockaddr(&sa, name, namelen);
 	if (error == 0) {
-		error = kern_bindat(td, AT_FDCWD, uap->s, sa);
+		error = kern_bindat(td, AT_FDCWD, s, sa);
 		free(sa, M_SONAME);
 	}
 	return (error);
@@ -240,12 +241,19 @@ kern_bindat(struct thread *td, int dirfd, int fd, struct sockaddr *sa)
 int
 sys_bindat(struct thread *td, struct bindat_args *uap)
 {
+	return (user_bindat(td, uap->fd, uap->s, uap->name, uap->namelen));
+}
+
+int
+user_bindat(struct thread *td, int fd, int s, const struct sockaddr *name,
+    socklen_t namelen)
+{
 	struct sockaddr *sa;
 	int error;
 
-	error = getsockaddr(&sa, uap->name, uap->namelen);
+	error = getsockaddr(&sa, name, namelen);
 	if (error == 0) {
-		error = kern_bindat(td, uap->fd, uap->s, sa);
+		error = kern_bindat(td, fd, s, sa);
 		free(sa, M_SONAME);
 	}
 	return (error);
@@ -254,7 +262,6 @@ sys_bindat(struct thread *td, struct bindat_args *uap)
 int
 sys_listen(struct thread *td, struct listen_args *uap)
 {
-
 	return (kern_listen(td, uap->s, uap->backlog));
 }
 
@@ -279,12 +286,9 @@ kern_listen(struct thread *td, int s, int backlog)
 	return (error);
 }
 
-/*
- * accept1()
- */
-static int
-accept1(struct thread *td, int s, struct sockaddr *uname, socklen_t *anamelen,
-    int flags)
+int
+user_accept(struct thread *td, int s, struct sockaddr *uname,
+    socklen_t *anamelen, int flags)
 {
 	struct sockaddr_storage ss = { .ss_len = sizeof(ss) };
 	socklen_t addrlen;
@@ -302,11 +306,6 @@ accept1(struct thread *td, int s, struct sockaddr *uname, socklen_t *anamelen,
 	if (error != 0)
 		return (error);
 
-#ifdef COMPAT_OLDSOCK
-	if (SV_PROC_FLAG(td->td_proc, SV_AOUT) &&
-	    (flags & ACCEPT4_COMPAT) != 0)
-		((struct osockaddr *)&ss)->sa_family = ss.ss_family;
-#endif
 	if (uname != NULL) {
 		addrlen = min(ss.ss_len, addrlen);
 		error = copyout(&ss, uname, addrlen);
@@ -432,39 +431,35 @@ done:
 int
 sys_accept(struct thread *td, struct accept_args *uap)
 {
-
-	return (accept1(td, uap->s, uap->name, uap->anamelen, ACCEPT4_INHERIT));
+	return (user_accept(td, uap->s, uap->name, uap->anamelen,
+	    ACCEPT4_INHERIT));
 }
 
 int
 sys_accept4(struct thread *td, struct accept4_args *uap)
 {
-
 	if ((uap->flags & ~(SOCK_CLOEXEC | SOCK_CLOFORK | SOCK_NONBLOCK)) != 0)
 		return (EINVAL);
 
-	return (accept1(td, uap->s, uap->name, uap->anamelen, uap->flags));
+	return (user_accept(td, uap->s, uap->name, uap->anamelen, uap->flags));
 }
-
-#ifdef COMPAT_OLDSOCK
-int
-oaccept(struct thread *td, struct oaccept_args *uap)
-{
-
-	return (accept1(td, uap->s, uap->name, uap->anamelen,
-	    ACCEPT4_INHERIT | ACCEPT4_COMPAT));
-}
-#endif /* COMPAT_OLDSOCK */
 
 int
 sys_connect(struct thread *td, struct connect_args *uap)
 {
+	return (user_connectat(td, AT_FDCWD, uap->s, uap->name, uap->namelen));
+}
+
+int
+user_connectat(struct thread *td, int fd, int s, const struct sockaddr *name,
+    socklen_t namelen)
+{
 	struct sockaddr *sa;
 	int error;
 
-	error = getsockaddr(&sa, uap->name, uap->namelen);
+	error = getsockaddr(&sa, name, namelen);
 	if (error == 0) {
-		error = kern_connectat(td, AT_FDCWD, uap->s, sa);
+		error = kern_connectat(td, fd, s, sa);
 		free(sa, M_SONAME);
 	}
 	return (error);
@@ -535,15 +530,7 @@ done1:
 int
 sys_connectat(struct thread *td, struct connectat_args *uap)
 {
-	struct sockaddr *sa;
-	int error;
-
-	error = getsockaddr(&sa, uap->name, uap->namelen);
-	if (error == 0) {
-		error = kern_connectat(td, uap->fd, uap->s, sa);
-		free(sa, M_SONAME);
-	}
-	return (error);
+	return (user_connectat(td, uap->fd, uap->s, uap->name, uap->namelen));
 }
 
 int
@@ -643,13 +630,20 @@ free1:
 int
 sys_socketpair(struct thread *td, struct socketpair_args *uap)
 {
+	return (user_socketpair(td, uap->domain, uap->type, uap->protocol,
+	    uap->rsv));
+}
+
+int
+user_socketpair(struct thread *td, int domain, int type, int protocol,
+    int *rsv)
+{
 	int error, sv[2];
 
-	error = kern_socketpair(td, uap->domain, uap->type,
-	    uap->protocol, sv);
+	error = kern_socketpair(td, domain, type, protocol, sv);
 	if (error != 0)
 		return (error);
-	error = copyout(sv, uap->rsv, 2 * sizeof(int));
+	error = copyout(sv, rsv, 2 * sizeof(int));
 	if (error != 0) {
 		(void)kern_close(td, sv[0]);
 		(void)kern_close(td, sv[1]);
@@ -657,8 +651,8 @@ sys_socketpair(struct thread *td, struct socketpair_args *uap)
 	return (error);
 }
 
-static int
-sendit(struct thread *td, int s, struct msghdr *mp, int flags)
+int
+user_sendit(struct thread *td, int s, struct msghdr *mp, int flags)
 {
 	struct mbuf *control;
 	struct sockaddr *to;
@@ -684,12 +678,7 @@ sendit(struct thread *td, int s, struct msghdr *mp, int flags)
 	}
 
 	if (mp->msg_control) {
-		if (mp->msg_controllen < sizeof(struct cmsghdr)
-#ifdef COMPAT_OLDSOCK
-		    && (mp->msg_flags != MSG_COMPAT ||
-		    !SV_PROC_FLAG(td->td_proc, SV_AOUT))
-#endif
-		) {
+		if (mp->msg_controllen < sizeof(struct cmsghdr)) {
 			error = EINVAL;
 			goto bad;
 		}
@@ -697,18 +686,6 @@ sendit(struct thread *td, int s, struct msghdr *mp, int flags)
 		    mp->msg_controllen, MT_CONTROL);
 		if (error != 0)
 			goto bad;
-#ifdef COMPAT_OLDSOCK
-		if (mp->msg_flags == MSG_COMPAT &&
-		    SV_PROC_FLAG(td->td_proc, SV_AOUT)) {
-			struct cmsghdr *cm;
-
-			M_PREPEND(control, sizeof(*cm), M_WAITOK);
-			cm = mtod(control, struct cmsghdr *);
-			cm->cmsg_len = control->m_len;
-			cm->cmsg_level = SOL_SOCKET;
-			cm->cmsg_type = SCM_RIGHTS;
-		}
-#endif
 	} else {
 		control = NULL;
 	}
@@ -806,61 +783,26 @@ bad:
 int
 sys_sendto(struct thread *td, struct sendto_args *uap)
 {
-	struct msghdr msg;
-	struct iovec aiov;
-
-	msg.msg_name = __DECONST(void *, uap->to);
-	msg.msg_namelen = uap->tolen;
-	msg.msg_iov = &aiov;
-	msg.msg_iovlen = 1;
-	msg.msg_control = 0;
-#ifdef COMPAT_OLDSOCK
-	if (SV_PROC_FLAG(td->td_proc, SV_AOUT))
-		msg.msg_flags = 0;
-#endif
-	aiov.iov_base = __DECONST(void *, uap->buf);
-	aiov.iov_len = uap->len;
-	return (sendit(td, uap->s, &msg, uap->flags));
+	return (user_sendto(td, uap->s, uap->buf, uap->len, uap->flags,
+	    uap->to, uap->tolen));
 }
 
-#ifdef COMPAT_OLDSOCK
 int
-osend(struct thread *td, struct osend_args *uap)
+user_sendto(struct thread *td, int s, const char *buf, size_t len, int flags,
+    const struct sockaddr *to, socklen_t tolen)
 {
 	struct msghdr msg;
 	struct iovec aiov;
 
-	msg.msg_name = 0;
-	msg.msg_namelen = 0;
+	msg.msg_name = __DECONST(void *, to);
+	msg.msg_namelen = tolen;
 	msg.msg_iov = &aiov;
 	msg.msg_iovlen = 1;
-	aiov.iov_base = __DECONST(void *, uap->buf);
-	aiov.iov_len = uap->len;
 	msg.msg_control = 0;
-	msg.msg_flags = 0;
-	return (sendit(td, uap->s, &msg, uap->flags));
+	aiov.iov_base = __DECONST(void *, buf);
+	aiov.iov_len = len;
+	return (user_sendit(td, s, &msg, flags));
 }
-
-int
-osendmsg(struct thread *td, struct osendmsg_args *uap)
-{
-	struct msghdr msg;
-	struct iovec *iov;
-	int error;
-
-	error = copyin(uap->msg, &msg, sizeof (struct omsghdr));
-	if (error != 0)
-		return (error);
-	error = copyiniov(msg.msg_iov, msg.msg_iovlen, &iov, EMSGSIZE);
-	if (error != 0)
-		return (error);
-	msg.msg_iov = iov;
-	msg.msg_flags = MSG_COMPAT;
-	error = sendit(td, uap->s, &msg, uap->flags);
-	free(iov, M_IOV);
-	return (error);
-}
-#endif
 
 int
 sys_sendmsg(struct thread *td, struct sendmsg_args *uap)
@@ -876,11 +818,7 @@ sys_sendmsg(struct thread *td, struct sendmsg_args *uap)
 	if (error != 0)
 		return (error);
 	msg.msg_iov = iov;
-#ifdef COMPAT_OLDSOCK
-	if (SV_PROC_FLAG(td->td_proc, SV_AOUT))
-		msg.msg_flags = 0;
-#endif
-	error = sendit(td, uap->s, &msg, uap->flags);
+	error = user_sendit(td, uap->s, &msg, uap->flags);
 	free(iov, M_IOV);
 	return (error);
 }
@@ -966,12 +904,6 @@ kern_recvit(struct thread *td, int s, struct msghdr *mp, enum uio_seg fromseg,
 		else {
 			/* save sa_len before it is destroyed by MSG_COMPAT */
 			len = MIN(len, fromsa->sa_len);
-#ifdef COMPAT_OLDSOCK
-			if ((mp->msg_flags & MSG_COMPAT) != 0 &&
-			    SV_PROC_FLAG(td->td_proc, SV_AOUT))
-				((struct osockaddr *)fromsa)->sa_family =
-				    fromsa->sa_family;
-#endif
 			if (fromseg == UIO_USERSPACE) {
 				error = copyout(fromsa, mp->msg_name,
 				    (unsigned)len);
@@ -983,27 +915,6 @@ kern_recvit(struct thread *td, int s, struct msghdr *mp, enum uio_seg fromseg,
 		mp->msg_namelen = len;
 	}
 	if (mp->msg_control && controlp == NULL) {
-#ifdef COMPAT_OLDSOCK
-		/*
-		 * We assume that old recvmsg calls won't receive access
-		 * rights and other control info, esp. as control info
-		 * is always optional and those options didn't exist in 4.3.
-		 * If we receive rights, trim the cmsghdr; anything else
-		 * is tossed.
-		 */
-		if (control && (mp->msg_flags & MSG_COMPAT) != 0 &&
-		    SV_PROC_FLAG(td->td_proc, SV_AOUT)) {
-			if (mtod(control, struct cmsghdr *)->cmsg_level !=
-			    SOL_SOCKET ||
-			    mtod(control, struct cmsghdr *)->cmsg_type !=
-			    SCM_RIGHTS) {
-				mp->msg_controllen = 0;
-				goto out;
-			}
-			control->m_len -= sizeof (struct cmsghdr);
-			control->m_data += sizeof (struct cmsghdr);
-		}
-#endif
 		ctlbuf = mp->msg_control;
 		len = mp->msg_controllen;
 		mp->msg_controllen = 0;
@@ -1050,16 +961,11 @@ recvit(struct thread *td, int s, struct msghdr *mp, void *namelenp)
 		return (error);
 	if (namelenp != NULL) {
 		error = copyout(&mp->msg_namelen, namelenp, sizeof (socklen_t));
-#ifdef COMPAT_OLDSOCK
-		if ((mp->msg_flags & MSG_COMPAT) != 0 &&
-		    SV_PROC_FLAG(td->td_proc, SV_AOUT))
-			error = 0;	/* old recvfrom didn't check */
-#endif
 	}
 	return (error);
 }
 
-static int
+int
 kern_recvfrom(struct thread *td, int s, void *buf, size_t len, int flags,
     struct sockaddr *from, socklen_t *fromlenaddr)
 {
@@ -1095,62 +1001,6 @@ sys_recvfrom(struct thread *td, struct recvfrom_args *uap)
 }
 
 
-#ifdef COMPAT_OLDSOCK
-int
-orecvfrom(struct thread *td, struct orecvfrom_args *uap)
-{
-	return (kern_recvfrom(td, uap->s, uap->buf, uap->len,
-	    uap->flags | MSG_COMPAT, uap->from, uap->fromlenaddr));
-}
-#endif
-
-#ifdef COMPAT_OLDSOCK
-int
-orecv(struct thread *td, struct orecv_args *uap)
-{
-	struct msghdr msg;
-	struct iovec aiov;
-
-	msg.msg_name = 0;
-	msg.msg_namelen = 0;
-	msg.msg_iov = &aiov;
-	msg.msg_iovlen = 1;
-	aiov.iov_base = uap->buf;
-	aiov.iov_len = uap->len;
-	msg.msg_control = 0;
-	msg.msg_flags = uap->flags;
-	return (recvit(td, uap->s, &msg, NULL));
-}
-
-/*
- * Old recvmsg.  This code takes advantage of the fact that the old msghdr
- * overlays the new one, missing only the flags, and with the (old) access
- * rights where the control fields are now.
- */
-int
-orecvmsg(struct thread *td, struct orecvmsg_args *uap)
-{
-	struct msghdr msg;
-	struct iovec *iov;
-	int error;
-
-	error = copyin(uap->msg, &msg, sizeof (struct omsghdr));
-	if (error != 0)
-		return (error);
-	error = copyiniov(msg.msg_iov, msg.msg_iovlen, &iov, EMSGSIZE);
-	if (error != 0)
-		return (error);
-	msg.msg_flags = uap->flags | MSG_COMPAT;
-	msg.msg_iov = iov;
-	error = recvit(td, uap->s, &msg, &uap->msg->msg_namelen);
-	if (msg.msg_controllen && error == 0)
-		error = copyout(&msg.msg_controllen,
-		    &uap->msg->msg_accrightslen, sizeof (int));
-	free(iov, M_IOV);
-	return (error);
-}
-#endif
-
 int
 sys_recvmsg(struct thread *td, struct recvmsg_args *uap)
 {
@@ -1165,10 +1015,6 @@ sys_recvmsg(struct thread *td, struct recvmsg_args *uap)
 	if (error != 0)
 		return (error);
 	msg.msg_flags = uap->flags;
-#ifdef COMPAT_OLDSOCK
-	if (SV_PROC_FLAG(td->td_proc, SV_AOUT))
-		msg.msg_flags &= ~MSG_COMPAT;
-#endif
 	uiov = msg.msg_iov;
 	msg.msg_iov = iov;
 	error = recvit(td, uap->s, &msg, NULL);
@@ -1270,20 +1116,28 @@ kern_setsockopt(struct thread *td, int s, int level, int name, const void *val,
 int
 sys_getsockopt(struct thread *td, struct getsockopt_args *uap)
 {
+	return (user_getsockopt(td, uap->s, uap->level, uap->name,
+	    uap->val, uap->avalsize));
+}
+
+int
+user_getsockopt(struct thread *td, int s, int level, int name, void *val,
+    socklen_t *avalsize)
+{
 	socklen_t valsize;
 	int error;
 
-	if (uap->val) {
-		error = copyin(uap->avalsize, &valsize, sizeof (valsize));
+	if (val != NULL) {
+		error = copyin(avalsize, &valsize, sizeof(valsize));
 		if (error != 0)
 			return (error);
 	}
 
-	error = kern_getsockopt(td, uap->s, uap->level, uap->name,
-	    uap->val, UIO_USERSPACE, &valsize);
+	error = kern_getsockopt(td, s, level, name, val, UIO_USERSPACE,
+	    &valsize);
 
 	if (error == 0)
-		error = copyout(&valsize, uap->avalsize, sizeof (valsize));
+		error = copyout(&valsize, avalsize, sizeof(valsize));
 	return (error);
 }
 
@@ -1334,7 +1188,7 @@ kern_getsockopt(struct thread *td, int s, int level, int name, void *val,
 	return (error);
 }
 
-static int
+int
 user_getsockname(struct thread *td, int fdes, struct sockaddr *asa,
     socklen_t *alen, bool compat)
 {
@@ -1350,10 +1204,6 @@ user_getsockname(struct thread *td, int fdes, struct sockaddr *asa,
 	if (error != 0)
 		return (error);
 
-#ifdef COMPAT_OLDSOCK
-	if (compat && SV_PROC_FLAG(td->td_proc, SV_AOUT))
-		((struct osockaddr *)&ss)->sa_family = ss.ss_family;
-#endif
 	len = min(ss.ss_len, len);
 	error = copyout(&ss, asa, len);
 	if (error == 0) {
@@ -1390,15 +1240,7 @@ sys_getsockname(struct thread *td, struct getsockname_args *uap)
 	return (user_getsockname(td, uap->fdes, uap->asa, uap->alen, false));
 }
 
-#ifdef COMPAT_OLDSOCK
 int
-ogetsockname(struct thread *td, struct ogetsockname_args *uap)
-{
-	return (user_getsockname(td, uap->fdes, uap->asa, uap->alen, true));
-}
-#endif /* COMPAT_OLDSOCK */
-
-static int
 user_getpeername(struct thread *td, int fdes, struct sockaddr *asa,
     socklen_t *alen, bool compat)
 {
@@ -1414,10 +1256,6 @@ user_getpeername(struct thread *td, int fdes, struct sockaddr *asa,
 	if (error != 0)
 		return (error);
 
-#ifdef COMPAT_OLDSOCK
-	if (compat && SV_PROC_FLAG(td->td_proc, SV_AOUT))
-		((struct osockaddr *)&ss)->sa_family = ss.ss_family;
-#endif
 	len = min(ss.ss_len, len);
 	error = copyout(&ss, asa, len);
 	if (error == 0) {
@@ -1461,14 +1299,6 @@ sys_getpeername(struct thread *td, struct getpeername_args *uap)
 	return (user_getpeername(td, uap->fdes, uap->asa, uap->alen, false));
 }
 
-#ifdef COMPAT_OLDSOCK
-int
-ogetpeername(struct thread *td, struct ogetpeername_args *uap)
-{
-	return (user_getpeername(td, uap->fdes, uap->asa, uap->alen, true));
-}
-#endif /* COMPAT_OLDSOCK */
-
 static int
 sockargs(struct mbuf **mp, char *buf, socklen_t buflen, int type)
 {
@@ -1477,14 +1307,8 @@ sockargs(struct mbuf **mp, char *buf, socklen_t buflen, int type)
 	int error;
 
 	if (buflen > MLEN) {
-#ifdef COMPAT_OLDSOCK
-		if (type == MT_SONAME && buflen <= 112 &&
-		    SV_CURPROC_FLAG(SV_AOUT))
-			buflen = MLEN;		/* unix domain compat. hack */
-		else
-#endif
-			if (buflen > MCLBYTES)
-				return (EMSGSIZE);
+		if (buflen > MCLBYTES)
+			return (EMSGSIZE);
 	}
 	m = m_get2(buflen, M_WAITOK, type, 0);
 	m->m_len = buflen;
@@ -1495,12 +1319,6 @@ sockargs(struct mbuf **mp, char *buf, socklen_t buflen, int type)
 		*mp = m;
 		if (type == MT_SONAME) {
 			sa = mtod(m, struct sockaddr *);
-
-#if defined(COMPAT_OLDSOCK) && BYTE_ORDER != BIG_ENDIAN
-			if (sa->sa_family == 0 && sa->sa_len < AF_MAX &&
-			    SV_CURPROC_FLAG(SV_AOUT))
-				sa->sa_family = sa->sa_len;
-#endif
 			sa->sa_len = buflen;
 		}
 	}
@@ -1522,11 +1340,6 @@ getsockaddr(struct sockaddr **namp, const struct sockaddr *uaddr, size_t len)
 	if (error != 0) {
 		free(sa, M_SONAME);
 	} else {
-#if defined(COMPAT_OLDSOCK) && BYTE_ORDER != BIG_ENDIAN
-		if (sa->sa_family == 0 && sa->sa_len < AF_MAX &&
-		    SV_CURPROC_FLAG(SV_AOUT))
-			sa->sa_family = sa->sa_len;
-#endif
 		sa->sa_len = len;
 		*namp = sa;
 	}

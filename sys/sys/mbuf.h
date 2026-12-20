@@ -157,13 +157,6 @@ struct pkthdr {
 			uint16_t rcvgen;	/* ... and generation count */
 		};
 	};
-	union {
-		struct ifnet	*leaf_rcvif;	/* leaf rcv interface */
-		struct {
-			uint16_t leaf_rcvidx;	/* leaf rcv interface index ... */
-			uint16_t leaf_rcvgen;	/* ... and generation count */
-		};
-	};
 	SLIST_HEAD(packet_tags, m_tag) tags; /* list of packet tags */
 	int32_t		 len;		/* total packet length */
 
@@ -172,10 +165,33 @@ struct pkthdr {
 	uint32_t	 csum_flags;	/* checksum and offload features */
 	uint16_t	 fibnum;	/* this packet should use this fib */
 	uint8_t		 numa_domain;	/* NUMA domain of recvd pkt */
-	uint8_t		 rsstype;	/* hash type */
+	enum m_hashtype {		/* Microsoft RSS standard hash types */
+		M_HASHTYPE_NONE		= 0,
+		M_HASHTYPE_OPAQUE	= 1, /* not a hash, ordering */
+		M_HASHTYPE_RSS_IPV4	= 2, /* IPv4 2-tuple */
+		M_HASHTYPE_RSS_TCP_IPV4	= 3, /* TCPv4 4-tuple */
+		M_HASHTYPE_RSS_IPV6	= 4, /* IPv6 2-tuple */
+		M_HASHTYPE_RSS_TCP_IPV6	= 5, /* TCPv6 4-tuple */
+		M_HASHTYPE_RSS_IPV6_EX	= 6, /* IPv6 2-tuple + ext hdrs */
+		M_HASHTYPE_RSS_TCP_IPV6_EX = 7, /* TCPv6 4-tuple + ext hdrs */
+		M_HASHTYPE_RSS_UDP_IPV4	= 8, /* IPv4 UDP 4-tuple*/
+		M_HASHTYPE_RSS_UDP_IPV6	= 9, /* IPv6 UDP 4-tuple*/
+		M_HASHTYPE_RSS_UDP_IPV6_EX = 10, /* UDPv6 4-tuple + ext hdrs */
+		M_HASHTYPE_OPAQUE_HASH	= 11,
+	}	rsstype:4;
+	enum m_hashflags {
+		M_HASHFLAG_INNER	= (1<<0),
+	}	rssflags:4;
 #if !defined(__LP64__)
 	uint32_t	 pad;		/* pad for 64bit alignment */
 #endif
+	union {
+		struct ifnet	*leaf_rcvif;	/* leaf rcv interface */
+		struct {
+			uint16_t leaf_rcvidx;	/* leaf rcv interface index ... */
+			uint16_t leaf_rcvgen;	/* ... and generation count */
+		};
+	};
 	union {
 		uint64_t	rcv_tstmp;	/* timestamp in ns */
 		struct {
@@ -344,7 +360,7 @@ struct mbuf {
 		SLIST_ENTRY(mbuf)	m_slistpkt;
 		STAILQ_ENTRY(mbuf)	m_stailqpkt;
 	};
-	caddr_t		 m_data;	/* location of data */
+	char		*m_data;	/* location of data */
 	int32_t		 m_len;		/* amount of data in this mbuf */
 	uint32_t	 m_type:8,	/* type of data in this mbuf */
 			 m_flags:24;	/* flags; see below */
@@ -524,6 +540,7 @@ m_epg_pagelen(const struct mbuf *m, int pidx, int pgoff)
     "\27M_PROTO10\28M_PROTO11"
 #define	M_FLAG_PRINTF (M_FLAG_BITS M_FLAG_PROTOBITS)
 
+#ifdef _KERNEL
 /*
  * Network interface cards are able to hash protocol fields (such as IPv4
  * addresses and TCP port numbers) classify packets into flows.  These flows
@@ -551,41 +568,33 @@ m_epg_pagelen(const struct mbuf *m, int pidx, int pgoff)
  * Quoted from:
  * https://docs.microsoft.com/en-us/windows-hardware/drivers/network/rss-hashing-types#ndishashipv6ex
  */
-#define	M_HASHTYPE_HASHPROP		0x80	/* has hash properties */
-#define	M_HASHTYPE_INNER		0x40	/* calculated from inner headers */
-#define	M_HASHTYPE_HASH(t)		(M_HASHTYPE_HASHPROP | (t))
-/* Microsoft RSS standard hash types */
-#define	M_HASHTYPE_NONE			0
-#define	M_HASHTYPE_RSS_IPV4		M_HASHTYPE_HASH(1) /* IPv4 2-tuple */
-#define	M_HASHTYPE_RSS_TCP_IPV4		M_HASHTYPE_HASH(2) /* TCPv4 4-tuple */
-#define	M_HASHTYPE_RSS_IPV6		M_HASHTYPE_HASH(3) /* IPv6 2-tuple */
-#define	M_HASHTYPE_RSS_TCP_IPV6		M_HASHTYPE_HASH(4) /* TCPv6 4-tuple */
-#define	M_HASHTYPE_RSS_IPV6_EX		M_HASHTYPE_HASH(5) /* IPv6 2-tuple +
-							    * ext hdrs */
-#define	M_HASHTYPE_RSS_TCP_IPV6_EX	M_HASHTYPE_HASH(6) /* TCPv6 4-tuple +
-							    * ext hdrs */
-#define	M_HASHTYPE_RSS_UDP_IPV4		M_HASHTYPE_HASH(7) /* IPv4 UDP 4-tuple*/
-#define	M_HASHTYPE_RSS_UDP_IPV6		M_HASHTYPE_HASH(9) /* IPv6 UDP 4-tuple*/
-#define	M_HASHTYPE_RSS_UDP_IPV6_EX	M_HASHTYPE_HASH(10)/* IPv6 UDP 4-tuple +
-							    * ext hdrs */
-
-#define	M_HASHTYPE_OPAQUE		0x3f	/* ordering, not affinity */
-#define	M_HASHTYPE_OPAQUE_HASH		M_HASHTYPE_HASH(M_HASHTYPE_OPAQUE)
-						/* ordering+hash, not affinity*/
-
-#define	M_HASHTYPE_CLEAR(m)	((m)->m_pkthdr.rsstype = 0)
-#define	M_HASHTYPE_GET(m)	((m)->m_pkthdr.rsstype & ~M_HASHTYPE_INNER)
-#define	M_HASHTYPE_SET(m, v)	((m)->m_pkthdr.rsstype = (v))
+#define	M_HASHTYPE_GET(m)	((m)->m_pkthdr.rsstype)
+#define	M_HASHTYPE_SET(m, v)	do {					\
+	(m)->m_pkthdr.rsstype = (v);					\
+	(m)->m_pkthdr.rssflags = 0;					\
+} while (0)
+#define	M_HASHTYPE_CLEAR(m)	M_HASHTYPE_SET(m, M_HASHTYPE_NONE)
 #define	M_HASHTYPE_TEST(m, v)	(M_HASHTYPE_GET(m) == (v))
-#define	M_HASHTYPE_ISHASH(m)	\
-    (((m)->m_pkthdr.rsstype & M_HASHTYPE_HASHPROP) != 0)
-#define	M_HASHTYPE_ISHASH_TCP(m)				\
-    (((m)->m_pkthdr.rsstype & (M_HASHTYPE_RSS_TCP_IPV4 |		\
-				M_HASHTYPE_RSS_TCP_IPV6 |		\
-				M_HASHTYPE_RSS_TCP_IPV6_EX)) != 0)
+#define	M_HASHTYPE_ISHASH(m)	(M_HASHTYPE_GET(m) > M_HASHTYPE_OPAQUE)
+
+static inline bool
+m_hashtype_ishash_tcp(const struct mbuf *m)
+{
+	switch (M_HASHTYPE_GET(m)) {
+	case M_HASHTYPE_RSS_TCP_IPV4:
+	case M_HASHTYPE_RSS_TCP_IPV6:
+	case M_HASHTYPE_RSS_TCP_IPV6_EX:
+		return (true);
+	default:
+		return (false);
+	}
+}
+
+#define	M_HASHTYPE_ISHASH_TCP(m)	m_hashtype_ishash_tcp(m)
 #define	M_HASHTYPE_SETINNER(m)	do {			\
-	(m)->m_pkthdr.rsstype |= M_HASHTYPE_INNER;	\
+	(m)->m_pkthdr.rssflags |= M_HASHFLAG_INNER;	\
     } while (0)
+#endif /* _KERNEL */
 
 /*
  * External mbuf storage buffer types.
@@ -823,14 +832,14 @@ void		 m_adj(struct mbuf *, int);
 void		 m_adj_decap(struct mbuf *, int);
 int		 m_apply(struct mbuf *, int, int,
 		    int (*)(void *, void *, u_int), void *);
-int		 m_append(struct mbuf *, int, c_caddr_t);
+int		 m_append(struct mbuf *, int, const void *);
 void		 m_cat(struct mbuf *, struct mbuf *);
 void		 m_catpkt(struct mbuf *, struct mbuf *);
 int		 m_clget(struct mbuf *m, int how);
 void 		*m_cljget(struct mbuf *m, int how, int size);
 struct mbuf	*m_collapse(struct mbuf *, int, int);
-void		 m_copyback(struct mbuf *, int, int, c_caddr_t);
-void		 m_copydata(const struct mbuf *, int, int, caddr_t);
+void		 m_copyback(struct mbuf *, int, int, const void *);
+void		 m_copydata(const struct mbuf *, int, int, void *);
 struct mbuf	*m_copym(struct mbuf *, int, int, int);
 struct mbuf	*m_copypacket(struct mbuf *, int);
 void		 m_copy_pkthdr(struct mbuf *, struct mbuf *);
@@ -839,7 +848,7 @@ struct mbuf	*m_defrag(struct mbuf *, int);
 void		 m_demote_pkthdr(struct mbuf *);
 void		 m_demote(struct mbuf *, int, int);
 struct mbuf	*m_devget(char *, int, int, struct ifnet *,
-		    void (*)(char *, caddr_t, u_int));
+		    void (*)(char *, char *, u_int));
 void		 m_dispose_extcontrolm(struct mbuf *m);
 struct mbuf	*m_dup(const struct mbuf *, int);
 int		 m_dup_pkthdr(struct mbuf *, const struct mbuf *, int);
@@ -862,7 +871,7 @@ int		 m_pkthdr_init(struct mbuf *, int);
 struct mbuf	*m_prepend(struct mbuf *, int, int);
 void		 m_print(const struct mbuf *, int);
 struct mbuf	*m_pulldown(struct mbuf *, int, int, int *);
-struct mbuf	*m_pullup(struct mbuf *, int);
+struct mbuf	*__m_pullup(struct mbuf *, int);
 int		 m_sanity(struct mbuf *, int);
 struct mbuf	*m_split(struct mbuf *, int, int);
 struct mbuf	*m_uiotombuf(struct uio *, int, int, int, int);
@@ -876,6 +885,15 @@ void		 m_snd_tag_init(struct m_snd_tag *, struct ifnet *,
 void		 m_snd_tag_destroy(struct m_snd_tag *);
 void		 m_rcvif_serialize(struct mbuf *);
 struct ifnet	*m_rcvif_restore(struct mbuf *);
+
+static __inline struct mbuf *
+m_pullup(struct mbuf *m, int len)
+{
+	if (__predict_false(m->m_len < len))
+		return (__m_pullup(m, len));
+	else
+		return (m);
+}
 
 static __inline int
 m_gettype(int size)
@@ -1523,8 +1541,6 @@ m_free(struct mbuf *m)
 	struct mbuf *n = m->m_next;
 
 	MBUF_PROBE1(m__free, m);
-	if ((m->m_flags & (M_PKTHDR|M_NOFREE)) == (M_PKTHDR|M_NOFREE))
-		m_tag_delete_chain(m, NULL);
 	if (m->m_flags & M_PKTHDR && m->m_pkthdr.csum_flags & CSUM_SND_TAG)
 		m_snd_tag_rele(m->m_pkthdr.snd_tag);
 	if (m->m_flags & M_EXTPG)

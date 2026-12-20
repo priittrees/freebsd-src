@@ -1050,7 +1050,10 @@ freebsd32_ptrace_useraction(struct thread *td, int req, bool pd_mode, pid_t pid,
 	void *addr;
 	int data, error, i;
 
-	error = 0;
+	error = ptrace_check_allowed(td, req, pd_mode, pid);
+	if (error != 0)
+		return (error);
+
 	addr = &r;
 	data = udata;
 
@@ -1288,20 +1291,22 @@ freebsd32_pdptrace(struct thread *td, struct freebsd32_pdptrace_args *uap)
 }
 
 int
-freebsd32_copyinuio(const struct iovec32 *iovp, u_int iovcnt, struct uio **uiop)
+freebsd32_copyinuio(const void *iovp, u_int iovcnt, struct uio **uiop)
 {
 	struct iovec32 iov32;
+	const struct iovec32 *iovp32;
 	struct iovec *iov;
 	struct uio *uio;
 	int error, i;
 
+	iovp32 = iovp;
 	*uiop = NULL;
 	if (iovcnt > UIO_MAXIOV)
 		return (EINVAL);
 	uio = allocuio(iovcnt);
 	iov = uio->uio_iov;
 	for (i = 0; i < iovcnt; i++) {
-		error = copyin(&iovp[i], &iov32, sizeof(struct iovec32));
+		error = copyin(&iovp32[i], &iov32, sizeof(struct iovec32));
 		if (error) {
 			freeuio(uio);
 			return (error);
@@ -1510,9 +1515,9 @@ freebsd32_cmsg_convert(const struct cmsghdr *cm, void *data, socklen_t datalen)
 static int
 freebsd32_copy_msg_out(struct msghdr *msg, struct mbuf *control)
 {
-	struct cmsghdr *cm;
+	struct cmsghdr *cm, cm_out;
 	void *data;
-	socklen_t clen, datalen, datalen_out, oldclen;
+	socklen_t clen, datalen, datalen_out;
 	int error;
 	caddr_t ctlbuf;
 	int len, copylen;
@@ -1538,9 +1543,10 @@ freebsd32_copy_msg_out(struct msghdr *msg, struct mbuf *control)
 			datalen_out = freebsd32_cmsg_convert(cm, data, datalen);
 
 			/*
-			 * Copy out the message header.  Preserve the native
-			 * message size in case we need to inspect the message
-			 * contents later.
+			 * Copy out the message header.  Adjust it first to
+			 * satisfy the 32-bit ABI's alignment requirements.
+			 * Note that the underlying storage may still be
+			 * resident in the socket buffer.
 			 */
 			copylen = sizeof(struct cmsghdr);
 			if (len < copylen) {
@@ -1548,11 +1554,11 @@ freebsd32_copy_msg_out(struct msghdr *msg, struct mbuf *control)
 				m_dispose_extcontrolm(m);
 				goto exit;
 			}
-			oldclen = cm->cmsg_len;
-			cm->cmsg_len = FREEBSD32_ALIGN(sizeof(struct cmsghdr)) +
+			memcpy(&cm_out, cm, copylen);
+			cm_out.cmsg_len =
+			    FREEBSD32_ALIGN(sizeof(struct cmsghdr)) +
 			    datalen_out;
-			error = copyout(cm, ctlbuf, copylen);
-			cm->cmsg_len = oldclen;
+			error = copyout(&cm_out, ctlbuf, copylen);
 			if (error != 0)
 				goto exit;
 
@@ -1639,14 +1645,6 @@ freebsd32_recvmsg(struct thread *td, struct freebsd32_recvmsg_args *uap)
 
 	return (error);
 }
-
-#ifdef COMPAT_43
-int
-ofreebsd32_recvmsg(struct thread *td, struct ofreebsd32_recvmsg_args *uap)
-{
-	return (ENOSYS);
-}
-#endif
 
 /*
  * Copy-in the array of control messages constructed using alignment
@@ -1800,15 +1798,6 @@ out:
 		free(to, M_SONAME);
 	return (error);
 }
-
-#ifdef COMPAT_43
-int
-ofreebsd32_sendmsg(struct thread *td, struct ofreebsd32_sendmsg_args *uap)
-{
-	return (ENOSYS);
-}
-#endif
-
 
 int
 freebsd32_settimeofday(struct thread *td,
@@ -2246,7 +2235,7 @@ freebsd4_freebsd32_sendfile(struct thread *td,
 	return (kern_sendfile(td, uap->fd, uap->s,
 	    PAIR32TO64(off_t, uap->offset), uap->nbytes,
 	    (struct sf_hdtr *)uap->hdtr, uap->sbytes, uap->flags,
-	    true, freebsd32_copyin_hdtr, (copyinuio_t *)freebsd32_copyinuio));
+	    true, freebsd32_copyin_hdtr, freebsd32_copyinuio));
 }
 #endif
 
@@ -2256,7 +2245,7 @@ freebsd32_sendfile(struct thread *td, struct freebsd32_sendfile_args *uap)
 	return (kern_sendfile(td, uap->fd, uap->s,
 	    PAIR32TO64(off_t, uap->offset), uap->nbytes,
 	    (struct sf_hdtr *)uap->hdtr, uap->sbytes, uap->flags,
-	    false, freebsd32_copyin_hdtr, (copyinuio_t *)freebsd32_copyinuio));
+	    false, freebsd32_copyin_hdtr, freebsd32_copyinuio));
 }
 
 static void
@@ -3451,9 +3440,11 @@ copyin32_set(const void *u, void *k, size_t size)
 		return (rv);
 
 	p = (int *)kb->__bits;
-	/* Loop through swapping words.
-	 * `size' is in bytes, we need bits. */
-	for (int i = 0; i < __bitset_words(size * 8); i++) {
+	/*
+	 * Swap the halves of every 64-bit word the copy reached, even partly:
+	 * a 32-bit word at the end still belongs in the second half.
+	 */
+	for (int i = 0; i < howmany(size, sizeof(long)); i++) {
 		int tmp = p[0];
 		p[0] = p[1];
 		p[1] = tmp;
@@ -3472,18 +3463,21 @@ copyout32_set(const void *k, void *u, size_t size)
 	const struct bitset *kb = k;
 	struct bitset *ub = u;
 	const int *kp = (const int *)kb->__bits;
-	int *up = (int *)ub->__bits;
-	int rv;
+	char *up = (char *)ub->__bits;
+	size_t len;
+	int error;
 
-	for (int i = 0; i < __bitset_words(CPU_SETSIZE); i++) {
-		/* `size' is in bytes, we need bits. */
-		for (int i = 0; i < __bitset_words(size * 8); i++) {
-			rv = suword32(up, kp[1]);
-			if (rv == 0)
-				rv = suword32(up + 1, kp[0]);
-			if (rv != 0)
-				return (EFAULT);
-		}
+	/*
+	 * The 32-bit set is an array of 32-bit words, and each 64-bit word
+	 * here holds two of them, the first one in its second half.  Copy
+	 * them one at a time and stop at the size, which doesn't have to be
+	 * a multiple of 8.
+	 */
+	for (size_t i = 0; i * sizeof(int) < size; i++) {
+		len = MIN(size - i * sizeof(int), sizeof(int));
+		error = copyout(kp + (i ^ 1), up + i * sizeof(int), len);
+		if (error != 0)
+			return (error);
 	}
 	return (0);
 #else
@@ -3852,6 +3846,7 @@ int
 convert_sigevent32(struct sigevent32 *sig32, struct sigevent *sig)
 {
 
+	memset(sig, 0, sizeof(*sig));
 	CP(*sig32, *sig, sigev_notify);
 	switch (sig->sigev_notify) {
 	case SIGEV_NONE:
@@ -3861,7 +3856,12 @@ convert_sigevent32(struct sigevent32 *sig32, struct sigevent *sig)
 		/* FALLTHROUGH */
 	case SIGEV_SIGNAL:
 		CP(*sig32, *sig, sigev_signo);
-		PTRIN_CP(*sig32, *sig, sigev_value.sival_ptr);
+		/*
+		 * si_value reaches a 32-bit process through sival_int, which
+		 * is the high word of the union on big endian; copy the value
+		 * there, as siginfo_to_siginfo32() and freebsd32_sigqueue() do.
+		 */
+		CP(*sig32, *sig, sigev_value.sival_int);
 		break;
 	case SIGEV_KEVENT:
 		CP(*sig32, *sig, sigev_notify_kqueue);
@@ -3892,6 +3892,7 @@ freebsd32_procctl(struct thread *td, struct freebsd32_procctl_args *uap)
 		return (cpu_procctl(td, uap->idtype, PAIR32TO64(id_t, uap->id),
 		    uap->com, PTRIN(uap->data)));
 
+	bzero(&x, sizeof(x));
 	switch (uap->com) {
 	case PROC_ASLR_CTL:
 	case PROC_PROTMAX_CTL:
@@ -4127,6 +4128,42 @@ extern struct mtx ffclock_mtx;
 extern struct ffclock_estimate ffclock_estimate;
 extern int8_t ffclock_updated;
 
+static void
+ffclock_estimate_from_32(struct ffclock_estimate *dst,
+    const struct ffclock_estimate32 *src)
+{
+	memset(dst, 0, sizeof(*dst));
+	CP(src->update_time, dst->update_time, sec);
+	memcpy(&dst->update_time.frac, &src->update_time.frac,
+	    sizeof(uint64_t));
+	FU64_CP(*src, *dst, update_ffcount);
+	FU64_CP(*src, *dst, leapsec_next);
+	FU64_CP(*src, *dst, period);
+	CP(*src, *dst, errb_abs);
+	CP(*src, *dst, errb_rate);
+	CP(*src, *dst, status);
+	CP(*src, *dst, leapsec_total);
+	CP(*src, *dst, leapsec);
+}
+
+static void
+ffclock_estimate_to_32(struct ffclock_estimate32 *dst,
+    const struct ffclock_estimate *src)
+{
+	memset(dst, 0, sizeof(*dst));
+	CP(src->update_time, dst->update_time, sec);
+	memcpy(&dst->update_time.frac, &src->update_time.frac,
+	    sizeof(uint64_t));
+	FU64_CP(*src, *dst, update_ffcount);
+	FU64_CP(*src, *dst, leapsec_next);
+	FU64_CP(*src, *dst, period);
+	CP(*src, *dst, errb_abs);
+	CP(*src, *dst, errb_rate);
+	CP(*src, *dst, status);
+	CP(*src, *dst, leapsec_total);
+	CP(*src, *dst, leapsec);
+}
+
 int
 freebsd32_ffclock_setestimate(struct thread *td,
     struct freebsd32_ffclock_setestimate_args *uap)
@@ -4143,16 +4180,7 @@ freebsd32_ffclock_setestimate(struct thread *td,
 	    sizeof(struct ffclock_estimate32))) != 0)
 		return (error);
 
-	CP(cest.update_time, cest32.update_time, sec);
-	memcpy(&cest.update_time.frac, &cest32.update_time.frac, sizeof(uint64_t));
-	FU64_CP(cest, cest32, update_ffcount);
-	FU64_CP(cest, cest32, leapsec_next);
-	FU64_CP(cest, cest32, period);
-	CP(cest, cest32, errb_abs);
-	CP(cest, cest32, errb_rate);
-	CP(cest, cest32, status);
-	CP(cest, cest32, leapsec_total);
-	CP(cest, cest32, leapsec);
+	ffclock_estimate_from_32(&cest, &cest32);
 
 	mtx_lock(&ffclock_mtx);
 	memcpy(&ffclock_estimate, &cest, sizeof(struct ffclock_estimate));
@@ -4173,16 +4201,7 @@ freebsd32_ffclock_getestimate(struct thread *td,
 	memcpy(&cest, &ffclock_estimate, sizeof(struct ffclock_estimate));
 	mtx_unlock(&ffclock_mtx);
 
-	CP(cest32.update_time, cest.update_time, sec);
-	memcpy(&cest32.update_time.frac, &cest.update_time.frac, sizeof(uint64_t));
-	FU64_CP(cest32, cest, update_ffcount);
-	FU64_CP(cest32, cest, leapsec_next);
-	FU64_CP(cest32, cest, period);
-	CP(cest32, cest, errb_abs);
-	CP(cest32, cest, errb_rate);
-	CP(cest32, cest, status);
-	CP(cest32, cest, leapsec_total);
-	CP(cest32, cest, leapsec);
+	ffclock_estimate_to_32(&cest32, &cest);
 
 	error = copyout(&cest32, uap->cest, sizeof(struct ffclock_estimate32));
 	return (error);

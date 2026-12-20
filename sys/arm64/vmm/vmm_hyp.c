@@ -32,13 +32,18 @@
 #include <sys/types.h>
 #include <sys/proc.h>
 
+#include <dev/vmm/vmm_vm.h>
 
 #include "arm64.h"
 #include "hyp.h"
+#include "io/vgic_internal.h"
+
+#include <arm64/arm64/gicv5reg.h>
 
 struct hypctx;
 
 uint64_t VMM_HYP_FUNC(do_call_guest)(struct hypctx *);
+uint64_t VMM_HYP_FUNC(handle_sync_exit)(struct hypctx *);
 
 static void
 vmm_hyp_reg_store_pmu_debug(struct hypctx *hypctx, bool guest)
@@ -113,8 +118,6 @@ vmm_hyp_reg_store_pmu_debug(struct hypctx *hypctx, bool guest)
 	    READ_SPECIALREG(pmuserenr_el0));
 	hypctx_write_sys_reg(hypctx, PMSELR_EL0,
 	    READ_SPECIALREG(pmselr_el0));
-	hypctx_write_sys_reg(hypctx, PMXEVCNTR_EL0,
-	    READ_SPECIALREG(pmxevcntr_el0));
 	hypctx_write_sys_reg(hypctx, PMCNTENSET_EL0,
 	    READ_SPECIALREG(pmcntenset_el0));
 	hypctx_write_sys_reg(hypctx, PMINTENSET_EL1,
@@ -172,22 +175,14 @@ vmm_hyp_reg_store_pmu_debug(struct hypctx *hypctx, bool guest)
 }
 
 static void
-vmm_hyp_reg_store_vgic(struct hypctx *hypctx, bool guest)
+vmm_hyp_reg_store_vgic_v3(struct hypctx *hypctx, struct hyp *hyp)
 {
-	hypctx_write_sys_reg(hypctx, HOST_ICH_HCR_EL2,
-	    READ_SPECIALREG(ich_hcr_el2));
-	hypctx_write_sys_reg(hypctx, HOST_ICH_VMCR_EL2,
-	    READ_SPECIALREG(ich_vmcr_el2));
-
-	 if (!guest)
-		 return;
-
 	/* Store the GICv3 registers */
-	 hypctx_write_sys_reg(hypctx, HOST_ICH_EISR_EL2,
+	hypctx_write_sys_reg(hypctx, HOST_ICH_EISR_EL2,
 	    READ_SPECIALREG(ich_eisr_el2));
-	 hypctx_write_sys_reg(hypctx, HOST_ICH_ELRSR_EL2,
+	hypctx_write_sys_reg(hypctx, HOST_ICH_ELRSR_EL2,
 	    READ_SPECIALREG(ich_elrsr_el2));
-	 hypctx_write_sys_reg(hypctx, HOST_ICH_MISR_EL2,
+	hypctx_write_sys_reg(hypctx, HOST_ICH_MISR_EL2,
 	    READ_SPECIALREG(ich_misr_el2));
 
 	switch (hypctx->vgic_v3.ich_lr_num - 1) {
@@ -210,7 +205,7 @@ case x:								\
 	STORE_LR(3);
 	STORE_LR(2);
 	STORE_LR(1);
-	default:
+default:
 	STORE_LR(0);
 #undef STORE_LR
 	}
@@ -225,10 +220,96 @@ case x:								\
 	STORE_APR(3);
 	STORE_APR(2);
 	STORE_APR(1);
-	default:
+default:
 	STORE_APR(0);
 #undef STORE_APR
 	}
+}
+
+static void
+vmm_hyp_reg_store_vgic_v5(struct hypctx *hypctx, struct hyp *hyp)
+{
+	/* Store the GICv5 registers */
+	hypctx_write_sys_reg(hypctx, HOST_ICH_PPI_ACTIVER0_EL2,
+	    READ_SPECIALREG(ICH_PPI_ACTIVER0_EL2));
+	hypctx_write_sys_reg(hypctx, HOST_ICH_PPI_ACTIVER1_EL2,
+	    READ_SPECIALREG(ICH_PPI_ACTIVER1_EL2));
+	hypctx_write_sys_reg(hypctx, HOST_ICH_PPI_ENABLER0_EL2,
+	    READ_SPECIALREG(ICH_PPI_ENABLER0_EL2));
+	hypctx_write_sys_reg(hypctx, HOST_ICH_PPI_ENABLER1_EL2,
+	    READ_SPECIALREG(ICH_PPI_ENABLER1_EL2));
+	hypctx_write_sys_reg(hypctx, HOST_ICH_PPI_PENDR0_EL2,
+	    READ_SPECIALREG(ICH_PPI_PENDR0_EL2));
+	hypctx_write_sys_reg(hypctx, HOST_ICH_PPI_PENDR1_EL2,
+	    READ_SPECIALREG(ICH_PPI_PENDR1_EL2));
+	hypctx_write_sys_reg(hypctx, HOST_ICH_PPI_PRIORITYR0_EL2,
+	    READ_SPECIALREG(ICH_PPI_PRIORITYR0_EL2));
+	hypctx_write_sys_reg(hypctx, HOST_ICH_PPI_PRIORITYR1_EL2,
+	    READ_SPECIALREG(ICH_PPI_PRIORITYR1_EL2));
+	hypctx_write_sys_reg(hypctx, HOST_ICH_PPI_PRIORITYR2_EL2,
+	    READ_SPECIALREG(ICH_PPI_PRIORITYR2_EL2));
+	hypctx_write_sys_reg(hypctx, HOST_ICH_PPI_PRIORITYR3_EL2,
+	    READ_SPECIALREG(ICH_PPI_PRIORITYR3_EL2));
+	hypctx_write_sys_reg(hypctx, HOST_ICH_PPI_PRIORITYR4_EL2,
+	    READ_SPECIALREG(ICH_PPI_PRIORITYR4_EL2));
+	hypctx_write_sys_reg(hypctx, HOST_ICH_PPI_PRIORITYR5_EL2,
+	    READ_SPECIALREG(ICH_PPI_PRIORITYR5_EL2));
+	hypctx_write_sys_reg(hypctx, HOST_ICH_PPI_PRIORITYR6_EL2,
+	    READ_SPECIALREG(ICH_PPI_PRIORITYR6_EL2));
+	hypctx_write_sys_reg(hypctx, HOST_ICH_PPI_PRIORITYR7_EL2,
+	    READ_SPECIALREG(ICH_PPI_PRIORITYR7_EL2));
+	hypctx_write_sys_reg(hypctx, HOST_ICH_PPI_PRIORITYR8_EL2,
+	    READ_SPECIALREG(ICH_PPI_PRIORITYR8_EL2));
+	hypctx_write_sys_reg(hypctx, HOST_ICH_PPI_PRIORITYR9_EL2,
+	    READ_SPECIALREG(ICH_PPI_PRIORITYR9_EL2));
+	hypctx_write_sys_reg(hypctx, HOST_ICH_PPI_PRIORITYR10_EL2,
+	    READ_SPECIALREG(ICH_PPI_PRIORITYR10_EL2));
+	hypctx_write_sys_reg(hypctx, HOST_ICH_PPI_PRIORITYR11_EL2,
+	    READ_SPECIALREG(ICH_PPI_PRIORITYR11_EL2));
+	hypctx_write_sys_reg(hypctx, HOST_ICH_PPI_PRIORITYR12_EL2,
+	    READ_SPECIALREG(ICH_PPI_PRIORITYR12_EL2));
+	hypctx_write_sys_reg(hypctx, HOST_ICH_PPI_PRIORITYR13_EL2,
+	    READ_SPECIALREG(ICH_PPI_PRIORITYR13_EL2));
+	hypctx_write_sys_reg(hypctx, HOST_ICH_PPI_PRIORITYR14_EL2,
+	    READ_SPECIALREG(ICH_PPI_PRIORITYR14_EL2));
+	hypctx_write_sys_reg(hypctx, HOST_ICH_PPI_PRIORITYR15_EL2,
+	    READ_SPECIALREG(ICH_PPI_PRIORITYR15_EL2));
+
+	hypctx_write_sys_reg(hypctx, HOST_ICH_APR_EL2,
+	    READ_SPECIALREG(ICH_APR_EL2));
+
+	hypctx_write_sys_reg(hypctx, HOST_ICH_VMCR_EL2,
+	    READ_SPECIALREG(ich_vmcr_el2));
+}
+
+static void
+vmm_hyp_reg_store_vgic(struct hypctx *hypctx, struct hyp *hyp, bool guest)
+{
+	if (guest && (hyp->feats & HYP_FEAT_GICV5)) {
+		hypctx_write_sys_reg(hypctx, HOST_ICH_HPPIR_EL2,
+		    READ_SPECIALREG(ICH_HPPIR_EL2));
+		WRITE_SPECIALREG(ICH_CONTEXTR_EL2, 0); /* No VPE resident */
+	}
+
+	if (hyp->feats & HYP_FEAT_GICV3_OR_LEGACY) {
+		hypctx_write_sys_reg(hypctx, HOST_ICH_HCR_EL2,
+		    READ_SPECIALREG(ich_hcr_el2));
+	}
+
+	hypctx_write_sys_reg(hypctx, HOST_ICH_VMCR_EL2,
+	    READ_SPECIALREG(ich_vmcr_el2));
+
+	if (!guest)
+		return;
+
+	if (hyp->feats & HYP_FEAT_GICV3_OR_LEGACY)
+		vmm_hyp_reg_store_vgic_v3(hypctx, hyp);
+
+	if ((hyp->feats & HYP_FEAT_GICV5) && (hyp->vgic_ver == 5))
+		vmm_hyp_reg_store_vgic_v5(hypctx, hyp);
+
+	if (hyp->feats & HYP_FEAT_GICV5)
+		WRITE_SPECIALREG(ICH_VCTLR_EL2, 0);
 }
 
 static void
@@ -273,9 +354,9 @@ static void
 vmm_hyp_reg_store_special(struct hypctx *hypctx, struct hyp *hyp, bool guest)
 {
 	/* Store the special to from the trapframe */
-	hypctx_write_sys_reg(hypctx, HOST_SP_EL1, READ_SPECIALREG(sp_el1));
-	hypctx_write_sys_reg(hypctx, HOST_ELR_EL2, READ_SPECIALREG(elr_el2));
-	hypctx_write_sys_reg(hypctx, HOST_SPSR_EL2, READ_SPECIALREG(spsr_el2));
+	hypctx_write_sys_reg(hypctx, SP_EL2, READ_SPECIALREG(sp_el1));
+	hypctx_write_sys_reg(hypctx, PC, READ_SPECIALREG(elr_el2));
+	hypctx_write_sys_reg(hypctx, CPSR, READ_SPECIALREG(spsr_el2));
 
 	if (guest) {
 		hypctx_write_sys_reg(hypctx, HOST_ESR_EL2,
@@ -290,7 +371,6 @@ vmm_hyp_reg_store_special(struct hypctx *hypctx, struct hyp *hyp, bool guest)
 	hypctx_write_sys_reg(hypctx, SP_EL0, READ_SPECIALREG(sp_el0));
 	hypctx_write_sys_reg(hypctx, TPIDR_EL0, READ_SPECIALREG(tpidr_el0));
 	hypctx_write_sys_reg(hypctx, TPIDRRO_EL0, READ_SPECIALREG(tpidrro_el0));
-	hypctx_write_sys_reg(hypctx, TPIDR_EL1, READ_SPECIALREG(tpidr_el1));
 
 	hypctx_write_sys_reg(hypctx, ACTLR_EL1, READ_SPECIALREG(actlr_el1));
 	hypctx_write_sys_reg(hypctx, CSSELR_EL1, READ_SPECIALREG(csselr_el1));
@@ -393,7 +473,6 @@ vmm_hyp_reg_restore_special(struct hypctx *hypctx, struct hyp *hyp, bool guest)
 	WRITE_SPECIALREG(sp_el0, hypctx_read_sys_reg(hypctx, SP_EL0));
 	WRITE_SPECIALREG(tpidr_el0, hypctx_read_sys_reg(hypctx, TPIDR_EL0));
 	WRITE_SPECIALREG(tpidrro_el0, hypctx_read_sys_reg(hypctx, TPIDRRO_EL0));
-	WRITE_SPECIALREG(tpidr_el1, hypctx_read_sys_reg(hypctx, TPIDR_EL1));
 
 	WRITE_SPECIALREG(actlr_el1, hypctx_read_sys_reg(hypctx, ACTLR_EL1));
 	WRITE_SPECIALREG(csselr_el1, hypctx_read_sys_reg(hypctx, CSSELR_EL1));
@@ -446,9 +525,9 @@ vmm_hyp_reg_restore_special(struct hypctx *hypctx, struct hyp *hyp, bool guest)
 	    hypctx_read_sys_reg(hypctx, HOST_VMPIDR_EL2));
 
 	/* Load the special regs from the trapframe */
-	WRITE_SPECIALREG(sp_el1, hypctx_read_sys_reg(hypctx, HOST_SP_EL1));
-	WRITE_SPECIALREG(elr_el2, hypctx_read_sys_reg(hypctx, HOST_ELR_EL2));
-	WRITE_SPECIALREG(spsr_el2, hypctx_read_sys_reg(hypctx, HOST_SPSR_EL2));
+	WRITE_SPECIALREG(sp_el1, hypctx_read_sys_reg(hypctx, SP_EL2));
+	WRITE_SPECIALREG(elr_el2, hypctx_read_sys_reg(hypctx, PC));
+	WRITE_SPECIALREG(spsr_el2, hypctx_read_sys_reg(hypctx, CPSR));
 }
 
 static void
@@ -467,8 +546,6 @@ vmm_hyp_reg_restore_pmu_debug(struct hypctx *hypctx)
 	    hypctx_read_sys_reg(hypctx, PMUSERENR_EL0));
 	WRITE_SPECIALREG(pmselr_el0,
 	    hypctx_read_sys_reg(hypctx, PMSELR_EL0));
-	WRITE_SPECIALREG(pmxevcntr_el0,
-	    hypctx_read_sys_reg(hypctx, PMXEVCNTR_EL0));
 	/* Clear all events/interrupts then enable them */
 	WRITE_SPECIALREG(pmcntenclr_el0, ~0ul);
 	WRITE_SPECIALREG(pmcntenset_el0,
@@ -630,17 +707,8 @@ vmm_hyp_reg_restore_timer(struct hypctx *hypctx, struct hyp *hyp, bool guest)
 }
 
 static void
-vmm_hyp_reg_restore_vgic(struct hypctx *hypctx, bool guest)
+vmm_hyp_reg_restore_vgic_v3(struct hypctx *hypctx, struct hyp *hyp)
 {
-	/* Load the GICv3 registers */
-	WRITE_SPECIALREG(ich_hcr_el2,
-	    hypctx_read_sys_reg(hypctx, HOST_ICH_HCR_EL2));
-	WRITE_SPECIALREG(ich_vmcr_el2,
-	    hypctx_read_sys_reg(hypctx, HOST_ICH_VMCR_EL2));
-
-	if (!guest)
-		return;
-
 	switch (hypctx->vgic_v3.ich_lr_num - 1) {
 #define	LOAD_LR(x)							\
 case x:									\
@@ -661,7 +729,7 @@ case x:									\
 	LOAD_LR(3);
 	LOAD_LR(2);
 	LOAD_LR(1);
-	default:
+default:
 	LOAD_LR(0);
 #undef LOAD_LR
 	}
@@ -676,16 +744,124 @@ case x:									\
 	LOAD_APR(3);
 	LOAD_APR(2);
 	LOAD_APR(1);
-	default:
+default:
 	LOAD_APR(0);
 #undef LOAD_APR
 	}
 }
 
 static void
+vmm_hyp_reg_restore_vgic_v5(struct hypctx *hypctx, struct hyp *hyp)
+{
+	/* Store the GICv5 registers */
+	WRITE_SPECIALREG(ICH_PPI_ACTIVER0_EL2,
+	    hypctx_read_sys_reg(hypctx, HOST_ICH_PPI_ACTIVER0_EL2));
+	WRITE_SPECIALREG(ICH_PPI_ACTIVER1_EL2,
+	    hypctx_read_sys_reg(hypctx, HOST_ICH_PPI_ACTIVER1_EL2));
+
+	WRITE_SPECIALREG(ICH_PPI_DVIR0_EL2, 0x1ul << 27); // CNTV irq
+	WRITE_SPECIALREG(ICH_PPI_DVIR1_EL2, 0);
+
+	WRITE_SPECIALREG(ICH_PPI_ENABLER0_EL2,
+	    hypctx_read_sys_reg(hypctx, HOST_ICH_PPI_ENABLER0_EL2));
+	WRITE_SPECIALREG(ICH_PPI_ENABLER1_EL2,
+	    hypctx_read_sys_reg(hypctx, HOST_ICH_PPI_ENABLER1_EL2));
+
+	WRITE_SPECIALREG(ICH_PPI_PENDR0_EL2,
+	    hypctx_read_sys_reg(hypctx, HOST_ICH_PPI_PENDR0_EL2));
+	WRITE_SPECIALREG(ICH_PPI_PENDR1_EL2,
+	    hypctx_read_sys_reg(hypctx, HOST_ICH_PPI_PENDR1_EL2));
+
+	WRITE_SPECIALREG(ICH_PPI_PRIORITYR0_EL2,
+	    hypctx_read_sys_reg(hypctx, HOST_ICH_PPI_PRIORITYR0_EL2));
+	WRITE_SPECIALREG(ICH_PPI_PRIORITYR1_EL2,
+	    hypctx_read_sys_reg(hypctx, HOST_ICH_PPI_PRIORITYR1_EL2));
+	WRITE_SPECIALREG(ICH_PPI_PRIORITYR2_EL2,
+	    hypctx_read_sys_reg(hypctx, HOST_ICH_PPI_PRIORITYR2_EL2));
+	WRITE_SPECIALREG(ICH_PPI_PRIORITYR3_EL2,
+	    hypctx_read_sys_reg(hypctx, HOST_ICH_PPI_PRIORITYR3_EL2));
+	WRITE_SPECIALREG(ICH_PPI_PRIORITYR4_EL2,
+	    hypctx_read_sys_reg(hypctx, HOST_ICH_PPI_PRIORITYR4_EL2));
+	WRITE_SPECIALREG(ICH_PPI_PRIORITYR5_EL2,
+	    hypctx_read_sys_reg(hypctx, HOST_ICH_PPI_PRIORITYR5_EL2));
+	WRITE_SPECIALREG(ICH_PPI_PRIORITYR6_EL2,
+	    hypctx_read_sys_reg(hypctx, HOST_ICH_PPI_PRIORITYR6_EL2));
+	WRITE_SPECIALREG(ICH_PPI_PRIORITYR7_EL2,
+	    hypctx_read_sys_reg(hypctx, HOST_ICH_PPI_PRIORITYR7_EL2));
+	WRITE_SPECIALREG(ICH_PPI_PRIORITYR8_EL2,
+	    hypctx_read_sys_reg(hypctx, HOST_ICH_PPI_PRIORITYR8_EL2));
+	WRITE_SPECIALREG(ICH_PPI_PRIORITYR9_EL2,
+	    hypctx_read_sys_reg(hypctx, HOST_ICH_PPI_PRIORITYR9_EL2));
+	WRITE_SPECIALREG(ICH_PPI_PRIORITYR10_EL2,
+	    hypctx_read_sys_reg(hypctx, HOST_ICH_PPI_PRIORITYR10_EL2));
+	WRITE_SPECIALREG(ICH_PPI_PRIORITYR11_EL2,
+	    hypctx_read_sys_reg(hypctx, HOST_ICH_PPI_PRIORITYR11_EL2));
+	WRITE_SPECIALREG(ICH_PPI_PRIORITYR12_EL2,
+	    hypctx_read_sys_reg(hypctx, HOST_ICH_PPI_PRIORITYR12_EL2));
+	WRITE_SPECIALREG(ICH_PPI_PRIORITYR13_EL2,
+	    hypctx_read_sys_reg(hypctx, HOST_ICH_PPI_PRIORITYR13_EL2));
+	WRITE_SPECIALREG(ICH_PPI_PRIORITYR14_EL2,
+	    hypctx_read_sys_reg(hypctx, HOST_ICH_PPI_PRIORITYR14_EL2));
+	WRITE_SPECIALREG(ICH_PPI_PRIORITYR15_EL2,
+	    hypctx_read_sys_reg(hypctx, HOST_ICH_PPI_PRIORITYR15_EL2));
+
+	WRITE_SPECIALREG(ICH_APR_EL2,
+	    hypctx_read_sys_reg(hypctx, HOST_ICH_APR_EL2));
+
+	WRITE_SPECIALREG(ICH_HFGITR_EL2,
+	    hypctx_read_sys_reg(hypctx, HOST_ICH_HFGITR_EL2));
+	WRITE_SPECIALREG(ICH_HFGRTR_EL2,
+	    hypctx_read_sys_reg(hypctx, HOST_ICH_HFGRTR_EL2));
+	WRITE_SPECIALREG(ICH_HFGWTR_EL2,
+	    hypctx_read_sys_reg(hypctx, HOST_ICH_HFGWTR_EL2));
+
+	WRITE_SPECIALREG(ICH_VCTLR_EL2, ICH_VCTLR_EN);
+}
+
+static void
+vmm_hyp_reg_restore_vgic(struct hypctx *hypctx, struct hyp *hyp, bool guest)
+{
+	int vcpuid;
+
+	if (hyp->feats & HYP_FEAT_GICV3_OR_LEGACY) {
+		/* Load the GICv3 registers */
+		WRITE_SPECIALREG(ich_hcr_el2,
+		    hypctx_read_sys_reg(hypctx, HOST_ICH_HCR_EL2));
+	}
+
+	WRITE_SPECIALREG(ich_vmcr_el2,
+	    hypctx_read_sys_reg(hypctx, HOST_ICH_VMCR_EL2));
+
+	if (!guest)
+		return;
+
+	if (hyp->feats & HYP_FEAT_GICV3_OR_LEGACY)
+		vmm_hyp_reg_restore_vgic_v3(hypctx, hyp);
+
+	if (hyp->feats & HYP_FEAT_GICV5) {
+		if (hyp->vgic_ver == 3) {
+			/* Enable GICv3 support */
+			WRITE_SPECIALREG(ICH_VCTLR_EL2, ICH_VCTLR_V3);
+			WRITE_SPECIALREG(ICH_VCTLR_EL2,
+			    ICH_VCTLR_V3 | ICH_VCTLR_EN);
+		} else {
+			vmm_hyp_reg_restore_vgic_v5(hypctx, hyp);
+
+			vcpuid = vcpu_vcpuid(hypctx->vcpu);
+
+			WRITE_SPECIALREG(ICH_CONTEXTR_EL2, ICH_CONTEXTR_EL2_V |
+			    (((uint64_t)vcpuid << ICH_CONTEXTR_EL2_VPE_SHIFT) &
+			    ICH_CONTEXTR_EL2_VPE_MASK) |
+			    ((hyp->vgic->v5.vm_id << ICH_CONTEXTR_EL2_VM_SHIFT)
+			    & ICH_CONTEXTR_EL2_VM_MASK));
+		}
+	}
+}
+
+static void
 vmm_hyp_reg_store(struct hypctx *hypctx, struct hyp *hyp, bool guest)
 {
-	vmm_hyp_reg_store_vgic(hypctx, guest);
+	vmm_hyp_reg_store_vgic(hypctx, hyp, guest);
 	vmm_hyp_reg_store_timer(hypctx, hyp, guest);
 	vmm_hyp_reg_store_pmu_debug(hypctx, guest);
 	vmm_hyp_reg_store_special(hypctx, hyp, guest);
@@ -697,64 +873,94 @@ vmm_hyp_reg_restore(struct hypctx *hypctx, struct hyp *hyp, bool guest)
 	vmm_hyp_reg_restore_special(hypctx, hyp, guest);
 	vmm_hyp_reg_restore_pmu_debug(hypctx);
 	vmm_hyp_reg_restore_timer(hypctx, hyp, guest);
-	vmm_hyp_reg_restore_vgic(hypctx, guest);
+	vmm_hyp_reg_restore_vgic(hypctx, hyp, guest);
 }
 
-static void
-vmm_hyp_handle_guest_exit(struct hypctx *hypctx, uint64_t *ret)
+static bool
+hpfar_is_valid(uint64_t esr)
 {
-	bool hpfar_valid;
-	uint64_t s1e1r, hpfar_el2, host_esr_el2, host_far_el2;
+	/*
+	 * The hpfar_el2 register is valid for:
+	 *  - Translation and Access faults.
+	 *  - Translation, Access, and permission faults on
+	 *    the translation table walk on the stage 1 tables.
+	 *  - A stage 2 Address size fault.
+	 *
+	 * As we only need it in the first 2 cases we can just
+	 * exclude it on permission faults that are not from
+	 * the stage 1 table walk.
+	 *
+	 * TODO: Add a case for Arm erratum 834220.
+	 */
+	if ((esr & ISS_DATA_S1PTW) != 0)
+		return (true);
 
-	hpfar_valid = true;
-	host_esr_el2 = hypctx_read_sys_reg(hypctx, HOST_ESR_EL2);
-	if (*ret == EXCP_TYPE_EL1_SYNC) {
-		switch (ESR_ELx_EXCEPTION(host_esr_el2)) {
-		case EXCP_INSN_ABORT_L:
-		case EXCP_DATA_ABORT_L:
-			/*
-			 * The hpfar_el2 register is valid for:
-			 *  - Translation and Access faults.
-			 *  - Translation, Access, and permission faults on
-			 *    the translation table walk on the stage 1 tables.
-			 *  - A stage 2 Address size fault.
-			 *
-			 * As we only need it in the first 2 cases we can just
-			 * exclude it on permission faults that are not from
-			 * the stage 1 table walk.
-			 *
-			 * TODO: Add a case for Arm erratum 834220.
-			 */
-			if ((host_esr_el2 & ISS_DATA_S1PTW) != 0)
-				break;
-			switch (host_esr_el2 & ISS_DATA_DFSC_MASK) {
-			case ISS_DATA_DFSC_PF_L1:
-			case ISS_DATA_DFSC_PF_L2:
-			case ISS_DATA_DFSC_PF_L3:
-				hpfar_valid = false;
-				break;
-			}
-			break;
-		}
+	switch (esr & ISS_DATA_DFSC_MASK) {
+	case ISS_DATA_DFSC_PF_L1:
+	case ISS_DATA_DFSC_PF_L2:
+	case ISS_DATA_DFSC_PF_L3:
+		return (false);
 	}
-	if (hpfar_valid) {
+
+	return (true);
+}
+
+/*
+ * This function runs while guest system registers are live in the hardware,
+ * before the world switch is finalised.
+ */
+uint64_t
+VMM_HYP_FUNC(handle_sync_exit)(struct hypctx *hypctx)
+{
+	uint64_t esr, far, elr, spsr, par;
+	uint64_t hpfar, s1e1r;
+	uint64_t ret;
+
+	ret = EXCP_TYPE_EL1_SYNC;
+	esr = READ_SPECIALREG(esr_el2);
+
+	/* We only handle sync inst and data aborts from the guest */
+	if (ESR_ELx_EXCEPTION(esr) != EXCP_INSN_ABORT_L &&
+	    ESR_ELx_EXCEPTION(esr) != EXCP_DATA_ABORT_L)
+		return (ret);
+
+	/* Nothing else to do if HPFAR is valid */
+	if (hpfar_is_valid(esr)) {
 		hypctx_write_sys_reg(hypctx, HOST_HPFAR_EL2,
-				     READ_SPECIALREG(hpfar_el2));
-	} else {
-		/*
-		 * TODO: There is a risk the at instruction could cause an
-		 * exception here. We should handle it & return a failure.
-		 */
-		host_far_el2 = hypctx_read_sys_reg(hypctx, HOST_FAR_EL2);
-		s1e1r = arm64_address_translate_s1e1r(host_far_el2);
-		if (PAR_SUCCESS(s1e1r)) {
-			hpfar_el2 = (s1e1r & PAR_PA_MASK) >> PAR_PA_SHIFT;
-			hpfar_el2 <<= HPFAR_EL2_FIPA_SHIFT;
-			hypctx_write_sys_reg(hypctx, HOST_HPFAR_EL2, hpfar_el2);
-		} else {
-			*ret = EXCP_TYPE_REENTER;
-		}
+		    READ_SPECIALREG(hpfar_el2));
+		return (ret);
 	}
+
+	/*
+	 * We are about to execute a potentially faulting AT instruction.
+	 * Preserve the complete exception state & PAR to restore later.
+	 */
+	far = READ_SPECIALREG(far_el2);
+	elr = READ_SPECIALREG(elr_el2);
+	spsr = READ_SPECIALREG(spsr_el2);
+	par = READ_SPECIALREG(par_el1);
+
+	/* TODO: Use s1e1a if FEAT_ATS1A is available */
+	s1e1r = vmm_protected_at(s1e1r, far, at_fault, at_fixup);
+
+	if (s1e1r == VMM_AT_FAULT_MARKER) {
+		ret = EXCP_TYPE_WIDE_REENTER;
+	} else if (PAR_SUCCESS(s1e1r)) {
+		hpfar = (s1e1r & PAR_PA_MASK) >> PAR_PA_SHIFT;
+		hpfar <<= HPFAR_EL2_FIPA_SHIFT;
+		hypctx_write_sys_reg(hypctx, HOST_HPFAR_EL2, hpfar);
+	} else {
+		ret = EXCP_TYPE_REENTER;
+	}
+
+	/* Restore the previously saved exception state */
+	WRITE_SPECIALREG(esr_el2, esr);
+	WRITE_SPECIALREG(far_el2, far);
+	WRITE_SPECIALREG(elr_el2, elr);
+	WRITE_SPECIALREG(spsr_el2, spsr);
+	WRITE_SPECIALREG(par_el1, par);
+
+	return (ret);
 }
 
 /* Minimum guest entry logic that should not be reordered */
@@ -762,6 +968,7 @@ static uint64_t
 __vmm_hyp_call_guest(struct hypctx *hypctx, struct hypctx *host_hypctx)
 {
 	uint64_t ret;
+
 	WRITE_SPECIALREG(vttbr_el2, hypctx_read_sys_reg(hypctx, HOST_VTTBR_EL2));
 	WRITE_SPECIALREG(mdcr_el2, hypctx_read_sys_reg(hypctx, HOST_MDCR_EL2));
 	/* Call into the guest */
@@ -791,7 +998,6 @@ vmm_hyp_call_guest(struct hyp *hyp, struct hypctx *hypctx)
 	ret = __vmm_hyp_call_guest(hypctx, &host_hypctx);
 
 	vmm_hyp_reg_store(hypctx, hyp, true);
-	vmm_hyp_handle_guest_exit(hypctx, &ret);
 	vmm_hyp_reg_restore(&host_hypctx, hyp, false);
 
 	return (ret);
@@ -835,7 +1041,10 @@ VMM_HYP_FUNC(s2_tlbi_range)(uint64_t vttbr, vm_offset_t sva, vm_offset_t eva,
 	uint64_t end, r, start;
 	uint64_t host_vttbr;
 #ifdef VMM_VHE
-	uint64_t host_tcr;
+	uint64_t host_hcr;
+	register_t daif;
+
+	daif = intr_disable();
 #endif
 
 	dsb(ishst);
@@ -852,8 +1061,8 @@ VMM_HYP_FUNC(s2_tlbi_range)(uint64_t vttbr, vm_offset_t sva, vm_offset_t eva,
 	isb();
 
 #ifdef VMM_VHE
-	host_tcr = READ_SPECIALREG(tcr_el2);
-	WRITE_SPECIALREG(tcr_el2, host_tcr & ~HCR_TGE);
+	host_hcr = READ_SPECIALREG(hcr_el2);
+	WRITE_SPECIALREG(hcr_el2, host_hcr & ~HCR_TGE);
 	isb();
 #endif
 
@@ -882,19 +1091,28 @@ VMM_HYP_FUNC(s2_tlbi_range)(uint64_t vttbr, vm_offset_t sva, vm_offset_t eva,
 	isb();
 
 #ifdef VMM_VHE
-	WRITE_SPECIALREG(tcr_el2, host_tcr);
+	WRITE_SPECIALREG(hcr_el2, host_hcr);
 	isb();
 #endif
 
 	/* Switch back to the host vttbr */
 	WRITE_SPECIALREG(vttbr_el2, host_vttbr);
 	isb();
+
+#ifdef VMM_VHE
+	intr_restore(daif);
+#endif
 }
 
 VMM_STATIC void
 VMM_HYP_FUNC(s2_tlbi_all)(uint64_t vttbr)
 {
 	uint64_t host_vttbr;
+#ifdef VMM_VHE
+	register_t daif;
+
+	daif = intr_disable();
+#endif
 
 	dsb(ishst);
 
@@ -911,4 +1129,8 @@ VMM_HYP_FUNC(s2_tlbi_all)(uint64_t vttbr)
 	/* Switch back t othe host vttbr */
 	WRITE_SPECIALREG(vttbr_el2, host_vttbr);
 	isb();
+
+#ifdef VMM_VHE
+	intr_restore(daif);
+#endif
 }

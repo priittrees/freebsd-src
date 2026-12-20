@@ -113,21 +113,6 @@ struct ip6_direct_ctx {
 	uint32_t	ip6dc_off;	/* offset to next header */
 };
 
-#if defined(_NETINET6_IN6_VAR_H_) && defined(_KERNEL)
-/*
- * Structure attached to inpcb.in6p_moptions and
- * passed to ip6_output when IPv6 multicast options are in use.
- * This structure is lazy-allocated.
- */
-struct ip6_moptions {
-	struct	ifnet *im6o_multicast_ifp; /* ifp for outgoing multicasts */
-	u_char	im6o_multicast_hlim;	/* hoplimit for outgoing multicasts */
-	u_char	im6o_multicast_loop;	/* 1 >= hear sends if a member */
-	struct ip6_mfilter_head im6o_head; /* group membership list */
-};
-#else
-struct ip6_moptions;
-#endif
 /*
  * Control options for outgoing packets
  */
@@ -357,9 +342,11 @@ VNET_DECLARE(int, ip6_prefer_tempaddr);	/* Whether to prefer temporary
 					 * addresses in the source address
 					 * selection */
 VNET_DECLARE(bool, ip6_use_stableaddr);	/* Whether to use stable address generation (RFC 7217) */
+VNET_DECLARE(bool, ip6_use_optimistic);	/* Whether to use optimistic DAD (RFC 4429) */
 #define	V_ip6_use_tempaddr		VNET(ip6_use_tempaddr)
 #define	V_ip6_prefer_tempaddr		VNET(ip6_prefer_tempaddr)
 #define	V_ip6_use_stableaddr		VNET(ip6_use_stableaddr)
+#define	V_ip6_use_optimistic		VNET(ip6_use_optimistic)
 
 #define IP6_IDGEN_RETRIES		3 /* RFC 7217 section 7 default max retries */
 VNET_DECLARE(u_int, ip6_stableaddr_maxretries);
@@ -395,6 +382,7 @@ struct inpcb;
 struct socket;
 struct sockopt;
 struct ucred;
+struct ip6_moptions;
 
 int	icmp6_ctloutput(struct socket *, struct sockopt *sopt);
 

@@ -68,12 +68,14 @@ const char* PFCTL_SYNCOOKIES_MODE_NAMES[] = {
 	"adaptive"
 };
 
+static bool	snl_attr_get_pool_addr(struct snl_state *ss, struct nlattr *nla,
+		    const void *arg __unused, void *target);
 static int	_pfctl_clear_states(int , const struct pfctl_kill *,
 		    unsigned int *, uint64_t);
 static void	_pfctl_verify_parsers(void);
 
 struct pfctl_handle *
-pfctl_open(const char *pf_device)
+pfctl_open_from_nl_fd(const char *pf_device, int nl_fd)
 {
 	struct pfctl_handle *h;
 
@@ -85,8 +87,18 @@ pfctl_open(const char *pf_device)
 	if (h->fd < 0)
 		goto error;
 
-	if (!snl_init(&h->ss, NETLINK_GENERIC))
-		goto error;
+	if (nl_fd >= 0) {
+		if (!snl_init_fd(&h->ss, nl_fd))
+			goto error;
+		/*
+		 * Replies are matched by sequence number; a random start makes
+		 * a collision with an earlier owner's counter improbable.
+		 */
+		h->ss.seq = arc4random();
+	} else {
+		if (!snl_init(&h->ss, NETLINK_GENERIC))
+			goto error;
+	}
 
 	h->family_id = snl_get_genl_family(&h->ss, PFNL_FAMILY_NAME);
 	if (h->family_id == 0)
@@ -102,6 +114,12 @@ error:
 	return (NULL);
 }
 
+struct pfctl_handle *
+pfctl_open(const char *pf_device)
+{
+	return (pfctl_open_from_nl_fd(pf_device, -1));
+}
+
 void
 pfctl_close(struct pfctl_handle *h)
 {
@@ -114,6 +132,12 @@ int
 pfctl_fd(struct pfctl_handle *h)
 {
 	return (h->fd);
+}
+
+int
+pfctl_nl_fd(struct pfctl_handle *h)
+{
+	return (h->ss.fd);
 }
 
 static int
@@ -199,58 +223,8 @@ out:
 }
 
 static void
-pf_nvuint_8_array(const nvlist_t *nvl, const char *name, size_t maxelems,
-    uint8_t *numbers, size_t *nelems)
-{
-	const uint64_t *tmp;
-	size_t elems;
-
-	tmp = nvlist_get_number_array(nvl, name, &elems);
-	assert(elems <= maxelems);
-
-	for (size_t i = 0; i < elems; i++)
-		numbers[i] = tmp[i];
-
-	if (nelems)
-		*nelems = elems;
-}
-
-static void
 pf_nvuint_16_array(const nvlist_t *nvl, const char *name, size_t maxelems,
     uint16_t *numbers, size_t *nelems)
-{
-	const uint64_t *tmp;
-	size_t elems;
-
-	tmp = nvlist_get_number_array(nvl, name, &elems);
-	assert(elems <= maxelems);
-
-	for (size_t i = 0; i < elems; i++)
-		numbers[i] = tmp[i];
-
-	if (nelems)
-		*nelems = elems;
-}
-
-static void
-pf_nvuint_32_array(const nvlist_t *nvl, const char *name, size_t maxelems,
-    uint32_t *numbers, size_t *nelems)
-{
-	const uint64_t *tmp;
-	size_t elems;
-
-	tmp = nvlist_get_number_array(nvl, name, &elems);
-
-	for (size_t i = 0; i < elems && i < maxelems; i++)
-		numbers[i] = tmp[i];
-
-	if (nelems)
-		*nelems = elems;
-}
-
-static void
-pf_nvuint_64_array(const nvlist_t *nvl, const char *name, size_t maxelems,
-    uint64_t *numbers, size_t *nelems)
 {
 	const uint64_t *tmp;
 	size_t elems;
@@ -269,37 +243,6 @@ int
 pfctl_startstop(struct pfctl_handle *h, int start)
 {
 	return (pfctl_do_netlink_cmd(h, start ? PFNL_CMD_START : PFNL_CMD_STOP));
-}
-
-static void
-_pfctl_get_status_counters(const nvlist_t *nvl,
-    struct pfctl_status_counters *counters)
-{
-	const uint64_t		*ids, *counts;
-	const char *const	*names;
-	size_t id_len, counter_len, names_len;
-
-	ids = nvlist_get_number_array(nvl, "ids", &id_len);
-	counts = nvlist_get_number_array(nvl, "counters", &counter_len);
-	names = nvlist_get_string_array(nvl, "names", &names_len);
-	assert(id_len == counter_len);
-	assert(counter_len == names_len);
-
-	TAILQ_INIT(counters);
-
-	for (size_t i = 0; i < id_len; i++) {
-		struct pfctl_status_counter *c;
-
-		c = malloc(sizeof(*c));
-		if (c == NULL)
-			continue;
-
-		c->id = ids[i];
-		c->counter = counts[i];
-		c->name = strdup(names[i]);
-
-		TAILQ_INSERT_TAIL(counters, c, entry);
-	}
 }
 
 #define	_OUT(_field)	offsetof(struct pfctl_status_counter, _field)
@@ -449,59 +392,6 @@ out:
 	return (status);
 }
 
-struct pfctl_status *
-pfctl_get_status(int dev)
-{
-	struct pfctl_status	*status;
-	nvlist_t	*nvl;
-	size_t		 len;
-	const void	*chksum;
-
-	status = calloc(1, sizeof(*status));
-	if (status == NULL)
-		return (NULL);
-
-	nvl = nvlist_create(0);
-
-	if (pfctl_do_ioctl(dev, DIOCGETSTATUSNV, 4096, &nvl)) {
-		nvlist_destroy(nvl);
-		free(status);
-		return (NULL);
-	}
-
-	status->running = nvlist_get_bool(nvl, "running");
-	status->since = nvlist_get_number(nvl, "since");
-	status->debug = nvlist_get_number(nvl, "debug");
-	status->hostid = ntohl(nvlist_get_number(nvl, "hostid"));
-	status->states = nvlist_get_number(nvl, "states");
-	status->src_nodes = nvlist_get_number(nvl, "src_nodes");
-	status->syncookies_active = nvlist_get_bool(nvl, "syncookies_active");
-	status->reass = nvlist_get_number(nvl, "reass");
-
-	strlcpy(status->ifname, nvlist_get_string(nvl, "ifname"),
-	    IFNAMSIZ);
-	chksum = nvlist_get_binary(nvl, "chksum", &len);
-	assert(len == PF_MD5_DIGEST_LENGTH);
-	memcpy(status->pf_chksum, chksum, len);
-
-	_pfctl_get_status_counters(nvlist_get_nvlist(nvl, "counters"),
-	    &status->counters);
-	_pfctl_get_status_counters(nvlist_get_nvlist(nvl, "lcounters"),
-	    &status->lcounters);
-	_pfctl_get_status_counters(nvlist_get_nvlist(nvl, "fcounters"),
-	    &status->fcounters);
-	_pfctl_get_status_counters(nvlist_get_nvlist(nvl, "scounters"),
-	    &status->scounters);
-
-	pf_nvuint_64_array(nvl, "pcounters", 2 * 2 * 2,
-	    (uint64_t *)status->pcounters, NULL);
-	pf_nvuint_64_array(nvl, "bcounters", 2 * 2,
-	    (uint64_t *)status->bcounters, NULL);
-
-	nvlist_destroy(nvl);
-
-	return (status);
-}
 int
 pfctl_clear_status(struct pfctl_handle *h)
 {
@@ -667,159 +557,6 @@ pf_nvrule_addr_to_rule_addr(const nvlist_t *nvl, struct pf_rule_addr *addr)
 	pf_nvuint_16_array(nvl, "port", 2, addr->port, NULL);
 	addr->neg = nvlist_get_number(nvl, "neg");
 	addr->port_op = nvlist_get_number(nvl, "port_op");
-}
-
-static void
-pf_nvmape_to_mape(const nvlist_t *nvl, struct pf_mape_portset *mape)
-{
-	mape->offset = nvlist_get_number(nvl, "offset");
-	mape->psidlen = nvlist_get_number(nvl, "psidlen");
-	mape->psid = nvlist_get_number(nvl, "psid");
-}
-
-static void
-pf_nvpool_to_pool(const nvlist_t *nvl, struct pfctl_pool *pool)
-{
-	size_t len;
-	const void *data;
-
-	data = nvlist_get_binary(nvl, "key", &len);
-	assert(len == sizeof(pool->key));
-	memcpy(&pool->key, data, len);
-
-	pf_nvaddr_to_addr(nvlist_get_nvlist(nvl, "counter"), &pool->counter);
-
-	pool->tblidx = nvlist_get_number(nvl, "tblidx");
-	pf_nvuint_16_array(nvl, "proxy_port", 2, pool->proxy_port, NULL);
-	pool->opts = nvlist_get_number(nvl, "opts");
-
-	if (nvlist_exists_nvlist(nvl, "mape"))
-		pf_nvmape_to_mape(nvlist_get_nvlist(nvl, "mape"), &pool->mape);
-}
-
-static void
-pf_nvrule_uid_to_rule_uid(const nvlist_t *nvl, struct pf_rule_uid *uid)
-{
-	pf_nvuint_32_array(nvl, "uid", 2, uid->uid, NULL);
-	uid->op = nvlist_get_number(nvl, "op");
-}
-
-static void
-pf_nvdivert_to_divert(const nvlist_t *nvl, struct pfctl_rule *rule)
-{
-	pf_nvaddr_to_addr(nvlist_get_nvlist(nvl, "addr"), &rule->divert.addr);
-	rule->divert.port = nvlist_get_number(nvl, "port");
-}
-
-static void
-pf_nvrule_to_rule(const nvlist_t *nvl, struct pfctl_rule *rule)
-{
-	const uint64_t *skip;
-	const char *const *labels;
-	size_t skipcount, labelcount;
-
-	rule->nr = nvlist_get_number(nvl, "nr");
-
-	pf_nvrule_addr_to_rule_addr(nvlist_get_nvlist(nvl, "src"), &rule->src);
-	pf_nvrule_addr_to_rule_addr(nvlist_get_nvlist(nvl, "dst"), &rule->dst);
-
-	skip = nvlist_get_number_array(nvl, "skip", &skipcount);
-	assert(skip);
-	assert(skipcount == PF_SKIP_COUNT);
-	for (int i = 0; i < PF_SKIP_COUNT; i++)
-		rule->skip[i].nr = skip[i];
-
-	labels = nvlist_get_string_array(nvl, "labels", &labelcount);
-	assert(labelcount <= PF_RULE_MAX_LABEL_COUNT);
-	for (size_t i = 0; i < labelcount; i++)
-		strlcpy(rule->label[i], labels[i], PF_RULE_LABEL_SIZE);
-	rule->ridentifier = nvlist_get_number(nvl, "ridentifier");
-	strlcpy(rule->ifname, nvlist_get_string(nvl, "ifname"), IFNAMSIZ);
-	strlcpy(rule->qname, nvlist_get_string(nvl, "qname"), PF_QNAME_SIZE);
-	strlcpy(rule->pqname, nvlist_get_string(nvl, "pqname"), PF_QNAME_SIZE);
-	strlcpy(rule->tagname, nvlist_get_string(nvl, "tagname"),
-	    PF_TAG_NAME_SIZE);
-	strlcpy(rule->match_tagname, nvlist_get_string(nvl, "match_tagname"),
-	    PF_TAG_NAME_SIZE);
-
-	strlcpy(rule->overload_tblname, nvlist_get_string(nvl, "overload_tblname"),
-	    PF_TABLE_NAME_SIZE);
-
-	pf_nvpool_to_pool(nvlist_get_nvlist(nvl, "rpool"), &rule->rdr);
-
-	rule->evaluations = nvlist_get_number(nvl, "evaluations");
-	pf_nvuint_64_array(nvl, "packets", 2, rule->packets, NULL);
-	pf_nvuint_64_array(nvl, "bytes", 2, rule->bytes, NULL);
-
-	if (nvlist_exists_number(nvl, "timestamp")) {
-		rule->last_active_timestamp = nvlist_get_number(nvl, "timestamp");
-	}
-
-	rule->os_fingerprint = nvlist_get_number(nvl, "os_fingerprint");
-
-	rule->rtableid = nvlist_get_number(nvl, "rtableid");
-	pf_nvuint_32_array(nvl, "timeout", PFTM_MAX, rule->timeout, NULL);
-	rule->max_states = nvlist_get_number(nvl, "max_states");
-	rule->max_src_nodes = nvlist_get_number(nvl, "max_src_nodes");
-	rule->max_src_states = nvlist_get_number(nvl, "max_src_states");
-	rule->max_src_conn = nvlist_get_number(nvl, "max_src_conn");
-	rule->max_src_conn_rate.limit =
-	    nvlist_get_number(nvl, "max_src_conn_rate.limit");
-	rule->max_src_conn_rate.seconds =
-	    nvlist_get_number(nvl, "max_src_conn_rate.seconds");
-	rule->qid = nvlist_get_number(nvl, "qid");
-	rule->pqid = nvlist_get_number(nvl, "pqid");
-	rule->dnpipe = nvlist_get_number(nvl, "dnpipe");
-	rule->dnrpipe = nvlist_get_number(nvl, "dnrpipe");
-	rule->free_flags = nvlist_get_number(nvl, "dnflags");
-	rule->prob = nvlist_get_number(nvl, "prob");
-	rule->cuid = nvlist_get_number(nvl, "cuid");
-	rule->cpid = nvlist_get_number(nvl, "cpid");
-
-	rule->return_icmp = nvlist_get_number(nvl, "return_icmp");
-	rule->return_icmp6 = nvlist_get_number(nvl, "return_icmp6");
-	rule->max_mss = nvlist_get_number(nvl, "max_mss");
-	rule->scrub_flags = nvlist_get_number(nvl, "scrub_flags");
-
-	pf_nvrule_uid_to_rule_uid(nvlist_get_nvlist(nvl, "uid"), &rule->uid);
-	pf_nvrule_uid_to_rule_uid(nvlist_get_nvlist(nvl, "gid"),
-	    (struct pf_rule_uid *)&rule->gid);
-
-	rule->rule_flag = nvlist_get_number(nvl, "rule_flag");
-	rule->action = nvlist_get_number(nvl, "action");
-	rule->direction = nvlist_get_number(nvl, "direction");
-	rule->log = nvlist_get_number(nvl, "log");
-	rule->logif = nvlist_get_number(nvl, "logif");
-	rule->quick = nvlist_get_number(nvl, "quick");
-	rule->ifnot = nvlist_get_number(nvl, "ifnot");
-	rule->match_tag_not = nvlist_get_number(nvl, "match_tag_not");
-	rule->natpass = nvlist_get_number(nvl, "natpass");
-
-	rule->keep_state = nvlist_get_number(nvl, "keep_state");
-	rule->af = nvlist_get_number(nvl, "af");
-	rule->proto = nvlist_get_number(nvl, "proto");
-	rule->type = nvlist_get_number(nvl, "type");
-	rule->code = nvlist_get_number(nvl, "code");
-	rule->flags = nvlist_get_number(nvl, "flags");
-	rule->flagset = nvlist_get_number(nvl, "flagset");
-	rule->min_ttl = nvlist_get_number(nvl, "min_ttl");
-	rule->allow_opts = nvlist_get_number(nvl, "allow_opts");
-	rule->rt = nvlist_get_number(nvl, "rt");
-	rule->return_ttl  = nvlist_get_number(nvl, "return_ttl");
-	rule->tos = nvlist_get_number(nvl, "tos");
-	rule->set_tos = nvlist_get_number(nvl, "set_tos");
-	rule->anchor_relative = nvlist_get_number(nvl, "anchor_relative");
-	rule->anchor_wildcard = nvlist_get_number(nvl, "anchor_wildcard");
-
-	rule->flush = nvlist_get_number(nvl, "flush");
-	rule->prio = nvlist_get_number(nvl, "prio");
-	pf_nvuint_8_array(nvl, "set_prio", 2, rule->set_prio, NULL);
-
-	pf_nvdivert_to_divert(nvlist_get_nvlist(nvl, "divert"), rule);
-
-	rule->states_cur = nvlist_get_number(nvl, "states_cur");
-	rule->states_tot = nvlist_get_number(nvl, "states_tot");
-	rule->src_nodes = nvlist_get_number(nvl, "src_nodes");
 }
 
 static void
@@ -1120,7 +857,7 @@ snl_add_msg_attr_addr_wrap(struct snl_writer *nw, uint32_t type, const struct pf
 }
 
 static void
-snl_add_msg_attr_pool_addr(struct snl_writer *nw, uint32_t type, const struct pf_pooladdr *pa)
+snl_add_msg_attr_pool_addr(struct snl_writer *nw, uint32_t type, const struct pfctl_pooladdr *pa)
 {
 	int off;
 
@@ -1461,14 +1198,6 @@ pfctl_get_rule_h(struct pfctl_handle *h, uint32_t nr, uint32_t ticket, const cha
 	    anchor_call, false));
 }
 
-int
-pfctl_get_rule(int dev, uint32_t nr, uint32_t ticket, const char *anchor,
-    uint32_t ruleset, struct pfctl_rule *rule, char *anchor_call)
-{
-	return (pfctl_get_clear_rule(dev, nr, ticket, anchor, ruleset, rule,
-	    anchor_call, false));
-}
-
 #define _OUT(_field)	offsetof(struct pf_addr_wrap, _field)
 static const struct snl_attr_parser ap_addr_wrap[] = {
 	{ .type = PF_AT_ADDR, .off = _OUT(v.a.addr), .cb = snl_attr_get_in6_addr },
@@ -1560,6 +1289,7 @@ static const struct snl_attr_parser ap_pool[] = {
 	{ .type = PF_PT_PROXY_DST_PORT, .off = _OUT(proxy_port[1]), .cb = snl_attr_get_uint16 },
 	{ .type = PF_PT_OPTS, .off = _OUT(opts), .cb = snl_attr_get_uint8 },
 	{ .type = PF_PT_MAPE, .off = _OUT(mape), .arg = &mape_portset_parser, .cb = snl_attr_get_nested },
+	{ .type = PF_PT_ADDR, .off = _OUT(list), .cb = snl_attr_get_pool_addr },
 };
 SNL_DECLARE_ATTR_PARSER(pool_parser, ap_pool);
 #undef _OUT
@@ -1763,6 +1493,10 @@ pfctl_get_clear_rule_h(struct pfctl_handle *h, uint32_t nr, uint32_t ticket,
 		goto out;
 	}
 
+	TAILQ_INIT(&attrs.r.nat.list);
+	TAILQ_INIT(&attrs.r.rdr.list);
+	TAILQ_INIT(&attrs.r.route.list);
+
 	while ((hdr = snl_read_reply_multi(&h->ss, seq_id, &e)) != NULL) {
 		if (! snl_parse_nlmsg(&h->ss, hdr, &getrule_parser, &attrs))
 			continue;
@@ -1776,38 +1510,28 @@ out:
 	return (e.error);
 }
 
-int
-pfctl_get_clear_rule(int dev, uint32_t nr, uint32_t ticket,
-	    const char *anchor, uint32_t ruleset, struct pfctl_rule *rule,
-	    char *anchor_call, bool clear)
+void
+pfctl_clear_pool(struct pfctl_pool *pool)
 {
-	nvlist_t *nvl;
-	int ret;
+	struct pfctl_pooladdr *a, *tmp;
+	TAILQ_FOREACH_SAFE(a, &pool->list, entries, tmp) {
+		free(a);
+	}
+}
 
-	nvl = nvlist_create(0);
-	if (nvl == 0)
-		return (ENOMEM);
+void
+pfctl_rule_clear_pools(struct pfctl_rule *r)
+{
+	pfctl_clear_pool(&r->nat);
+	pfctl_clear_pool(&r->rdr);
+	pfctl_clear_pool(&r->route);
+}
 
-	nvlist_add_number(nvl, "nr", nr);
-	nvlist_add_number(nvl, "ticket", ticket);
-	nvlist_add_string(nvl, "anchor", anchor);
-	nvlist_add_number(nvl, "ruleset", ruleset);
-
-	if (clear)
-		nvlist_add_bool(nvl, "clear_counter", true);
-
-	if ((ret = pfctl_do_ioctl(dev, DIOCGETRULENV, 8192, &nvl)) != 0)
-		goto out;
-
-	pf_nvrule_to_rule(nvlist_get_nvlist(nvl, "rule"), rule);
-
-	if (anchor_call)
-		strlcpy(anchor_call, nvlist_get_string(nvl, "anchor_call"),
-		    MAXPATHLEN);
-
-out:
-	nvlist_destroy(nvl);
-	return (ret);
+void
+pfctl_free_rule(struct pfctl_rule *r)
+{
+	pfctl_rule_clear_pools(r);
+	free(r);
 }
 
 int
@@ -1917,6 +1641,8 @@ static const struct snl_attr_parser nla_p_speer[] = {
 	{ .type = PF_STP_SEQLO, .off = _OUT(seqlo), .cb = snl_attr_get_uint32 },
 	{ .type = PF_STP_SEQHI, .off = _OUT(seqhi), .cb = snl_attr_get_uint32 },
 	{ .type = PF_STP_SEQDIFF, .off = _OUT(seqdiff), .cb = snl_attr_get_uint32 },
+	{ .type = PF_STP_MAX_WIN, .off = _OUT(max_win), .cb = snl_attr_get_uint16 },
+	{ .type = PF_STP_MSS, .off = _OUT(mss), .cb = snl_attr_get_uint16 },
 	{ .type = PF_STP_STATE, .off = _OUT(state), .cb = snl_attr_get_uint8 },
 	{ .type = PF_STP_WSCALE, .off = _OUT(wscale), .cb = snl_attr_get_uint8 },
 };
@@ -2012,10 +1738,17 @@ pfctl_get_states_h(struct pfctl_handle *h, struct pfctl_state_filter *filter, pf
 	while ((hdr = snl_read_reply_multi(&h->ss, seq_id, &e)) != NULL) {
 		struct pfctl_state s;
 		bzero(&s, sizeof(s));
-		if (!snl_parse_nlmsg(&h->ss, hdr, &state_parser, &s))
+		TAILQ_INIT(&s.created_by_rule.nat.list);
+		TAILQ_INIT(&s.created_by_rule.rdr.list);
+		TAILQ_INIT(&s.created_by_rule.route.list);
+
+		if (!snl_parse_nlmsg(&h->ss, hdr, &state_parser, &s)) {
+			pfctl_rule_clear_pools(&s.created_by_rule);
 			continue;
+		}
 
 		ret = f(&s, arg);
+		pfctl_rule_clear_pools(&s.created_by_rule);
 		if (ret != 0) {
 			goto out;
 		}
@@ -2025,72 +1758,6 @@ pfctl_get_states_h(struct pfctl_handle *h, struct pfctl_state_filter *filter, pf
 out:
 	snl_clear_lb(&h->ss);
 	return (ret);
-}
-
-int
-pfctl_get_states_iter(pfctl_get_state_fn f, void *arg)
-{
-	struct pfctl_state_filter filter = {};
-	return (pfctl_get_filtered_states_iter(&filter, f, arg));
-}
-
-int
-pfctl_get_filtered_states_iter(struct pfctl_state_filter *filter, pfctl_get_state_fn f, void *arg)
-{
-	struct pfctl_handle h = {};
-	int error;
-
-	snl_init(&h.ss, NETLINK_GENERIC);
-	error = pfctl_get_states_h(&h, filter, f, arg);
-	snl_free(&h.ss);
-
-	return (error);
-}
-
-static int
-pfctl_append_states(struct pfctl_state *s, void *arg)
-{
-	struct pfctl_state *new;
-	struct pfctl_states *states = (struct pfctl_states *)arg;
-
-	new = malloc(sizeof(*s));
-	if (new == NULL)
-		return (ENOMEM);
-
-	memcpy(new, s, sizeof(*s));
-
-	TAILQ_INSERT_TAIL(&states->states, new, entry);
-
-	return (0);
-}
-
-int
-pfctl_get_states(int dev __unused, struct pfctl_states *states)
-{
-	int ret;
-
-	bzero(states, sizeof(*states));
-	TAILQ_INIT(&states->states);
-
-	ret = pfctl_get_states_iter(pfctl_append_states, states);
-	if (ret != 0) {
-		pfctl_free_states(states);
-		return (ret);
-	}
-
-	return (0);
-}
-
-void
-pfctl_free_states(struct pfctl_states *states)
-{
-	struct pfctl_state *s, *tmp;
-
-	TAILQ_FOREACH_SAFE(s, &states->states, entry, tmp) {
-		free(s);
-	}
-
-	bzero(states, sizeof(*states));
 }
 
 struct pfctl_nl_clear_states {
@@ -2517,6 +2184,9 @@ pfctl_table_add_addrs_h(struct pfctl_handle *h, struct pfr_table *tbl, struct pf
 	int partial_added;
 	int chunk_size;
 
+	if (nadd)
+		*nadd = 0;
+
 	do {
 		chunk_size = MIN(size - off, 256);
 		ret = _pfctl_table_add_addrs_h(h, tbl, &addr[off], chunk_size, &partial_added, flags);
@@ -2609,6 +2279,9 @@ pfctl_table_del_addrs_h(struct pfctl_handle *h, struct pfr_table *tbl, struct pf
 	int partial_deleted;
 	int chunk_size;
 
+	if (ndel)
+		*ndel = 0;
+
 	do {
 		chunk_size = MIN(size - off, 256);
 		ret = _pfctl_table_del_addrs_h(h, tbl, &addr[off], chunk_size,
@@ -2694,6 +2367,13 @@ pfctl_table_set_addrs_h(struct pfctl_handle *h, struct pfr_table *tbl,
 	int partial_add, partial_del, partial_change;
 	int chunk_size;
 
+	if (nadd)
+		*nadd = 0;
+	if (ndel)
+		*ndel = 0;
+	if (nchange)
+		*nchange = 0;
+
 	do {
 		flags &= ~(PFR_FLAG_START | PFR_FLAG_DONE);
 		if (off == 0)
@@ -2777,12 +2457,29 @@ struct nl_addrs {
 	size_t total_count;
 };
 
+/* pfra_af is a u8, but the kernel sends PFR_A_AF as a u32.  Accept both. */
+static bool
+snl_attr_get_pfra_af(struct snl_state *ss, struct nlattr *nla,
+    const void *arg __unused, void *target)
+{
+	uint32_t af;
+
+	if (snl_attr_get_uint8(ss, nla, NULL, target))
+		return (true);
+	if (! snl_attr_get_uint32(ss, nla, NULL, &af))
+		return (false);
+	*(uint8_t *)target = af;
+
+	return (true);
+}
+
 #define _OUT(_field)	offsetof(struct pfr_addr, _field)
 static const struct snl_attr_parser ap_pfr_addr[] = {
-	{ .type = PFR_A_AF, .off = _OUT(pfra_af), .cb = snl_attr_get_uint32 },
+	{ .type = PFR_A_AF, .off = _OUT(pfra_af), .cb = snl_attr_get_pfra_af },
 	{ .type = PFR_A_NET, .off = _OUT(pfra_net), .cb = snl_attr_get_uint8 },
 	{ .type = PFR_A_NOT, .off = _OUT(pfra_not), .cb = snl_attr_get_bool },
 	{ .type = PFR_A_ADDR, .off = _OUT(pfra_ip6addr), .cb = snl_attr_get_in6_addr },
+	{ .type = PFR_A_FBACK, .off = _OUT(pfra_fback), .cb = snl_attr_get_uint8 },
 };
 #undef _OUT
 SNL_DECLARE_ATTR_PARSER(pfr_addr_parser, ap_pfr_addr);
@@ -3200,7 +2897,7 @@ out:
 }
 
 int
-pfctl_add_addr(struct pfctl_handle *h, const struct pfioc_pooladdr *pa, int which)
+pfctl_add_addr(struct pfctl_handle *h, const struct pfctlioc_pooladdr *pa, int which)
 {
 	struct snl_writer nw;
 	struct snl_errmsg_data e = {};
@@ -3287,15 +2984,38 @@ out:
 	return (e.error);
 }
 
-#define _OUT(_field)	offsetof(struct pf_pooladdr, _field)
+#define _OUT(_field)	offsetof(struct pfctl_pooladdr, _field)
 static const struct snl_attr_parser ap_pool_addr[] = {
 	{ .type = PF_PA_ADDR, .off = _OUT(addr), .arg = &addr_wrap_parser, .cb = snl_attr_get_nested },
 	{ .type = PF_PA_IFNAME, .off = _OUT(ifname), .arg_u32 = IFNAMSIZ, .cb = snl_attr_copy_string },
+	{ .type = PF_PA_AF, .off = _OUT(af), .cb = snl_attr_get_uint8 },
 };
 SNL_DECLARE_ATTR_PARSER(pool_addr_parser, ap_pool_addr);
 #undef _OUT
 
-#define _OUT(_field)	offsetof(struct pfioc_pooladdr, _field)
+static bool
+snl_attr_get_pool_addr(struct snl_state *ss, struct nlattr *nla,
+    const void *arg __unused, void *target)
+{
+	struct pfctl_pooladdr addr = {}, *n;
+	bool error;
+
+	error = snl_parse_header(ss, NLA_DATA(nla), NLA_DATA_LEN(nla), &pool_addr_parser, &addr);
+	if (! error)
+		return (error);
+
+	n = malloc(sizeof(*n));
+	if (n == NULL)
+		return (false);
+
+	memcpy(n, &addr, sizeof(addr));
+
+	TAILQ_INSERT_TAIL((struct pfctl_palist *)target, n, entries);
+
+	return (error);
+}
+
+#define _OUT(_field)	offsetof(struct pfctlioc_pooladdr, _field)
 static const struct snl_attr_parser ap_get_addr[] = {
 	{ .type = PF_AA_ACTION, .off = _OUT(action), .cb = snl_attr_get_uint32 },
 	{ .type = PF_AA_TICKET, .off = _OUT(ticket), .cb = snl_attr_get_uint32 },
@@ -3312,7 +3032,7 @@ SNL_DECLARE_PARSER(get_addr_parser, struct genlmsghdr, snl_f_p_empty, ap_get_add
 
 int
 pfctl_get_addr(struct pfctl_handle *h, uint32_t ticket, uint32_t r_num,
-    uint8_t r_action, const char *anchor, uint32_t nr, struct pfioc_pooladdr *pa,
+    uint8_t r_action, const char *anchor, uint32_t nr, struct pfctlioc_pooladdr *pa,
     int which)
 {
 	struct snl_writer nw;
@@ -3657,6 +3377,22 @@ snl_attr_get_uint64_into_int_array(struct snl_state *ss, struct nlattr *nla,
 	return (true);
 }
 
+static bool
+snl_attr_get_uint64_into_int(struct snl_state *ss, struct nlattr *nla,
+    const void *arg __unused, void *target)
+{
+	uint64_t tmp;
+	bool error;
+
+	error = snl_attr_get_uint64(ss, nla, NULL, &tmp);
+	if (! error)
+		return (error);
+
+	*((int *)target) = tmp;
+
+	return (true);
+}
+
 #define	_OUT(_field)	offsetof(struct pfr_table, _field)
 static const struct snl_attr_parser ap_table[] = {
 	{ .type = PF_T_ANCHOR, .off = _OUT(pfrt_anchor), .arg = (void *)MAXPATHLEN, .cb = snl_attr_copy_string },
@@ -3673,7 +3409,7 @@ static struct  snl_attr_parser ap_tstats[] = {
 	{ .type = PF_TS_MATCH, .off = _OUT(pfrts_match), .cb = snl_attr_get_uint64 },
 	{. type = PF_TS_NOMATCH, .off = _OUT(pfrts_nomatch), .cb = snl_attr_get_uint64 },
 	{ .type = PF_TS_TZERO, .off = _OUT(pfrts_tzero), .cb = snl_attr_get_uint64 },
-	{ .type = PF_TS_CNT, .off = _OUT(pfrts_cnt), .cb = snl_attr_get_uint64 },
+	{ .type = PF_TS_CNT, .off = _OUT(pfrts_cnt), .cb = snl_attr_get_uint64_into_int },
 	{ .type = PF_TS_REFCNT, .off = _OUT(pfrts_refcnt), . arg = (void *)PFR_REFCNT_MAX, .cb = snl_attr_get_uint64_into_int_array },
 };
 #undef _OUT
@@ -3866,6 +3602,14 @@ static struct snl_attr_parser ap_table_get_astats[] = {
 #undef _OUT
 SNL_DECLARE_PARSER(table_astats_parser, struct genlmsghdr, snl_f_p_empty, ap_table_get_astats);
 
+#define _OUT(_field)	offsetof(struct nl_addrs, _field)
+static struct snl_attr_parser ap_table_test_addrs[] = {
+	{ .type = PF_TAS_ASTATS_COUNT, .off = _OUT(total_count), .cb = snl_attr_get_uint32 },
+	{ .type = PF_TAS_ADDR, .off = 0, .cb = snl_attr_get_pfr_addrs },
+};
+#undef _OUT
+SNL_DECLARE_PARSER(table_test_addrs_parser, struct genlmsghdr, snl_f_p_empty, ap_table_test_addrs);
+
 int
 pfctl_get_astats(struct pfctl_handle *h, const struct pfr_table *tbl,
     struct pfr_astats *as, int *size, int flags)
@@ -3967,6 +3711,9 @@ pfctl_clr_astats(struct pfctl_handle *h, const struct pfr_table *tbl,
 	int partial_zeroed;
 	int chunk_size;
 
+	if (nzero)
+		*nzero = 0;
+
 	do {
 		chunk_size = MIN(size - off, 256);
 		ret = _pfctl_clr_astats(h, tbl, &addrs[off], chunk_size,
@@ -3989,7 +3736,7 @@ _pfctl_test_addrs(struct pfctl_handle *h, const struct pfr_table *tbl,
 	struct snl_errmsg_data e = {};
 	struct nlmsghdr *hdr;
 	uint32_t seq_id;
-	struct nl_astats attrs;
+	struct nl_addrs attrs = { .addrs = addrs, .max = size };
 
 	snl_init_writer(&h->ss, &nw);
 	hdr = snl_create_genl_msg_request(&nw, h->family_id,
@@ -4013,7 +3760,7 @@ _pfctl_test_addrs(struct pfctl_handle *h, const struct pfr_table *tbl,
 	}
 
 	while ((hdr = snl_read_reply_multi(&h->ss, seq_id, &e)) != NULL) {
-		if (! snl_parse_nlmsg(&h->ss, hdr, &table_astats_parser, &attrs))
+		if (! snl_parse_nlmsg(&h->ss, hdr, &table_test_addrs_parser, &attrs))
 			continue;
 	}
 
@@ -4045,6 +3792,106 @@ pfctl_test_addrs(struct pfctl_handle *h, const struct pfr_table *tbl,
 			break;
 		if (nmatch)
 			*nmatch += partial_match;
+		off += chunk_size;
+	} while (off < size);
+
+	return (ret);
+}
+
+struct nl_ina_define {
+	uint32_t nadd;
+	uint32_t naddr;
+};
+
+#define _OUT(_field)	offsetof(struct nl_ina_define, _field)
+static struct snl_attr_parser ap_ina_define[] = {
+	{ .type = PF_ID_NADD, .off = _OUT(nadd), .cb = snl_attr_get_uint32 },
+	{ .type = PF_ID_NADDR, .off = _OUT(naddr), .cb = snl_attr_get_uint32 },
+};
+#undef _OUT
+SNL_DECLARE_PARSER(ina_define_parser, struct genlmsghdr, snl_f_p_empty, ap_ina_define);
+
+static int
+_pfctl_ina_define(struct pfctl_handle *h, struct pfr_table *tbl,
+    struct pfr_addr *addr, int size, int *nadd, int *naddr,
+    int ticket, int flags, bool append)
+{
+	struct snl_writer nw;
+	struct snl_errmsg_data e = {};
+	struct nlmsghdr *hdr;
+	struct nl_ina_define attrs = {};
+	uint32_t seq_id;
+
+	assert(size <= 256);
+
+	snl_init_writer(&h->ss, &nw);
+	hdr = snl_create_genl_msg_request(&nw, h->family_id,
+	    PFNL_CMD_INA_DEFINE);
+
+	snl_add_msg_attr_table(&nw, PF_ID_TABLE, tbl);
+	snl_add_msg_attr_u32(&nw, PF_ID_TICKET, ticket);
+	snl_add_msg_attr_u32(&nw, PF_ID_FLAGS, flags);
+	snl_add_msg_attr_bool(&nw, PF_ID_APPEND, append);
+	for (int i = 0; i < size; i++)
+		snl_add_msg_attr_pfr_addr(&nw, PF_ID_ADDR, &addr[i]);
+
+	if ((hdr = snl_finalize_msg(&nw)) == NULL) {
+		e.error = ENXIO;
+		goto out;
+	}
+
+	seq_id = hdr->nlmsg_seq;
+
+	if (! snl_send_message(&h->ss, hdr)) {
+		e.error = ENXIO;
+		goto out;
+	}
+
+	while ((hdr = snl_read_reply_multi(&h->ss, seq_id, &e)) != NULL) {
+		if (! snl_parse_nlmsg(&h->ss, hdr, &ina_define_parser, &attrs))
+			continue;
+	}
+
+	if (nadd)
+		*nadd = attrs.nadd;
+	if (naddr)
+		*naddr = attrs.naddr;
+
+out:
+	snl_clear_lb(&h->ss);
+	return (e.error);
+}
+
+int
+pfctl_ina_define(struct pfctl_handle *h, struct pfr_table *tbl,
+    struct pfr_addr *addr, int size, int *nadd, int *naddr,
+    int ticket, int flags)
+{
+	int ret;
+	int off = 0;
+	int partial_add, partial_addr;
+	int chunk_size;
+
+	if (nadd)
+		*nadd = 0;
+	if (naddr)
+		*naddr = 0;
+
+	/*
+	 * The addresses go in chunks.  The first one defines the table, the
+	 * others add to it; without that, each would define it anew and
+	 * only the last would be left.
+	 */
+	do {
+		chunk_size = MIN(size - off, 256);
+		ret = _pfctl_ina_define(h, tbl, &addr[off], chunk_size,
+		    &partial_add, &partial_addr, ticket, flags, off > 0);
+		if (ret != 0)
+			break;
+		if (nadd)
+			*nadd += partial_add;
+		if (naddr)
+			*naddr += partial_addr;
 		off += chunk_size;
 	} while (off < size);
 
@@ -4381,6 +4228,340 @@ pfctl_source_clear(struct pfctl_handle *h, struct pfctl_source_clear *kill)
 out:
 	snl_clear_lb(&h->ss);
 	return (e.error);
+}
+
+int
+pfctl_flush_fingerprints(struct pfctl_handle *h)
+{
+	struct snl_writer nw;
+	struct snl_errmsg_data e = {};
+	struct nlmsghdr *hdr;
+	uint32_t seq_id;
+
+	snl_init_writer(&h->ss, &nw);
+	hdr = snl_create_genl_msg_request(&nw, h->family_id,
+	    PFNL_CMD_OSFP_FLUSH);
+
+	if ((hdr = snl_finalize_msg(&nw)) == NULL) {
+		e.error = ENXIO;
+		goto out;
+	}
+
+	seq_id = hdr->nlmsg_seq;
+
+	if (! snl_send_message(&h->ss, hdr)) {
+		e.error = ENXIO;
+		goto out;
+	}
+
+	while ((hdr = snl_read_reply_multi(&h->ss, seq_id, &e)) != NULL) {
+	}
+
+out:
+	snl_clear_lb(&h->ss);
+	return (e.error);
+}
+
+#define _OUT(_field)	offsetof(struct pf_osfp_ioctl, _field)
+static struct snl_attr_parser ap_osfp[] = {
+	{ .type = PF_OFP_IDX, .off = _OUT(fp_getnum), .cb = snl_attr_get_uint32 },
+	{ .type = PF_OFP_OS_OS, .off = _OUT(fp_os.fp_os), .cb = snl_attr_get_uint32 },
+	{ .type = PF_OFP_OS_ENFLAGS, .off = _OUT(fp_os.fp_enflags), .cb = snl_attr_get_uint32 },
+	{ .type = PF_OFP_OS_CLASS, .off = _OUT(fp_os.fp_class_nm), .arg_u32 = PF_OSFP_LEN, .cb = snl_attr_copy_string},
+	{ .type = PF_OFP_OS_VERSION, .off = _OUT(fp_os.fp_version_nm), .arg_u32 = PF_OSFP_LEN, .cb = snl_attr_copy_string },
+	{ .type = PF_OFP_OS_SUBTYPE, .off = _OUT(fp_os.fp_subtype_nm), .arg_u32 = PF_OSFP_LEN, .cb = snl_attr_copy_string },
+	{ .type = PF_OFP_TCPOPTS, .off = _OUT(fp_tcpopts), .cb = snl_attr_get_uint64 },
+	{ .type = PF_OFP_WSIZE, .off = _OUT(fp_wsize), .cb = snl_attr_get_uint16 },
+	{ .type = PF_OFP_PSIZE, .off = _OUT(fp_psize), .cb = snl_attr_get_uint16 },
+	{ .type = PF_OFP_MSS, .off = _OUT(fp_mss), .cb = snl_attr_get_uint16 },
+	{ .type = PF_OFP_FLAGS, .off = _OUT(fp_flags), .cb = snl_attr_get_uint16 },
+	{ .type = PF_OFP_OPTCNT, .off = _OUT(fp_optcnt), .cb = snl_attr_get_uint8 },
+	{ .type = PF_OFP_WSCALE, .off = _OUT(fp_wscale), .cb = snl_attr_get_uint8 },
+	{ .type = PF_OFP_TTL, .off = _OUT(fp_ttl), .cb = snl_attr_get_uint8 },
+};
+#undef _OUT
+SNL_DECLARE_PARSER(osfp_parser, struct genlmsghdr, snl_f_p_empty, ap_osfp);
+
+int
+pfctl_get_fingerprint(struct pfctl_handle *h, int idx, struct pf_osfp_ioctl *fp)
+{
+	struct snl_writer nw;
+	struct snl_errmsg_data e = {};
+	struct nlmsghdr *hdr;
+	uint32_t seq_id;
+
+	snl_init_writer(&h->ss, &nw);
+	hdr = snl_create_genl_msg_request(&nw, h->family_id,
+	    PFNL_CMD_OSFP_GET);
+
+	snl_add_msg_attr_u32(&nw, PF_OFP_IDX, idx);
+
+	if ((hdr = snl_finalize_msg(&nw)) == NULL) {
+		e. error = ENXIO;
+		goto out;
+	}
+
+	seq_id = hdr->nlmsg_seq;
+
+	if (! snl_send_message(&h->ss, hdr)) {
+		e.error = ENXIO;
+		goto out;
+	}
+
+	while ((hdr = snl_read_reply_multi(&h->ss, seq_id, &e)) != NULL) {
+		if (! snl_parse_nlmsg(&h->ss, hdr, &osfp_parser, fp))
+			continue;
+	}
+
+out:
+	snl_clear_lb(&h->ss);
+	return (e.error);
+}
+
+int
+pfctl_add_fingerprint(struct pfctl_handle *h, struct pf_osfp_ioctl *fp)
+{
+	struct snl_writer nw;
+	struct snl_errmsg_data e = {};
+	struct nlmsghdr *hdr;
+	uint32_t seq_id;
+
+	snl_init_writer(&h->ss, &nw);
+	hdr = snl_create_genl_msg_request(&nw, h->family_id,
+	    PFNL_CMD_OSFP_ADD);
+
+	snl_add_msg_attr_u32(&nw, PF_OFP_OS_OS, fp->fp_os.fp_os);
+	snl_add_msg_attr_u32(&nw, PF_OFP_OS_ENFLAGS, fp->fp_os.fp_enflags);
+	snl_add_msg_attr_string(&nw, PF_OFP_OS_CLASS, fp->fp_os.fp_class_nm);
+	snl_add_msg_attr_string(&nw, PF_OFP_OS_VERSION, fp->fp_os.fp_version_nm);
+	snl_add_msg_attr_string(&nw, PF_OFP_OS_SUBTYPE, fp->fp_os.fp_subtype_nm);
+	snl_add_msg_attr_u64(&nw, PF_OFP_TCPOPTS, fp->fp_tcpopts);
+	snl_add_msg_attr_u16(&nw, PF_OFP_WSIZE, fp->fp_wsize);
+	snl_add_msg_attr_u16(&nw, PF_OFP_PSIZE, fp->fp_psize);
+	snl_add_msg_attr_u16(&nw, PF_OFP_MSS, fp->fp_mss);
+	snl_add_msg_attr_u16(&nw, PF_OFP_FLAGS, fp->fp_flags);
+	snl_add_msg_attr_u8(&nw, PF_OFP_OPTCNT, fp->fp_optcnt);
+	snl_add_msg_attr_u8(&nw, PF_OFP_WSCALE, fp->fp_wscale);
+	snl_add_msg_attr_u8(&nw, PF_OFP_TTL, fp->fp_ttl);
+
+	if ((hdr = snl_finalize_msg(&nw)) == NULL) {
+		e. error = ENXIO;
+		goto out;
+	}
+
+	seq_id = hdr->nlmsg_seq;
+
+	if (! snl_send_message(&h->ss, hdr)) {
+		e.error = ENXIO;
+		goto out;
+	}
+
+	while ((hdr = snl_read_reply_multi(&h->ss, seq_id, &e)) != NULL) {
+	}
+
+out:
+	snl_clear_lb(&h->ss);
+	return (e.error);
+}
+
+struct pfctl_trans_e {
+	int rs_num;
+	char anchor[MAXPATHLEN];
+	uint32_t ticket;
+	TAILQ_ENTRY(pfctl_trans_e) entry;
+};
+
+struct pfctl_trans {
+	struct pfctl_trans_e tmp;
+	TAILQ_HEAD(, pfctl_trans_e) elms;
+};
+
+struct pfctl_trans *
+pfctl_trans_alloc(void)
+{
+	struct pfctl_trans *t = malloc(sizeof(struct pfctl_trans));
+
+	bzero(t, sizeof(*t));
+
+	TAILQ_INIT(&t->elms);
+
+	return (t);
+}
+
+void
+pfctl_trans_free(struct pfctl_trans *t)
+{
+	struct pfctl_trans_e *e, *et;
+
+	TAILQ_FOREACH_SAFE(e, &t->elms, entry, et)
+		free(e);
+
+	free(t);
+}
+
+size_t
+pfctl_trans_size(struct pfctl_trans *t)
+{
+	struct pfctl_trans_e *e;
+	size_t s = 0;
+
+	TAILQ_FOREACH(e, &t->elms, entry)
+		s++;
+
+	return (s);
+}
+
+int
+pfctl_trans_add(struct pfctl_trans *t, int rs_num, const char *anchor)
+{
+	struct pfctl_trans_e *e;
+
+	e = malloc(sizeof(*e));
+	if (e == NULL)
+		return (ENOMEM);
+
+	e->rs_num = rs_num;
+	e->ticket = 0;
+	strlcpy(e->anchor, anchor, sizeof(e->anchor));
+
+	TAILQ_INSERT_TAIL(&t->elms, e, entry);
+
+	return (0);
+}
+
+uint32_t
+pfctl_get_ticket(struct pfctl_trans *t, int rs_num, const char *anchor)
+{
+	struct pfctl_trans_e *e;
+
+	TAILQ_FOREACH(e, &t->elms, entry) {
+		if (e->rs_num != rs_num)
+			continue;
+		if (strcmp(e->anchor, anchor) != 0)
+			continue;
+
+		return (e->ticket);
+	}
+
+	return (-1);
+}
+
+static void
+snl_add_msg_attr_trans_e(struct snl_writer *nw, uint32_t type,
+    const struct pfctl_trans_e *e)
+{
+	int off = snl_add_msg_attr_nested(nw, type);
+
+	snl_add_msg_attr_u32(nw, PF_TE_RULESET_NUM, e->rs_num);
+	snl_add_msg_attr_string(nw, PF_TE_ANCHOR, e->anchor);
+	snl_add_msg_attr_u32(nw, PF_TE_TICKET, e->ticket);
+
+	snl_end_attr_nested(nw, off);
+}
+
+#define _OUT(_field)	offsetof(struct pfctl_trans_e, _field)
+static const struct snl_attr_parser ap_trans_e[] = {
+	{ .type = PF_TE_RULESET_NUM, .off = _OUT(rs_num), .cb = snl_attr_get_uint32 },
+	{ .type = PF_TE_ANCHOR, .off = _OUT(anchor), .arg_u32 = MAXPATHLEN, .cb = snl_attr_copy_string },
+	{ .type = PF_TE_TICKET, .off = _OUT(ticket), .cb = snl_attr_get_uint32 },
+};
+#undef _OUT
+
+static bool
+_pfctl_trans_e_post(struct snl_state *ss, void *target)
+{
+	struct pfctl_trans *t = (struct pfctl_trans *)target;
+	struct pfctl_trans_e *e;
+
+	(void)ss;
+
+	TAILQ_FOREACH(e, &t->elms, entry) {
+		if (e->rs_num != t->tmp.rs_num)
+			continue;
+		if (strcmp(e->anchor, t->tmp.anchor) != 0)
+			continue;
+		e->ticket = t->tmp.ticket;
+		return (true);
+	}
+
+	e = malloc(sizeof(*e));
+	if (! e)
+		return (false);
+
+	memcpy(e, &t->tmp, sizeof(*e));
+
+	TAILQ_INSERT_TAIL(&t->elms, e, entry);
+
+	return (true);
+}
+
+SNL_DECLARE_ATTR_PARSER_EXT(trans_e_parser, 0, ap_trans_e, _pfctl_trans_e_post);
+
+static struct snl_attr_parser ap_trans[] = {
+	{ .type = PF_TR_TRANS, .arg = &trans_e_parser, .cb = snl_attr_get_nested },
+};
+SNL_DECLARE_PARSER(trans_parser, struct genlmsghdr, snl_f_p_empty, ap_trans);
+
+static int
+_pfctl_trans(struct pfctl_handle *h, struct pfctl_trans *t, size_t off, int cmd)
+{
+	struct snl_writer nw;
+	struct snl_errmsg_data e = {};
+	struct nlmsghdr *hdr;
+	struct pfctl_trans_e *te;
+	uint32_t seq_id;
+
+	snl_init_writer(&h->ss, &nw);
+	hdr = snl_create_genl_msg_request(&nw, h->family_id,
+	    cmd);
+
+	snl_add_msg_attr_u32(&nw, PF_TR_UNSPEC, 0);
+	TAILQ_FOREACH(te, &t->elms, entry) {
+		if (off) {
+			off--;
+			continue;
+		}
+
+		snl_add_msg_attr_trans_e(&nw, PF_TR_TRANS, te);
+	}
+
+	if ((hdr = snl_finalize_msg(&nw)) == NULL) {
+		e.error = ENXIO;
+		goto out;
+	}
+	seq_id = hdr->nlmsg_seq;
+
+	if (! snl_send_message(&h->ss, hdr)) {
+		e.error = ENXIO;
+		goto out;
+	}
+
+	while ((hdr = snl_read_reply_multi(&h->ss, seq_id, &e)) != NULL) {
+		if (! snl_parse_nlmsg(&h->ss, hdr, &trans_parser, t))
+			continue;
+	}
+
+out:
+	snl_clear_lb(&h->ss);
+	return (e.error);
+}
+
+int
+pfctl_trans_begin(struct pfctl_handle *h, struct pfctl_trans *t, size_t off)
+{
+	return (_pfctl_trans(h, t, off, PFNL_CMD_BEGIN));
+}
+
+int
+pfctl_trans_commit(struct pfctl_handle *h, struct pfctl_trans *t, size_t off)
+{
+	return (_pfctl_trans(h, t, off, PFNL_CMD_COMMIT));
+}
+
+int
+pfctl_trans_rollback(struct pfctl_handle *h, struct pfctl_trans *t, size_t off)
+{
+	return (_pfctl_trans(h, t, off, PFNL_CMD_ROLLBACK));
 }
 
 static const struct snl_hdr_parser *all_parsers[] = {

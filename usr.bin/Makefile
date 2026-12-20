@@ -70,7 +70,6 @@ SUBDIR=	apply \
 	leave \
 	less \
 	lessecho \
-	lesskey \
 	limits \
 	locale \
 	localedef \
@@ -114,6 +113,7 @@ SUBDIR=	apply \
 	printenv \
 	printf \
 	proccontrol \
+	procfdcat \
 	procstat \
 	protect \
 	rctl \

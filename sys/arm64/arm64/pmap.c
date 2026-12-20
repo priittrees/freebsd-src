@@ -154,6 +154,7 @@
 #include <machine/md_var.h>
 #include <machine/pcb.h>
 #include <machine/rsi.h>
+#include <machine/sysinsn.h>
 
 #ifdef NUMA
 #define	PMAP_MEMDOM	MAXMEMDOM
@@ -241,19 +242,8 @@ page_to_pmdp(vm_page_t m)
 	    pmap_l2_pindex(VM_PAGE_TO_PHYS(m)) - pmap_l2_pindex(seg->start));
 }
 
-#define	pa_to_pvh(pa)	(&(pa_to_pmdp(pa)->pv_page))
 #define	page_to_pvh(m)	(&(page_to_pmdp(m)->pv_page))
-
-#define	PHYS_TO_PV_LIST_LOCK(pa)	({			\
-	struct pmap_large_md_page *_pvd;			\
-	struct rwlock *_lock;					\
-	_pvd = _pa_to_pmdp(pa);					\
-	if (__predict_false(_pvd == NULL))			\
-		_lock = &pv_dummy_large.pv_lock;		\
-	else							\
-		_lock = &(_pvd->pv_lock);			\
-	_lock;							\
-})
+#define	pvd_to_pvh(pvd)	(&(pvd)->pv_page)
 
 static struct rwlock *
 VM_PAGE_TO_PV_LIST_LOCK(vm_page_t m)
@@ -276,8 +266,8 @@ VM_PAGE_TO_PV_LIST_LOCK(vm_page_t m)
 	}						\
 } while (0)
 
-#define	CHANGE_PV_LIST_LOCK_TO_PHYS(lockp, pa)		\
-			CHANGE_PV_LIST_LOCK(lockp, PHYS_TO_PV_LIST_LOCK(pa))
+#define	CHANGE_PV_LIST_LOCK_TO_PVD(lockp, pvd)		\
+			CHANGE_PV_LIST_LOCK(lockp, &(pvd)->pv_lock)
 
 #define	CHANGE_PV_LIST_LOCK_TO_VM_PAGE(lockp, m)	\
 			CHANGE_PV_LIST_LOCK(lockp, VM_PAGE_TO_PV_LIST_LOCK(m))
@@ -307,6 +297,12 @@ static pt_entry_t *cmap1_pte;
  * as a software managed bit.
  */
 #define	ATTR_SW_DBM	ATTR_DBM
+
+/*
+ * The machine-dependent page flag records that the icache is synchronized
+ * with a managed page's contents.
+ */
+#define	PGA_ICACHE_SYNCED	PGA_PMAP_PRIV1
 
 struct pmap kernel_pmap_store;
 
@@ -453,6 +449,17 @@ void (*pmap_stage2_invalidate_all)(uint64_t);
 #define	TLBI_VA_MASK			((1ul << 44) - 1)
 #define	TLBI_VA(addr)			(((addr) >> TLBI_VA_SHIFT) & TLBI_VA_MASK)
 
+#define TLBI_VA_TTL_SHIFT		44
+#if PAGE_SIZE == PAGE_SIZE_4K
+#define TLBI_VA_TTL(ttl)		((((ttl) != TLBI_TTL_UNKNOWN) ? \
+					    (0x4ul | (ttl)) : 0) << \
+					    TLBI_VA_TTL_SHIFT)
+#elif PAGE_SIZE == PAGE_SIZE_16K
+#define TLBI_VA_TTL(ttl)		((((ttl) != TLBI_TTL_UNKNOWN) ? \
+					    (0x8ul | (ttl)) : 0) << \
+					    TLBI_VA_TTL_SHIFT)
+#endif
+
 /*
  * The operand to a range-based TLBI instruction has the following fields:
  *
@@ -484,6 +491,8 @@ void (*pmap_stage2_invalidate_all)(uint64_t);
 #define	TLBI_RANGE_VA_SHIFT()		(pmap_lpa_enabled ? 16 : PAGE_SHIFT)
 
 #define	TLBI_RANGE_BADDR_MASK		((1ul << 37) - 1)
+#define	TLBI_RANGE_TTL_SHIFT		37
+#define TLBI_RANGE_TTL(ttl)		((u_long)(ttl) << TLBI_RANGE_TTL_SHIFT)
 #define	TLBI_RANGE_NUM_SHIFT		39
 #define	TLBI_RANGE_SCALE_SHIFT		44
 #define	TLBI_RANGE_TG_SHIFT		46
@@ -493,6 +502,12 @@ void (*pmap_stage2_invalidate_all)(uint64_t);
 
 #define	TLBI_RANGE_UNIT_SHIFT(scale)	(5 * (scale) + 1)
 #define	TLBI_RANGE_UNIT(scale)		(1ul << TLBI_RANGE_UNIT_SHIFT(scale))
+
+/* Will need modifying when LPA2 support added (L0) */
+#define TLBI_TTL_UNKNOWN		(0ul)
+#define TLBI_TTL_L1			(1ul)
+#define TLBI_TTL_L2			(2ul)
+#define TLBI_TTL_L3			(3ul)
 
 /*
  * The largest scale such that a unit fits within the given number of pages,
@@ -510,9 +525,9 @@ void (*pmap_stage2_invalidate_all)(uint64_t);
 #error Unsupported page size
 #endif
 
-#define	TLBI_RANGE_FIELDS(va, va_shift, num, scale)			\
+#define	TLBI_RANGE_FIELDS(va, va_shift, num, scale, ttl)		\
 	(TLBI_RANGE_TG | ((u_long)(scale) << TLBI_RANGE_SCALE_SHIFT) |	\
-	((u_long)(num) << TLBI_RANGE_NUM_SHIFT) |			\
+	((u_long)(num) << TLBI_RANGE_NUM_SHIFT) | TLBI_RANGE_TTL(ttl) |	\
 	(((va) >> (va_shift)) & TLBI_RANGE_BADDR_MASK))
 
 static bool __read_frequently pmap_tlbi_range_support = false;
@@ -527,6 +542,8 @@ SYSCTL_INT(_vm_pmap, OID_AUTO, superpages_enabled,
  * allows pmap to mark pages as guarded with ATTR_S1_GP.
  */
 __read_mostly static bool pmap_bti_support = false;
+
+__read_mostly static bool pmap_ttl_support = false;
 
 /*
  * Internal flags for pmap_enter()'s helper functions.
@@ -1791,7 +1808,7 @@ pmap_dbm_has_errata(const struct cpu_feat *feat __unused, u_int midr,
 	}
 
 	/* Disable on Cortex-A510 for erratum 2051678 - r0p0 to r0p2 */
-	if (midr_check_var_part_range(midr, CPU_IMPL_ARM, CPU_PART_CORTEX_A510,
+	if (midr_check_var_rev_range(midr, CPU_IMPL_ARM, CPU_PART_CORTEX_A510,
 	    0, 0, 0, 2)) {
 		static u_int errata_id = 2051678;
 
@@ -1897,7 +1914,7 @@ pmap_multiple_tlbi_check(const struct cpu_feat *feat __unused, u_int midr)
 	 * Present in r0p0 - r1p1
 	 * Fixed in r1p2
 	 */
-	if (midr_check_var_part_range(midr, CPU_IMPL_ARM, CPU_PART_CORTEX_A510,
+	if (midr_check_var_rev_range(midr, CPU_IMPL_ARM, CPU_PART_CORTEX_A510,
 	    0, 0, 1, 1))
 		return (FEAT_DEFAULT_DISABLE);
 
@@ -2097,26 +2114,18 @@ static __inline void
 pmap_s1_invalidate_range_kernel(uint64_t r, bool final_only)
 {
 	if (final_only)
-		__asm __volatile(".arch_extension tlb-rmi	\n"
-		    "tlbi rvaale1is, %0				\n"
-		    ".arch_extension notlb-rmi" : : "r" (r));
+		tlbi_rvaale1is(r);
 	else
-		__asm __volatile(".arch_extension tlb-rmi	\n"
-		    "tlbi rvaae1is, %0				\n"
-		    ".arch_extension notlb-rmi" : : "r" (r));
+		tlbi_rvaae1is(r);
 }
 
 static __inline void
 pmap_s1_invalidate_range_user(uint64_t r, bool final_only)
 {
 	if (final_only)
-		__asm __volatile(".arch_extension tlb-rmi	\n"
-		    "tlbi rvale1is, %0				\n"
-		    ".arch_extension notlb-rmi" : : "r" (r));
+		tlbi_rvale1is(r);
 	else
-		__asm __volatile(".arch_extension tlb-rmi	\n"
-		    "tlbi rvae1is, %0				\n"
-		    ".arch_extension notlb-rmi" : : "r" (r));
+		tlbi_rvae1is(r);
 }
 
 /*
@@ -2124,7 +2133,7 @@ pmap_s1_invalidate_range_user(uint64_t r, bool final_only)
  * for the specified virtual address in the given virtual address space.
  */
 static __inline void
-pmap_s1_invalidate_page(pmap_t pmap, vm_offset_t va, bool final_only)
+pmap_s1_invalidate_page(pmap_t pmap, vm_offset_t va, bool final_only, int ttl)
 {
 	uint64_t r;
 
@@ -2132,6 +2141,8 @@ pmap_s1_invalidate_page(pmap_t pmap, vm_offset_t va, bool final_only)
 
 	dsb(ishst);
 	r = TLBI_VA(va);
+	if (pmap_ttl_support)
+		r |= TLBI_VA_TTL(ttl);
 	if (pmap == kernel_pmap) {
 		pmap_s1_invalidate_kernel(r, final_only);
 	} else {
@@ -2146,6 +2157,33 @@ pmap_s1_invalidate_page(pmap_t pmap, vm_offset_t va, bool final_only)
 	isb();
 }
 
+/*
+ * Invalidates any cached final-level TLB entry for the specified virtual
+ * address in the given virtual address space, but only on the current
+ * processor.
+ *
+ * The pmap_multiple_tlbi errata only affect broadcast invalidations.
+ */
+static __inline void
+pmap_s1_invalidate_page_local(pmap_t pmap, vm_offset_t va, int ttl)
+{
+	uint64_t r;
+
+	PMAP_ASSERT_STAGE1(pmap);
+	dsb(nshst);
+	r = TLBI_VA(va);
+	if (pmap_ttl_support)
+		r |= TLBI_VA_TTL(ttl);
+	if (pmap == kernel_pmap) {
+		__asm __volatile("tlbi vaale1, %0" : : "r" (r));
+	} else {
+		r |= ASID_TO_OPERAND(COOKIE_TO_ASID(pmap->pm_cookie));
+		__asm __volatile("tlbi vale1, %0" : : "r" (r));
+	}
+	dsb(nsh);
+	isb();
+}
+
 static __inline void
 pmap_s2_invalidate_page(pmap_t pmap, vm_offset_t va, bool final_only)
 {
@@ -2156,10 +2194,10 @@ pmap_s2_invalidate_page(pmap_t pmap, vm_offset_t va, bool final_only)
 }
 
 static __inline void
-pmap_invalidate_page(pmap_t pmap, vm_offset_t va, bool final_only)
+pmap_invalidate_page(pmap_t pmap, vm_offset_t va, bool final_only, int ttl)
 {
 	if (pmap->pm_stage == PM_STAGE1)
-		pmap_s1_invalidate_page(pmap, va, final_only);
+		pmap_s1_invalidate_page(pmap, va, final_only, ttl);
 	else
 		pmap_s2_invalidate_page(pmap, va, final_only);
 }
@@ -2178,9 +2216,9 @@ pmap_invalidate_page(pmap_t pmap, vm_offset_t va, bool final_only)
 static __always_inline void
 pmap_s1_invalidate_loop(vm_offset_t sva, vm_offset_t eva, vm_offset_t stride,
     int va_shift, vm_offset_t va_mask, uint64_t asid, bool kernel,
-    bool final_only)
+    bool final_only, int ttl)
 {
-	uint64_t units;
+	uint64_t r, units;
 	vm_size_t pages;
 	int scale, unit_shift;
 
@@ -2195,21 +2233,22 @@ pmap_s1_invalidate_loop(vm_offset_t sva, vm_offset_t eva, vm_offset_t stride,
 				if (kernel)
 					pmap_s1_invalidate_range_kernel(asid |
 					    TLBI_RANGE_FIELDS(va, va_shift,
-					    units - 1, scale), final_only);
+					    units - 1, scale, ttl), final_only);
 				else
 					pmap_s1_invalidate_range_user(asid |
 					    TLBI_RANGE_FIELDS(va, va_shift,
-					    units - 1, scale), final_only);
+					    units - 1, scale, ttl), final_only);
 				va += ptoa(units << unit_shift);
 				continue;
 			}
 		}
+		r = asid | TLBI_VA(va);
+		if (pmap_ttl_support)
+			r |= TLBI_VA_TTL(ttl);
 		if (kernel)
-			pmap_s1_invalidate_kernel(asid | TLBI_VA(va),
-			    final_only);
+			pmap_s1_invalidate_kernel(r, final_only);
 		else
-			pmap_s1_invalidate_user(asid | TLBI_VA(va),
-			    final_only);
+			pmap_s1_invalidate_user(r, final_only);
 		va += stride;
 	}
 }
@@ -2220,7 +2259,7 @@ pmap_s1_invalidate_loop(vm_offset_t sva, vm_offset_t eva, vm_offset_t stride,
  */
 static __inline void
 pmap_s1_invalidate_strided(pmap_t pmap, vm_offset_t sva, vm_offset_t eva,
-    vm_offset_t stride, bool final_only)
+    vm_offset_t stride, bool final_only, int ttl)
 {
 	uint64_t asid;
 	vm_offset_t va_mask;
@@ -2233,11 +2272,11 @@ pmap_s1_invalidate_strided(pmap_t pmap, vm_offset_t sva, vm_offset_t eva,
 	dsb(ishst);
 	if (pmap == kernel_pmap) {
 		pmap_s1_invalidate_loop(sva, eva, stride, va_shift, va_mask,
-		    0, true, final_only);
+		    0, true, final_only, ttl);
 	} else {
 		asid = ASID_TO_OPERAND(COOKIE_TO_ASID(pmap->pm_cookie));
 		pmap_s1_invalidate_loop(sva, eva, stride, va_shift, va_mask,
-		    asid, false, final_only);
+		    asid, false, final_only, ttl);
 	}
 	if (pmap_multiple_tlbi) {
 		dsb(ish);
@@ -2253,9 +2292,9 @@ pmap_s1_invalidate_strided(pmap_t pmap, vm_offset_t sva, vm_offset_t eva,
  */
 static __inline void
 pmap_s1_invalidate_range(pmap_t pmap, vm_offset_t sva, vm_offset_t eva,
-    bool final_only)
+    bool final_only, int ttl)
 {
-	pmap_s1_invalidate_strided(pmap, sva, eva, L3_SIZE, final_only);
+	pmap_s1_invalidate_strided(pmap, sva, eva, L3_SIZE, final_only, ttl);
 }
 
 static __inline void
@@ -2269,10 +2308,10 @@ pmap_s2_invalidate_range(pmap_t pmap, vm_offset_t sva, vm_offset_t eva,
 
 static __inline void
 pmap_invalidate_range(pmap_t pmap, vm_offset_t sva, vm_offset_t eva,
-    bool final_only)
+    bool final_only, int ttl)
 {
 	if (pmap->pm_stage == PM_STAGE1)
-		pmap_s1_invalidate_range(pmap, sva, eva, final_only);
+		pmap_s1_invalidate_range(pmap, sva, eva, final_only, ttl);
 	else
 		pmap_s2_invalidate_range(pmap, sva, eva, final_only);
 }
@@ -2679,7 +2718,8 @@ pmap_kenter(vm_offset_t sva, vm_size_t size, vm_paddr_t pa, int mode)
 		size -= PAGE_SIZE;
 	}
 	if ((old_l3e & ATTR_DESCR_VALID) != 0)
-		pmap_s1_invalidate_range(kernel_pmap, sva, va, true);
+		pmap_s1_invalidate_range(kernel_pmap, sva, va, true,
+		    TLBI_TTL_L3);
 	else {
 		/*
 		 * Because the old entries were invalid and the new mappings
@@ -2708,7 +2748,7 @@ pmap_kremove(vm_offset_t va)
 	KASSERT((pmap_load(pte) & ATTR_CONTIGUOUS) == 0,
 	    ("pmap_kremove: unexpected ATTR_CONTIGUOUS"));
 	pmap_clear(pte);
-	pmap_s1_invalidate_page(kernel_pmap, va, true);
+	pmap_s1_invalidate_page(kernel_pmap, va, true, TLBI_TTL_L3);
 }
 
 /*
@@ -2742,10 +2782,11 @@ pmap_kremove_device(vm_offset_t sva, vm_size_t size)
 
 			if (va != sva) {
 				pmap_s1_invalidate_range(kernel_pmap, sva, va,
-				    true);
+				    true, TLBI_TTL_L3);
 			}
 			pmap_clear(ptep);
-			pmap_s1_invalidate_page(kernel_pmap, va, true);
+			pmap_s1_invalidate_page(kernel_pmap, va, true,
+			    TLBI_TTL_L2);
 			PMAP_LOCK(kernel_pmap);
 			pmap_remove_kernel_l2(kernel_pmap, ptep, va);
 			PMAP_UNLOCK(kernel_pmap);
@@ -2780,7 +2821,8 @@ pmap_kremove_device(vm_offset_t sva, vm_size_t size)
 		}
 	}
 	if (va != sva)
-		pmap_s1_invalidate_range(kernel_pmap, sva, va, true);
+		pmap_s1_invalidate_range(kernel_pmap, sva, va, true,
+		    TLBI_TTL_L3);
 }
 
 /*
@@ -2839,7 +2881,7 @@ pmap_qenter(void *sva, vm_page_t *ma, int count)
 	}
 	if ((old_l3e & ATTR_DESCR_VALID) != 0)
 		pmap_s1_invalidate_range(kernel_pmap, (vm_offset_t)sva, va,
-		    true);
+		    true, TLBI_TTL_L3);
 	else {
 		/*
 		 * Because the old entries were invalid and the new mappings
@@ -2873,7 +2915,8 @@ pmap_qremove(void *sva, int count)
 
 		va += PAGE_SIZE;
 	}
-	pmap_s1_invalidate_range(kernel_pmap, (vm_offset_t)sva, va, true);
+	pmap_s1_invalidate_range(kernel_pmap, (vm_offset_t)sva, va, true,
+	    TLBI_TTL_L3);
 }
 
 /***************************************************
@@ -2960,7 +3003,7 @@ _pmap_unwire_l3(pmap_t pmap, vm_offset_t va, vm_page_t m, struct spglist *free)
 		l1pg = PTE_TO_VM_PAGE(tl0);
 		pmap_unwire_l3(pmap, va, l1pg, free);
 	}
-	pmap_invalidate_page(pmap, va, false);
+	pmap_invalidate_page(pmap, va, false, TLBI_TTL_UNKNOWN);
 
 	/*
 	 * Put page on a list so that it is released after
@@ -3154,11 +3197,14 @@ _pmap_alloc_l3(pmap_t pmap, vm_pindex_t ptepindex, struct rwlock **lockp)
 		 * and userspace memory as not executable from the kernel.
 		 * This has been done for the bootstrap L0 entries in
 		 * locore.S.
+		 * This only applies to stage1.
 		 */
-		if (pmap == kernel_pmap)
-			l0e |= TATTR_UXN_TABLE | TATTR_AP_TABLE_NO_EL0;
-		else
-			l0e |= TATTR_PXN_TABLE;
+		if (pmap->pm_stage == PM_STAGE1) {
+			if (pmap == kernel_pmap)
+				l0e |= TATTR_UXN_TABLE | TATTR_AP_TABLE_NO_EL0;
+			else
+				l0e |= TATTR_PXN_TABLE;
+		}
 		pmap_store(l0p, l0e);
 	} else if (ptepindex >= NUL2E) {
 		vm_pindex_t l0index, l1index;
@@ -3659,14 +3705,15 @@ reclaim_pv_chunk_domain(pmap_t locked_pmap, struct rwlock **lockp, int domain)
 				if (pmap_pte_dirty(pmap, tpte))
 					vm_page_dirty(m);
 				if ((tpte & ATTR_AF) != 0) {
-					pmap_s1_invalidate_page(pmap, va, true);
+					pmap_s1_invalidate_page(pmap, va, true, TLBI_TTL_L3);
 					vm_page_aflag_set(m, PGA_REFERENCED);
 				}
 				CHANGE_PV_LIST_LOCK_TO_VM_PAGE(lockp, m);
 				TAILQ_REMOVE(&m->md.pv_list, pv, pv_next);
 				m->md.pv_gen++;
 				if (!pmap_page_is_mapped_locked(m))
-					vm_page_aflag_clear(m, PGA_WRITEABLE);
+					vm_page_aflag_clear(m, PGA_WRITEABLE |
+					    PGA_ICACHE_SYNCED);
 				pc->pc_map[field] |= 1UL << bit;
 				pmap_unuse_pt(pmap, va, pmap_load(pde), &free);
 				freed++;
@@ -4008,10 +4055,12 @@ pmap_pv_demote_l2(pmap_t pmap, vm_offset_t va, vm_paddr_t pa,
     struct rwlock **lockp)
 {
 	struct md_page *pvh;
+	struct pmap_large_md_page *pvd;
 	struct pv_chunk *pc;
 	pv_entry_t pv;
 	vm_offset_t va_last;
 	vm_page_t m;
+	uint64_t map;
 	int bit, field;
 
 	PMAP_LOCK_ASSERT(pmap, MA_OWNED);
@@ -4019,17 +4068,18 @@ pmap_pv_demote_l2(pmap_t pmap, vm_offset_t va, vm_paddr_t pa,
 	    ("pmap_pv_demote_l2: va is not 2mpage aligned"));
 	KASSERT((pa & L2_OFFSET) == 0,
 	    ("pmap_pv_demote_l2: pa is not 2mpage aligned"));
-	CHANGE_PV_LIST_LOCK_TO_PHYS(lockp, pa);
 
 	/*
 	 * Transfer the 2mpage's pv entry for this mapping to the first
 	 * page's pv list.  Once this transfer begins, the pv list lock
 	 * must not be released until the last pv entry is reinstantiated.
 	 */
-	pvh = pa_to_pvh(pa);
+	m = PHYS_TO_VM_PAGE(pa);
+	pvd = page_to_pmdp(m);
+	CHANGE_PV_LIST_LOCK_TO_PVD(lockp, pvd);
+	pvh = pvd_to_pvh(pvd);
 	pv = pmap_pvh_remove(pvh, pmap, va);
 	KASSERT(pv != NULL, ("pmap_pv_demote_l2: pv not found"));
-	m = PHYS_TO_VM_PAGE(pa);
 	TAILQ_INSERT_TAIL(&m->md.pv_list, pv, pv_next);
 	m->md.pv_gen++;
 	/* Instantiate the remaining Ln_ENTRIES - 1 pv entries. */
@@ -4039,9 +4089,10 @@ pmap_pv_demote_l2(pmap_t pmap, vm_offset_t va, vm_paddr_t pa,
 		pc = TAILQ_FIRST(&pmap->pm_pvchunk);
 		KASSERT(!pc_is_full(pc), ("pmap_pv_demote_l2: missing spare"));
 		for (field = 0; field < _NPCM; field++) {
-			while (pc->pc_map[field]) {
-				bit = ffsl(pc->pc_map[field]) - 1;
-				pc->pc_map[field] &= ~(1ul << bit);
+			map = pc->pc_map[field];
+			while (map != 0) {
+				bit = ffsl(map) - 1;
+				map &= map - 1;
 				pv = &pc->pc_pventry[field * 64 + bit];
 				va += PAGE_SIZE;
 				pv->pv_va = va;
@@ -4050,9 +4101,12 @@ pmap_pv_demote_l2(pmap_t pmap, vm_offset_t va, vm_paddr_t pa,
 			    ("pmap_pv_demote_l2: page %p is not managed", m));
 				TAILQ_INSERT_TAIL(&m->md.pv_list, pv, pv_next);
 				m->md.pv_gen++;
-				if (va == va_last)
+				if (va == va_last) {
+					pc->pc_map[field] = map;
 					goto out;
+				}
 			}
+			pc->pc_map[field] = 0;
 		}
 		TAILQ_REMOVE(&pmap->pm_pvchunk, pc, pc_list);
 		TAILQ_INSERT_TAIL(&pmap->pm_pvchunk, pc, pc_list);
@@ -4113,6 +4167,7 @@ pmap_pv_insert_l2(pmap_t pmap, vm_offset_t va, pd_entry_t l2e, u_int flags,
     struct rwlock **lockp)
 {
 	struct md_page *pvh;
+	struct pmap_large_md_page *pvd;
 	pv_entry_t pv;
 	vm_paddr_t pa;
 
@@ -4123,8 +4178,9 @@ pmap_pv_insert_l2(pmap_t pmap, vm_offset_t va, pd_entry_t l2e, u_int flags,
 		return (false);
 	pv->pv_va = va;
 	pa = PTE_TO_PHYS(l2e);
-	CHANGE_PV_LIST_LOCK_TO_PHYS(lockp, pa);
-	pvh = pa_to_pvh(pa);
+	pvd = pa_to_pmdp(pa);
+	CHANGE_PV_LIST_LOCK_TO_PVD(lockp, pvd);
+	pvh = pvd_to_pvh(pvd);
 	TAILQ_INSERT_TAIL(&pvh->pv_list, pv, pv_next);
 	pvh->pv_gen++;
 	return (true);
@@ -4209,6 +4265,7 @@ pmap_remove_l2(pmap_t pmap, pt_entry_t *l2, vm_offset_t sva, pd_entry_t l1e,
     bool demote_kl2e, struct spglist *free, struct rwlock **lockp)
 {
 	struct md_page *pvh;
+	struct pmap_large_md_page *pvd;
 	pt_entry_t old_l2;
 	vm_page_t m, ml3, mt;
 
@@ -4222,15 +4279,16 @@ pmap_remove_l2(pmap_t pmap, pt_entry_t *l2, vm_offset_t sva, pd_entry_t l1e,
 	 * Since a promotion must break the 4KB page mappings before making
 	 * the 2MB page mapping, a pmap_s1_invalidate_page() suffices.
 	 */
-	pmap_s1_invalidate_page(pmap, sva, true);
+	pmap_s1_invalidate_page(pmap, sva, true, TLBI_TTL_L2);
 
 	if (old_l2 & ATTR_SW_WIRED)
 		pmap->pm_stats.wired_count -= L2_SIZE / PAGE_SIZE;
 	pmap_resident_count_dec(pmap, L2_SIZE / PAGE_SIZE);
 	if (old_l2 & ATTR_SW_MANAGED) {
 		m = PTE_TO_VM_PAGE(old_l2);
-		pvh = page_to_pvh(m);
-		CHANGE_PV_LIST_LOCK_TO_VM_PAGE(lockp, m);
+		pvd = page_to_pmdp(m);
+		CHANGE_PV_LIST_LOCK_TO_PVD(lockp, pvd);
+		pvh = pvd_to_pvh(pvd);
 		pmap_pvh_free(pvh, pmap, sva);
 		for (mt = m; mt < &m[L2_SIZE / PAGE_SIZE]; mt++) {
 			if (pmap_pte_dirty(pmap, old_l2))
@@ -4239,7 +4297,8 @@ pmap_remove_l2(pmap_t pmap, pt_entry_t *l2, vm_offset_t sva, pd_entry_t l1e,
 				vm_page_aflag_set(mt, PGA_REFERENCED);
 			if (TAILQ_EMPTY(&mt->md.pv_list) &&
 			    TAILQ_EMPTY(&pvh->pv_list))
-				vm_page_aflag_clear(mt, PGA_WRITEABLE);
+				vm_page_aflag_clear(mt, PGA_WRITEABLE |
+				    PGA_ICACHE_SYNCED);
 		}
 	}
 	if (pmap != kernel_pmap) {
@@ -4280,7 +4339,7 @@ pmap_remove_l3(pmap_t pmap, pt_entry_t *l3, vm_offset_t va,
 	if ((old_l3 & ATTR_CONTIGUOUS) != 0)
 		(void)pmap_demote_l3c(pmap, l3, va);
 	old_l3 = pmap_load_clear(l3);
-	pmap_s1_invalidate_page(pmap, va, true);
+	pmap_s1_invalidate_page(pmap, va, true, TLBI_TTL_L3);
 	if (old_l3 & ATTR_SW_WIRED)
 		pmap->pm_stats.wired_count -= 1;
 	pmap_resident_count_dec(pmap, 1);
@@ -4293,7 +4352,8 @@ pmap_remove_l3(pmap_t pmap, pt_entry_t *l3, vm_offset_t va,
 		CHANGE_PV_LIST_LOCK_TO_VM_PAGE(lockp, m);
 		pmap_pvh_free(&m->md, pmap, va);
 		if (!pmap_page_is_mapped_locked(m))
-			vm_page_aflag_clear(m, PGA_WRITEABLE);
+			vm_page_aflag_clear(m, PGA_WRITEABLE |
+			    PGA_ICACHE_SYNCED);
 	}
 	return (pmap_unuse_pt(pmap, va, l2e, free));
 }
@@ -4354,7 +4414,7 @@ pmap_remove_l3c(pmap_t pmap, pt_entry_t *l3p, vm_offset_t va, vm_offset_t *vap,
 				 */
 				if (*vap != va_next) {
 					pmap_invalidate_range(pmap, *vap, va,
-					    true);
+					    true, TLBI_TTL_L3);
 					*vap = va_next;
 				}
 				rw_wunlock(*lockp);
@@ -4372,7 +4432,8 @@ pmap_remove_l3c(pmap_t pmap, pt_entry_t *l3p, vm_offset_t va, vm_offset_t *vap,
 			pmap_pvh_free(&mt->md, pmap, tva);
 			if (TAILQ_EMPTY(&mt->md.pv_list) &&
 			    TAILQ_EMPTY(&pvh->pv_list))
-				vm_page_aflag_clear(mt, PGA_WRITEABLE);
+				vm_page_aflag_clear(mt, PGA_WRITEABLE |
+				    PGA_ICACHE_SYNCED);
 		}
 	}
 	if (*vap == va_next)
@@ -4414,7 +4475,8 @@ pmap_remove_l3_range(pmap_t pmap, pd_entry_t l2e, vm_offset_t sva,
 		old_l3 = pmap_load(l3);
 		if (!pmap_l3_valid(old_l3)) {
 			if (va != eva) {
-				pmap_invalidate_range(pmap, va, sva, true);
+				pmap_invalidate_range(pmap, va, sva, true,
+				    TLBI_TTL_L3);
 				va = eva;
 			}
 			continue;
@@ -4466,7 +4528,7 @@ pmap_remove_l3_range(pmap_t pmap, pd_entry_t l2e, vm_offset_t sva,
 					 */
 					if (va != eva) {
 						pmap_invalidate_range(pmap, va,
-						    sva, true);
+						    sva, true, TLBI_TTL_L3);
 						va = eva;
 					}
 					rw_wunlock(*lockp);
@@ -4476,7 +4538,8 @@ pmap_remove_l3_range(pmap_t pmap, pd_entry_t l2e, vm_offset_t sva,
 			}
 			pmap_pvh_free(&m->md, pmap, sva);
 			if (!pmap_page_is_mapped_locked(m))
-				vm_page_aflag_clear(m, PGA_WRITEABLE);
+				vm_page_aflag_clear(m, PGA_WRITEABLE |
+				    PGA_ICACHE_SYNCED);
 		}
 		if (l3pg != NULL && pmap_unwire_l3(pmap, sva, l3pg, free)) {
 			/*
@@ -4492,7 +4555,7 @@ pmap_remove_l3_range(pmap_t pmap, pd_entry_t l2e, vm_offset_t sva,
 			va = sva;
 	}
 	if (va != eva)
-		pmap_invalidate_range(pmap, va, sva, true);
+		pmap_invalidate_range(pmap, va, sva, true, TLBI_TTL_L3);
 }
 
 static void
@@ -4543,8 +4606,11 @@ pmap_remove1(pmap_t pmap, vm_offset_t sva, vm_offset_t eva, bool map_delete)
 			    pmap_load(l1), sva, eva, va_next));
 			MPASS(pmap != kernel_pmap);
 			MPASS((pmap_load(l1) & ATTR_SW_MANAGED) == 0);
+			if ((pmap_load(l1) & ATTR_SW_WIRED) != 0)
+				pmap->pm_stats.wired_count -=
+				    L1_SIZE / PAGE_SIZE;
 			pmap_clear(l1);
-			pmap_s1_invalidate_page(pmap, sva, true);
+			pmap_s1_invalidate_page(pmap, sva, true, TLBI_TTL_L1);
 			pmap_resident_count_dec(pmap, L1_SIZE / PAGE_SIZE);
 			pmap_unuse_pt(pmap, sva, pmap_load(l0), &free);
 			continue;
@@ -4698,7 +4764,7 @@ retry:
 		if (tpte & ATTR_SW_WIRED)
 			pmap->pm_stats.wired_count--;
 		if ((tpte & ATTR_AF) != 0) {
-			pmap_invalidate_page(pmap, pv->pv_va, true);
+			pmap_invalidate_page(pmap, pv->pv_va, true, TLBI_TTL_L3);
 			vm_page_aflag_set(m, PGA_REFERENCED);
 		}
 
@@ -4713,7 +4779,7 @@ retry:
 		free_pv_entry(pmap, pv);
 		PMAP_UNLOCK(pmap);
 	}
-	vm_page_aflag_clear(m, PGA_WRITEABLE);
+	vm_page_aflag_clear(m, PGA_WRITEABLE | PGA_ICACHE_SYNCED);
 	rw_wunlock(lock);
 	vm_page_free_pages_toq(&free, true);
 }
@@ -4763,7 +4829,7 @@ pmap_protect_l2(pmap_t pmap, pt_entry_t *l2, vm_offset_t sva, pt_entry_t mask,
 	 * Since a promotion must break the 4KB page mappings before making
 	 * the 2MB page mapping, a pmap_s1_invalidate_page() suffices.
 	 */
-	pmap_s1_invalidate_page(pmap, sva, true);
+	pmap_s1_invalidate_page(pmap, sva, true, TLBI_TTL_L2);
 }
 
 /*
@@ -4852,7 +4918,7 @@ pmap_mask_set_locked(pmap_t pmap, vm_offset_t sva, vm_offset_t eva, pt_entry_t m
 			if ((pmap_load(l1) & mask) != nbits) {
 				pmap_store(l1, (pmap_load(l1) & ~mask) | nbits);
 				if (invalidate)
-					pmap_s1_invalidate_page(pmap, sva, true);
+					pmap_s1_invalidate_page(pmap, sva, true, TLBI_TTL_L1);
 			}
 			continue;
 		}
@@ -4896,7 +4962,7 @@ pmap_mask_set_locked(pmap_t pmap, vm_offset_t sva, vm_offset_t eva, pt_entry_t m
 				if (va != va_next) {
 					if (invalidate)
 						pmap_s1_invalidate_range(pmap,
-						    va, sva, true);
+						    va, sva, true, TLBI_TTL_L3);
 					va = va_next;
 				}
 				if ((l3 & ATTR_CONTIGUOUS) != 0) {
@@ -4960,7 +5026,8 @@ pmap_mask_set_locked(pmap_t pmap, vm_offset_t sva, vm_offset_t eva, pt_entry_t m
 				va = sva;
 		}
 		if (va != va_next && invalidate)
-			pmap_s1_invalidate_range(pmap, va, sva, true);
+			pmap_s1_invalidate_range(pmap, va, sva, true,
+			    TLBI_TTL_L3);
 	}
 }
 
@@ -5099,7 +5166,8 @@ pmap_update_entry(pmap_t pmap, pd_entry_t *ptep, pd_entry_t newpte,
 	 * We always inline pmap_update_entry() so that constant propagation
 	 * and dead code elimination will specialize the following code.
 	 */
-	pmap_s1_invalidate_range(pmap, va, va + size, final_only);
+	pmap_s1_invalidate_range(pmap, va, va + size, final_only,
+	    TLBI_TTL_UNKNOWN);
 
 	/* Create the new mapping */
 	pmap_store(ptep, newpte);
@@ -5113,7 +5181,8 @@ pmap_update_entry(pmap_t pmap, pd_entry_t *ptep, pd_entry_t newpte,
  */
 static void __nosanitizecoverage
 pmap_update_strided(pmap_t pmap, pd_entry_t *ptep, pd_entry_t *ptep_end,
-    pd_entry_t newpte, vm_offset_t va, vm_offset_t stride, vm_size_t size)
+    pd_entry_t newpte, vm_offset_t va, vm_offset_t stride, vm_size_t size,
+    int ttl)
 {
 	pd_entry_t *lip;
 	register_t intr;
@@ -5138,7 +5207,7 @@ pmap_update_strided(pmap_t pmap, pd_entry_t *ptep, pd_entry_t *ptep_end,
 		pmap_clear_bits(lip, ATTR_DESCR_VALID);
 
 	/* Only final entries are changing. */
-	pmap_s1_invalidate_strided(pmap, va, va + size, stride, true);
+	pmap_s1_invalidate_strided(pmap, va, va + size, stride, true, ttl);
 
 	/* Create the new mapping. */
 	for (lip = ptep; lip < ptep_end; lip++) {
@@ -5161,13 +5230,14 @@ pmap_pv_promote_l2(pmap_t pmap, vm_offset_t va, vm_paddr_t pa,
     struct rwlock **lockp)
 {
 	struct md_page *pvh;
+	struct pmap_large_md_page *pvd;
 	pv_entry_t pv;
 	vm_offset_t va_last;
 	vm_page_t m;
 
 	KASSERT((pa & L2_OFFSET) == 0,
 	    ("pmap_pv_promote_l2: pa is not 2mpage aligned"));
-	CHANGE_PV_LIST_LOCK_TO_PHYS(lockp, pa);
+	va = va & ~L2_OFFSET;
 
 	/*
 	 * Transfer the first page's pv entry for this mapping to the 2mpage's
@@ -5177,10 +5247,11 @@ pmap_pv_promote_l2(pmap_t pmap, vm_offset_t va, vm_paddr_t pa,
 	 * mappings that is being promoted.
 	 */
 	m = PHYS_TO_VM_PAGE(pa);
-	va = va & ~L2_OFFSET;
+	pvd = page_to_pmdp(m);
+	CHANGE_PV_LIST_LOCK_TO_PVD(lockp, pvd);
 	pv = pmap_pvh_remove(&m->md, pmap, va);
 	KASSERT(pv != NULL, ("pmap_pv_promote_l2: pv not found"));
-	pvh = page_to_pvh(m);
+	pvh = pvd_to_pvh(pvd);
 	TAILQ_INSERT_TAIL(&pvh->pv_list, pv, pv_next);
 	pvh->pv_gen++;
 	/* Free the remaining NPTEPG - 1 pv entries. */
@@ -5459,7 +5530,8 @@ set_l3:
 	 * Remake the mappings with the contiguous bit set.
 	 */
 	pmap_update_strided(pmap, l3p, l3p + L3C_ENTRIES, firstl3c |
-	    ATTR_CONTIGUOUS, va & ~L3C_OFFSET, L3_SIZE, L3C_SIZE);
+	    ATTR_CONTIGUOUS, va & ~L3C_OFFSET, L3_SIZE, L3C_SIZE,
+	    TLBI_TTL_L3);
 
 	counter_u64_add(pmap_l3c_promotions, 1);
 	CTR2(KTR_PMAP, "pmap_promote_l3c: success for va %#lx in pmap %p", va,
@@ -5472,15 +5544,18 @@ static int
 pmap_enter_largepage(pmap_t pmap, vm_offset_t va, pt_entry_t pte, int flags,
     int psind)
 {
-	pd_entry_t *l0p, *l1p, *l2p, *l3p, newpte, origpte, *tl3p;
+	pd_entry_t *l0p, *l1p, *l2p, *l3p, newpte, origpte, *ptep;
 	vm_page_t mp;
 
 	PMAP_LOCK_ASSERT(pmap, MA_OWNED);
+	PMAP_ASSERT_STAGE1(pmap);
 	KASSERT(psind > 0 && psind < MAXPAGESIZES,
 	    ("psind %d unexpected", psind));
 	KASSERT((PTE_TO_PHYS(pte) & (pagesizes[psind] - 1)) == 0,
 	    ("unaligned phys address %#lx pte %#lx psind %d",
 	    PTE_TO_PHYS(pte), pte, psind));
+	KASSERT((va & (pagesizes[psind] - 1)) == 0,
+	    ("unaligned va %#lx psind %d", va, psind));
 
 restart:
 	newpte = pte;
@@ -5503,11 +5578,9 @@ restart:
 				goto restart;
 			}
 			l1p = pmap_l0_to_l1(l0p, va);
-			KASSERT(l1p != NULL, ("va %#lx lost l1 entry", va));
 			origpte = pmap_load(l1p);
 		} else {
 			l1p = pmap_l0_to_l1(l0p, va);
-			KASSERT(l1p != NULL, ("va %#lx lost l1 entry", va));
 			origpte = pmap_load(l1p);
 			if ((origpte & ATTR_DESCR_VALID) == 0) {
 				mp = PTE_TO_VM_PAGE(pmap_load(l0p));
@@ -5519,7 +5592,7 @@ restart:
 		    (origpte & ATTR_DESCR_VALID) == 0,
 		    ("va %#lx changing 1G phys page l1 %#lx newpte %#lx",
 		    va, origpte, newpte));
-		pmap_store(l1p, newpte);
+		ptep = l1p;
 	} else if (psind == 2) {
 		KASSERT(pagesizes[psind] == L2_SIZE,
 		    ("pagesizes[%d] != L2_SIZE", psind));
@@ -5550,7 +5623,7 @@ restart:
 		    PTE_TO_PHYS(origpte) == PTE_TO_PHYS(newpte)),
 		    ("va %#lx changing 2M phys page l2 %#lx newpte %#lx",
 		    va, origpte, newpte));
-		pmap_store(l2p, newpte);
+		ptep = l2p;
 	} else /* (psind == 1) */ {
 		KASSERT(pagesizes[psind] == L3C_SIZE,
 		    ("pagesizes[%d] != L3C_SIZE", psind));
@@ -5568,25 +5641,61 @@ restart:
 			mp->ref_count += L3C_ENTRIES - 1;
 			l3p = VM_PAGE_TO_DMAP(mp);
 			l3p = &l3p[pmap_l3_index(va)];
+			origpte = pmap_load(l3p);
 		} else {
 			l3p = pmap_l2_to_l3(l2p, va);
-			if ((pmap_load(l3p) & ATTR_DESCR_VALID) == 0) {
+			origpte = pmap_load(l3p);
+			if ((origpte & ATTR_DESCR_VALID) == 0) {
 				mp = PTE_TO_VM_PAGE(pmap_load(l2p));
 				mp->ref_count += L3C_ENTRIES;
 			}
 		}
-		for (tl3p = l3p; tl3p < &l3p[L3C_ENTRIES]; tl3p++) {
-			origpte = pmap_load(tl3p);
+		ptep = l3p;
+	}
+
+	/*
+	 * Conditionally sync the icache.  See pmap_enter() for details.  Large
+	 * pages are unmanaged, so PGA_ICACHE_SYNCED is never set on them.
+	 */
+	if ((newpte & ATTR_S1_UXN) == 0 &&
+	    ((origpte & ATTR_DESCR_VALID) == 0 ||
+	    (origpte & ATTR_S1_UXN) != 0) &&
+	    (newpte & ATTR_S1_IDX_MASK) == ATTR_S1_IDX(VM_MEMATTR_WRITE_BACK))
+		cpu_icache_sync_range(PHYS_TO_DMAP(PTE_TO_PHYS(newpte)),
+		    pagesizes[psind]);
+
+	if (psind == 1) {
+		for (l3p = ptep; l3p < &ptep[L3C_ENTRIES]; l3p++) {
+			origpte = pmap_load(l3p);
 			KASSERT((origpte & ATTR_DESCR_VALID) == 0 ||
 			    ((origpte & ATTR_CONTIGUOUS) != 0 &&
 			    PTE_TO_PHYS(origpte) == PTE_TO_PHYS(newpte)),
 			    ("va %#lx changing 64K phys page l3 %#lx newpte %#lx",
 			    va, origpte, newpte));
-			pmap_store(tl3p, newpte);
+			pmap_store(l3p, newpte);
 			newpte += L3_SIZE;
 		}
-	}
-	dsb(ishst);
+		/*
+		 * Revert to the last L3 entry within the L3C superpage to
+		 * detect wiring-only changes.
+		 */
+		newpte -= L3_SIZE;
+	} else
+		pmap_store(ptep, newpte);
+
+	/*
+	 * A page fault does not automatically invalidate the TLB entry for a
+	 * valid mapping, so we must perform an invalidation on any change to
+	 * a valid mapping, including changes that add permissions.  The only
+	 * exception is a wiring-only change.  One TLB invalidation suffices
+	 * for L1 or L2 block mappings.
+	 */
+	if ((origpte & ATTR_DESCR_VALID) != 0 &&
+	    ((origpte ^ newpte) & ~ATTR_SW_WIRED) != 0)
+		pmap_invalidate_range(pmap, va, va + (psind == 1 ?
+		    L3C_SIZE : PAGE_SIZE), true, TLBI_TTL_UNKNOWN);
+	else
+		dsb(ishst);
 
 	if ((origpte & ATTR_DESCR_VALID) == 0)
 		pmap_resident_count_inc(pmap, pagesizes[psind] / PAGE_SIZE);
@@ -5622,6 +5731,94 @@ pmap_set_protected(pt_entry_t old_l3)
 }
 
 /*
+ * PGA_ICACHE_SYNCED is set on a managed page after the icache has been
+ * synchronized with the page's contents and the page has no writable
+ * mappings, so that the creation of future executable mappings to the page
+ * can skip the synchronization.  It is cleared when (1) a writable mapping
+ * to the page is created, so that PGA_WRITEABLE and PGA_ICACHE_SYNCED are never
+ * simultaneously set, or (2) the page's last mapping is destroyed.
+ */
+
+/*
+ * Atomically set PGA_WRITEABLE and clear PGA_ICACHE_SYNCED on the given page.
+ */
+static void
+pmap_page_set_writeable(vm_page_t m)
+{
+	vm_page_astate_t new, old;
+
+	VM_PAGE_ASSERT_PGA_WRITEABLE(m, PGA_WRITEABLE);
+	old = vm_page_astate_load(m);
+	do {
+		KASSERT((old.flags & (PGA_WRITEABLE | PGA_ICACHE_SYNCED)) !=
+		    (PGA_WRITEABLE | PGA_ICACHE_SYNCED),
+		    ("%s: %p is writable and icache synced", __func__, m));
+
+		/*
+		 * Skip the atomic if PGA_WRITEABLE is already set and
+		 * PGA_ICACHE_SYNCED is already clear.
+		 */
+		if ((old.flags & (PGA_WRITEABLE | PGA_ICACHE_SYNCED)) ==
+		    PGA_WRITEABLE)
+			break;
+		new = old;
+		new.flags |= PGA_WRITEABLE;
+		new.flags &= ~PGA_ICACHE_SYNCED;
+	} while (!vm_page_astate_fcmpset(m, &old, new));
+}
+
+/*
+ * Synchronize the icache with the specified range of physical pages, and
+ * set PGA_ICACHE_SYNCED on those pages if they are managed pages without any
+ * writable mappings.  To set PGA_ICACHE_SYNCED, the pages' PV list lock must
+ * be held by the caller.  Otherwise, between the icache sync and the test
+ * for PGA_WRITEABLE, the pages could first be modified and then have
+ * PGA_WRITEABLE cleared by pmap_remove_write().
+ */
+static __noinline void
+pmap_enter_sync_icache(vm_page_t m, vm_paddr_t pa, vm_size_t size,
+    pt_entry_t newpte)
+{
+	vm_page_astate_t new, old;
+	vm_page_t mt;
+
+	cpu_icache_sync_range(PHYS_TO_DMAP(pa), size);
+
+	/*
+	 * Don't set PGA_ICACHE_SYNCED if the new mapping is writable, because
+	 * the page's contents may change, or the page is unmanaged, because
+	 * we can't tell if another mapping is writable.
+	 */
+	if ((newpte & (ATTR_SW_MANAGED | ATTR_SW_DBM)) != ATTR_SW_MANAGED)
+		return;
+	rw_assert(VM_PAGE_TO_PV_LIST_LOCK(m), RA_WLOCKED);
+	KASSERT(VM_PAGE_TO_PV_LIST_LOCK(&m[size / PAGE_SIZE - 1]) ==
+	    VM_PAGE_TO_PV_LIST_LOCK(m),
+	    ("%s: range is not covered by one PV list lock", __func__));
+	for (mt = m; mt < &m[size / PAGE_SIZE]; mt++) {
+		old = vm_page_astate_load(mt);
+		do {
+			KASSERT((old.flags & (PGA_WRITEABLE |
+			    PGA_ICACHE_SYNCED)) !=
+			    (PGA_WRITEABLE | PGA_ICACHE_SYNCED),
+			    ("%s: %p is writable and icache synced", __func__,
+			    mt));
+
+			/*
+			 * Skip the atomic if PGA_ICACHE_SYNCED is already set,
+			 * or if PGA_WRITEABLE is set, because the page's
+			 * contents may change.
+			 */
+			if ((old.flags &
+			    (PGA_WRITEABLE | PGA_ICACHE_SYNCED)) != 0)
+				break;
+			new = old;
+			new.flags |= PGA_ICACHE_SYNCED;
+		} while (!vm_page_astate_fcmpset(mt, &old, new));
+	}
+}
+
+/*
  *	Insert the given physical page (p) at
  *	the specified virtual address (v) in the
  *	target physical map with the protection requested.
@@ -5649,6 +5846,8 @@ pmap_enter(pmap_t pmap, vm_offset_t va, vm_page_t m, vm_prot_t prot,
 
 	KASSERT(ADDR_IS_CANONICAL(va),
 	    ("%s: Address not in canonical form: %lx", __func__, va));
+	KASSERT((pmap == kernel_pmap) == ADDR_IS_KERNEL(va),
+	    ("%s: pmap %p and va %#lx mismatch", __func__, pmap, va));
 
 	va = trunc_page(va);
 	if ((m->oflags & VPO_UNMANAGED) == 0)
@@ -5701,7 +5900,7 @@ pmap_enter(pmap_t pmap, vm_offset_t va, vm_page_t m, vm_prot_t prot,
 
 	lock = NULL;
 	PMAP_LOCK(pmap);
-	if ((flags & PMAP_ENTER_LARGEPAGE) != 0) {
+	if (__predict_false((flags & PMAP_ENTER_LARGEPAGE) != 0)) {
 		KASSERT((m->oflags & VPO_UNMANAGED) != 0,
 		    ("managed largepage va %#lx flags %#x", va, flags));
 		if (psind == 3) {
@@ -5764,8 +5963,9 @@ retry:
 		if ((pmap_load(l2) & ATTR_DESCR_MASK) == L2_BLOCK &&
 		    (l3 = pmap_demote_l2_locked(pmap, l2, va, &lock)) != NULL) {
 			l3 = &l3[pmap_l3_index(va)];
+			pde = l2;
 			if (ADDR_IS_USER(va)) {
-				mpte = PTE_TO_VM_PAGE(pmap_load(l2));
+				mpte = PTE_TO_VM_PAGE(pmap_load(pde));
 				mpte->ref_count++;
 			}
 			goto havel3;
@@ -5829,11 +6029,14 @@ havel3:
 		 */
 		if (opa == pa) {
 			/*
-			 * No, might be a protection or wiring change.
+			 * No, might be a protection or wiring change.  If the
+			 * old mapping already had ATTR_SW_DBM set, then
+			 * PGA_WRITEABLE is already set and PGA_ICACHE_SYNCED is
+			 * already clear.
 			 */
-			if ((orig_l3 & ATTR_SW_MANAGED) != 0 &&
-			    (new_l3 & ATTR_SW_DBM) != 0)
-				vm_page_aflag_set(m, PGA_WRITEABLE);
+			if ((orig_l3 & (ATTR_SW_MANAGED | ATTR_SW_DBM)) ==
+			    ATTR_SW_MANAGED && (new_l3 & ATTR_SW_DBM) != 0)
+				pmap_page_set_writeable(m);
 			goto validate;
 		}
 
@@ -5857,7 +6060,7 @@ havel3:
 			if (pmap_pte_dirty(pmap, orig_l3))
 				vm_page_dirty(om);
 			if ((orig_l3 & ATTR_AF) != 0) {
-				pmap_invalidate_page(pmap, va, true);
+				pmap_invalidate_page(pmap, va, true, TLBI_TTL_L3);
 				vm_page_aflag_set(om, PGA_REFERENCED);
 			}
 			CHANGE_PV_LIST_LOCK_TO_VM_PAGE(&lock, om);
@@ -5866,16 +6069,17 @@ havel3:
 				free_pv_entry(pmap, pv);
 
 			/*
-			 * The old page is likely COW, so check "writeable"
-			 * first.
+			 * The old page is likely COW, so check the flags first.
 			 */
-			if ((om->a.flags & PGA_WRITEABLE) != 0 &&
+			if ((om->a.flags & (PGA_WRITEABLE |
+			    PGA_ICACHE_SYNCED)) != 0 &&
 			    !pmap_page_is_mapped_locked(om))
-				vm_page_aflag_clear(om, PGA_WRITEABLE);
+				vm_page_aflag_clear(om, PGA_WRITEABLE |
+				    PGA_ICACHE_SYNCED);
 		} else {
 			KASSERT((orig_l3 & ATTR_AF) != 0,
 			    ("pmap_enter: unmanaged mapping lacks ATTR_AF"));
-			pmap_invalidate_page(pmap, va, true);
+			pmap_invalidate_page(pmap, va, true, TLBI_TTL_L3);
 		}
 		orig_l3 = 0;
 	} else {
@@ -5898,27 +6102,39 @@ havel3:
 		TAILQ_INSERT_TAIL(&m->md.pv_list, pv, pv_next);
 		m->md.pv_gen++;
 		if ((new_l3 & ATTR_SW_DBM) != 0)
-			vm_page_aflag_set(m, PGA_WRITEABLE);
+			pmap_page_set_writeable(m);
 	}
 
 validate:
 	if (pmap->pm_stage == PM_STAGE1) {
 		/*
-		 * Sync icache if exec permission and attribute
-		 * VM_MEMATTR_WRITE_BACK is set. Do it now, before the mapping
-		 * is stored and made valid for hardware table walk. If done
-		 * later, then other can access this page before caches are
-		 * properly synced. Don't do it for kernel memory which is
-		 * mapped with exec permission even if the memory isn't going
-		 * to hold executable code. The only time when icache sync is
-		 * needed is after kernel module is loaded and the relocation
-		 * info is processed. And it's done in elf_cpu_load_file().
-		*/
-		if ((prot & VM_PROT_EXECUTE) &&  pmap != kernel_pmap &&
-		    m->md.pv_memattr == VM_MEMATTR_WRITE_BACK &&
-		    (opa != pa || (orig_l3 & ATTR_S1_UXN) != 0)) {
-			PMAP_ASSERT_STAGE1(pmap);
-			cpu_icache_sync_range(PHYS_TO_DMAP(pa), PAGE_SIZE);
+		 * Synchronize the icache with the page's contents if the new
+		 * or updated mapping is a user mapping providing execute
+		 * permission to write-back memory.  This synchronization must
+		 * be completed before the mapping is stored.  Otherwise, a
+		 * processor could fetch stale instructions through the
+		 * mapping.  Kernel mappings are ignored, because ATTR_S1_UXN
+		 * is always set for them.  (elf_cpu_load_file() synchronizes
+		 * the icache for kernel modules.)  Skip the synchronization
+		 * if PGA_ICACHE_SYNCED is set, because the icache is already
+		 * synchronized with the page's contents.
+		 */
+		if ((new_l3 & ATTR_S1_UXN) == 0 &&
+		    (vm_page_astate_load(m).flags & PGA_ICACHE_SYNCED) == 0 &&
+		    (opa != pa || (orig_l3 & ATTR_S1_UXN) != 0) &&
+		    m->md.pv_memattr == VM_MEMATTR_WRITE_BACK) {
+			/*
+			 * The page's PV list lock may not be held if we are
+			 * adding execute permission to an existing mapping.
+			 * Acquire it if PGA_ICACHE_SYNCED may be set.
+			 */
+			if (__predict_false(lock == NULL) && (new_l3 &
+			    (ATTR_SW_MANAGED | ATTR_SW_DBM)) ==
+			    ATTR_SW_MANAGED) {
+				lock = VM_PAGE_TO_PV_LIST_LOCK(m);
+				rw_wlock(lock);
+			}
+			pmap_enter_sync_icache(m, pa, PAGE_SIZE, new_l3);
 		}
 	} else {
 		cpu_dcache_wb_range(PHYS_TO_DMAP(pa), PAGE_SIZE);
@@ -5934,7 +6150,7 @@ validate:
 			if ((orig_l3 & ATTR_CONTIGUOUS) != 0)
 				(void)pmap_demote_l3c(pmap, l3, va);
 			orig_l3 = pmap_load_store(l3, new_l3);
-			pmap_invalidate_page(pmap, va, true);
+			pmap_invalidate_page(pmap, va, true, TLBI_TTL_L3);
 			if ((orig_l3 & ATTR_SW_MANAGED) != 0 &&
 			    pmap_pte_dirty(pmap, orig_l3))
 				vm_page_dirty(m);
@@ -6068,6 +6284,8 @@ pmap_enter_l2(pmap_t pmap, vm_offset_t va, pd_entry_t new_l2, u_int flags,
 	PMAP_LOCK_ASSERT(pmap, MA_OWNED);
 	KASSERT(ADDR_IS_CANONICAL(va),
 	    ("%s: Address not in canonical form: %lx", __func__, va));
+	KASSERT(pmap != kernel_pmap || (new_l2 & ATTR_S1_UXN) != 0,
+	    ("%s: kernel mapping lacks ATTR_S1_UXN", __func__));
 	KASSERT((flags & (PMAP_ENTER_NOREPLACE | PMAP_ENTER_NORECLAIM)) !=
 	    PMAP_ENTER_NORECLAIM,
 	    ("pmap_enter_l2: flags is missing PMAP_ENTER_NOREPLACE"));
@@ -6150,7 +6368,7 @@ pmap_enter_l2(pmap_t pmap, vm_offset_t va, pd_entry_t new_l2, u_int flags,
 				 * L2_TABLE entry.
 				 */
 				pmap_clear(l2);
-				pmap_s1_invalidate_page(pmap, va, false);
+				pmap_s1_invalidate_page(pmap, va, false, TLBI_TTL_UNKNOWN);
 			}
 		}
 		KASSERT(pmap_load(l2) == 0,
@@ -6216,7 +6434,7 @@ pmap_enter_l2(pmap_t pmap, vm_offset_t va, pd_entry_t new_l2, u_int flags,
 		}
 		if ((new_l2 & ATTR_SW_DBM) != 0)
 			for (mt = m; mt < &m[L2_SIZE / PAGE_SIZE]; mt++)
-				vm_page_aflag_set(mt, PGA_WRITEABLE);
+				pmap_page_set_writeable(mt);
 	}
 
 	/*
@@ -6231,9 +6449,14 @@ pmap_enter_l2(pmap_t pmap, vm_offset_t va, pd_entry_t new_l2, u_int flags,
 	 */
 	if ((new_l2 & ATTR_S1_UXN) == 0 && (PTE_TO_PHYS(new_l2) !=
 	    PTE_TO_PHYS(old_l2) || (old_l2 & ATTR_S1_UXN) != 0) &&
-	    pmap != kernel_pmap && m->md.pv_memattr == VM_MEMATTR_WRITE_BACK) {
-		cpu_icache_sync_range(PHYS_TO_DMAP(PTE_TO_PHYS(new_l2)),
-		    L2_SIZE);
+	    m->md.pv_memattr == VM_MEMATTR_WRITE_BACK) {
+		for (mt = m; mt < &m[L2_SIZE / PAGE_SIZE]; mt++)
+			if ((vm_page_astate_load(mt).flags &
+			    PGA_ICACHE_SYNCED) == 0) {
+				pmap_enter_sync_icache(m, PTE_TO_PHYS(new_l2),
+				    L2_SIZE, new_l2);
+				break;
+			}
 	}
 
 	/*
@@ -6297,6 +6520,8 @@ pmap_enter_l3c(pmap_t pmap, vm_offset_t va, pt_entry_t l3e, u_int flags,
 	int lvl;
 
 	PMAP_LOCK_ASSERT(pmap, MA_OWNED);
+	KASSERT(pmap != kernel_pmap || (l3e & ATTR_S1_UXN) != 0,
+	    ("%s: kernel mapping lacks ATTR_S1_UXN", __func__));
 	KASSERT((va & L3C_OFFSET) == 0,
 	    ("pmap_enter_l3c: va is not aligned"));
 	KASSERT(!VA_IS_CLEANMAP(va) || (l3e & ATTR_SW_MANAGED) == 0,
@@ -6441,7 +6666,7 @@ have_l3p:
 		}
 		if ((l3e & ATTR_SW_DBM) != 0)
 			for (mt = m; mt < &m[L3C_ENTRIES]; mt++)
-				vm_page_aflag_set(mt, PGA_WRITEABLE);
+				pmap_page_set_writeable(mt);
 	}
 
 	/*
@@ -6455,11 +6680,16 @@ have_l3p:
 	KASSERT((pa & L3C_OFFSET) == 0, ("pmap_enter_l3c: pa is not aligned"));
 
 	/*
-	 * Sync the icache before the mapping is stored.
+	 * Conditionally sync the icache.  See pmap_enter() for details.
 	 */
-	if ((l3e & ATTR_S1_UXN) == 0 && pmap != kernel_pmap &&
+	if ((l3e & ATTR_S1_UXN) == 0 &&
 	    m->md.pv_memattr == VM_MEMATTR_WRITE_BACK)
-		cpu_icache_sync_range(PHYS_TO_DMAP(pa), L3C_SIZE);
+		for (mt = m; mt < &m[L3C_ENTRIES]; mt++)
+			if ((vm_page_astate_load(mt).flags &
+			    PGA_ICACHE_SYNCED) == 0) {
+				pmap_enter_sync_icache(m, pa, L3C_SIZE, l3e);
+				break;
+			}
 
 	/*
 	 * Map the superpage.
@@ -6498,6 +6728,8 @@ pmap_enter_object(pmap_t pmap, vm_offset_t start, vm_offset_t end,
 	vm_page_t m, mpte;
 	int rv;
 
+	KASSERT((pmap == kernel_pmap) == ADDR_IS_KERNEL(start),
+	    ("%s: pmap %p and va %#lx mismatch", __func__, pmap, start));
 	VM_OBJECT_ASSERT_LOCKED(m_start->object);
 
 	mpte = NULL;
@@ -6552,6 +6784,8 @@ pmap_enter_quick(pmap_t pmap, vm_offset_t va, vm_page_t m, vm_prot_t prot)
 {
 	struct rwlock *lock;
 
+	KASSERT((pmap == kernel_pmap) == ADDR_IS_KERNEL(va),
+	    ("%s: pmap %p and va %#lx mismatch", __func__, pmap, va));
 	lock = NULL;
 	PMAP_LOCK(pmap);
 	(void)pmap_enter_quick_locked(pmap, va, m, prot, NULL, &lock);
@@ -6683,10 +6917,11 @@ pmap_enter_quick_locked(pmap_t pmap, vm_offset_t va, vm_page_t m,
 	else
 		l3_val |= ATTR_AF;
 
-	/* Sync icache before the mapping is stored to PTE */
-	if ((prot & VM_PROT_EXECUTE) && pmap != kernel_pmap &&
+	/* Conditionally sync the icache.  See pmap_enter() for details. */
+	if ((l3_val & ATTR_S1_UXN) == 0 &&
+	    (vm_page_astate_load(m).flags & PGA_ICACHE_SYNCED) == 0 &&
 	    m->md.pv_memattr == VM_MEMATTR_WRITE_BACK)
-		cpu_icache_sync_range(PHYS_TO_DMAP(pa), PAGE_SIZE);
+		pmap_enter_sync_icache(m, pa, PAGE_SIZE, l3_val);
 
 	pmap_store(l3, l3_val);
 	dsb(ishst);
@@ -7185,34 +7420,28 @@ pmap_copy_pages(vm_page_t ma[], vm_offset_t a_offset, vm_page_t mb[],
     vm_offset_t b_offset, int xfersize)
 {
 	void *a_cp, *b_cp;
-	vm_page_t m_a, m_b;
-	vm_paddr_t p_a, p_b;
+	vm_page_t pages[2];
+	void *vaddr[2];
 	vm_offset_t a_pg_offset, b_pg_offset;
 	int cnt;
+	bool mapped;
 
 	while (xfersize > 0) {
 		KASSERT(ADDR_IS_CANONICAL(a_offset),
 		    ("%s: Address not in canonical form: %lx", __func__, a_offset));
 
 		a_pg_offset = a_offset & PAGE_MASK;
-		m_a = ma[a_offset >> PAGE_SHIFT];
-		p_a = m_a->phys_addr;
+		pages[0] = ma[a_offset >> PAGE_SHIFT];
 		b_pg_offset = b_offset & PAGE_MASK;
-		m_b = mb[b_offset >> PAGE_SHIFT];
-		p_b = m_b->phys_addr;
+		pages[1] = mb[b_offset >> PAGE_SHIFT];
 		cnt = min(xfersize, PAGE_SIZE - a_pg_offset);
 		cnt = min(cnt, PAGE_SIZE - b_pg_offset);
-		if (__predict_false(!PHYS_IN_DMAP(p_a))) {
-			panic("!DMAP a %lx", p_a);
-		} else {
-			a_cp = (char *)PHYS_TO_DMAP(p_a) + a_pg_offset;
-		}
-		if (__predict_false(!PHYS_IN_DMAP(p_b))) {
-			panic("!DMAP b %lx", p_b);
-		} else {
-			b_cp = (char *)PHYS_TO_DMAP(p_b) + b_pg_offset;
-		}
+		mapped = pmap_map_io_transient(pages, vaddr, 2, false);
+		a_cp = (char *)vaddr[0] + a_pg_offset;
+		b_cp = (char *)vaddr[1] + b_pg_offset;
 		memcpy(b_cp, a_cp, cnt);
+		if (__predict_false(mapped))
+			pmap_unmap_io_transient(pages, vaddr, 2, false);
 		a_offset += cnt;
 		b_offset += cnt;
 		xfersize -= cnt;
@@ -7517,9 +7746,11 @@ pmap_remove_pages(pmap_t pmap)
 					pvh->pv_gen++;
 					if (TAILQ_EMPTY(&pvh->pv_list)) {
 						for (mt = m; mt < &m[L2_SIZE / PAGE_SIZE]; mt++)
-							if ((mt->a.flags & PGA_WRITEABLE) != 0 &&
+							if ((mt->a.flags & (PGA_WRITEABLE |
+							    PGA_ICACHE_SYNCED)) != 0 &&
 							    TAILQ_EMPTY(&mt->md.pv_list))
-								vm_page_aflag_clear(mt, PGA_WRITEABLE);
+								vm_page_aflag_clear(mt, PGA_WRITEABLE |
+								    PGA_ICACHE_SYNCED);
 					}
 					ml3 = pmap_remove_pt_page(pmap,
 					    pv->pv_va);
@@ -7539,10 +7770,12 @@ pmap_remove_pages(pmap_t pmap)
 					TAILQ_REMOVE(&m->md.pv_list, pv,
 					    pv_next);
 					m->md.pv_gen++;
-					if ((m->a.flags & PGA_WRITEABLE) != 0 &&
+					if ((m->a.flags & (PGA_WRITEABLE |
+					    PGA_ICACHE_SYNCED)) != 0 &&
 					    !pmap_page_is_mapped_locked(m))
 						vm_page_aflag_clear(m,
-						    PGA_WRITEABLE);
+						    PGA_WRITEABLE |
+						    PGA_ICACHE_SYNCED);
 					break;
 				}
 				pmap_unuse_pt(pmap, pv->pv_va, pmap_load(pde),
@@ -7812,7 +8045,7 @@ retry:
 
 			if ((oldpte & mask) == val)
 				vm_page_dirty(m);
-			pmap_invalidate_page(pmap, pv->pv_va, true);
+			pmap_invalidate_page(pmap, pv->pv_va, true, TLBI_TTL_L3);
 		}
 		PMAP_UNLOCK(pmap);
 	}
@@ -7911,7 +8144,7 @@ retry:
 			    (uintptr_t)pmap) & (Ln_ENTRIES - 1)) == 0 &&
 			    (tpte & ATTR_SW_WIRED) == 0) {
 				pmap_clear_bits(pte, ATTR_AF);
-				pmap_invalidate_page(pmap, va, true);
+				pmap_invalidate_page(pmap, va, true, TLBI_TTL_L2);
 				cleared++;
 			} else
 				not_cleared++;
@@ -7956,7 +8189,7 @@ small_mappings:
 				 * regardless of the contiguous bit.
 				 */
 				pmap_clear_bits(pte, ATTR_AF);
-				pmap_invalidate_page(pmap, pv->pv_va, true);
+				pmap_invalidate_page(pmap, pv->pv_va, true, TLBI_TTL_L3);
 				cleared++;
 			} else
 				not_cleared++;
@@ -7998,9 +8231,16 @@ pmap_advise(pmap_t pmap, vm_offset_t sva, vm_offset_t eva, int advice)
 	pd_entry_t *l0, *l1, *l2, oldl2;
 	pt_entry_t *l3, *dl3, oldl3;
 
-	PMAP_ASSERT_STAGE1(pmap);
-
 	if (advice != MADV_DONTNEED && advice != MADV_FREE)
+		return;
+
+	/*
+	 * The code below changes stage 1 permission bits and invalidates
+	 * stage 1 TLB entries.  vm_fault() reaches here for a stage 2 pmap
+	 * when it drops pages behind a sequential fault.  MADV_DONTNEED and
+	 * MADV_FREE are advisory, so skip them entirely for stage 2 pmaps.
+	 */
+	if (pmap->pm_stage != PM_STAGE1)
 		return;
 
 	PMAP_LOCK(pmap);
@@ -8035,7 +8275,8 @@ pmap_advise(pmap_t pmap, vm_offset_t sva, vm_offset_t eva, int advice)
 			if ((oldl2 & ATTR_SW_MANAGED) == 0)
 				continue;
 			lock = NULL;
-			if (!pmap_demote_l2_locked(pmap, l2, sva, &lock)) {
+			l3 = pmap_demote_l2_locked(pmap, l2, sva, &lock);
+			if (l3 == NULL) {
 				if (lock != NULL)
 					rw_wunlock(lock);
 
@@ -8061,7 +8302,7 @@ pmap_advise(pmap_t pmap, vm_offset_t sva, vm_offset_t eva, int advice)
 				va -= PAGE_SIZE;
 				KASSERT(va >= sva,
 				    ("pmap_advise: no address gap"));
-				l3 = pmap_l2_to_l3(l2, va);
+				l3 = &l3[pmap_l3_index(va)];
 				KASSERT(pmap_load(l3) != 0,
 				    ("pmap_advise: invalid PTE"));
 				pmap_remove_l3(pmap, l3, va, pmap_load(l2),
@@ -8107,10 +8348,14 @@ pmap_advise(pmap_t pmap, vm_offset_t sva, vm_offset_t eva, int advice)
 					 * repromotion trigger.
 					 */
                                         if ((oldl3 & ATTR_SW_WIRED) == 0) {
+						/*
+						 * sva and l3 may not be at the
+						 * start of the L3C superpage.
+						 */
 						dva = MIN((sva & ~L3C_OFFSET) +
 						    L3C_SIZE - PAGE_SIZE,
 						    va_next - PAGE_SIZE);
-						dl3 = pmap_l2_to_l3(l2, dva);
+						dl3 = &l3[atop(dva - sva)];
 						KASSERT(pmap_load(dl3) != 0,
 						    ("pmap_advise: invalid PTE"));
 						lock = NULL;
@@ -8150,12 +8395,14 @@ pmap_advise(pmap_t pmap, vm_offset_t sva, vm_offset_t eva, int advice)
 			continue;
 maybe_invlrng:
 			if (va != va_next) {
-				pmap_s1_invalidate_range(pmap, va, sva, true);
+				pmap_s1_invalidate_range(pmap, va, sva,
+				    true, TLBI_TTL_L3);
 				va = va_next;
 			}
 		}
 		if (va != va_next)
-			pmap_s1_invalidate_range(pmap, va, sva, true);
+			pmap_s1_invalidate_range(pmap, va, sva, true,
+			    TLBI_TTL_L3);
 	}
 	PMAP_UNLOCK(pmap);
 }
@@ -8203,20 +8450,22 @@ restart:
 		oldl2 = pmap_load(l2);
 		/* If oldl2 has ATTR_SW_DBM set, then it is also dirty. */
 		if ((oldl2 & ATTR_SW_DBM) != 0 &&
-		    pmap_demote_l2_locked(pmap, l2, va, &lock) &&
+		    (l3 = pmap_demote_l2_locked(pmap, l2, va, &lock)) != NULL &&
 		    (oldl2 & ATTR_SW_WIRED) == 0) {
 			/*
 			 * Write protect the mapping to a single page so that
 			 * a subsequent write access may repromote.
 			 */
 			va += VM_PAGE_TO_PHYS(m) - PTE_TO_PHYS(oldl2);
-			l3 = pmap_l2_to_l3(l2, va);
+			l3 = &l3[pmap_l3_index(va)];
+			if ((pmap_load(l3) & ATTR_CONTIGUOUS) != 0)
+				(void)pmap_demote_l3c(pmap, l3, va);
 			oldl3 = pmap_load(l3);
 			while (!atomic_fcmpset_long(l3, &oldl3,
 			    (oldl3 & ~ATTR_SW_DBM) | ATTR_S1_AP(ATTR_S1_AP_RO)))
 				cpu_spinwait();
 			vm_page_dirty(m);
-			pmap_s1_invalidate_page(pmap, va, true);
+			pmap_s1_invalidate_page(pmap, va, true, TLBI_TTL_L3);
 		}
 		PMAP_UNLOCK(pmap);
 	}
@@ -8245,7 +8494,7 @@ restart:
 			if ((oldl3 & ATTR_CONTIGUOUS) != 0)
 				(void)pmap_demote_l3c(pmap, l3, pv->pv_va);
 			pmap_set_bits(l3, ATTR_S1_AP(ATTR_S1_AP_RO));
-			pmap_s1_invalidate_page(pmap, pv->pv_va, true);
+			pmap_s1_invalidate_page(pmap, pv->pv_va, true, TLBI_TTL_L3);
 		}
 		PMAP_UNLOCK(pmap);
 	}
@@ -8551,7 +8800,7 @@ pmap_change_props_locked(void *addr, vm_size_t size, vm_prot_t prot,
 	vm_offset_t base, offset, tmpva, va;
 	vm_size_t pte_size;
 	vm_paddr_t pa;
-	pt_entry_t pte, *ptep, *newpte;
+	pt_entry_t pte, *ptep;
 	pt_entry_t bits, mask, old_mode_bits, old_mode_mask;
 	char *tmpptep;
 	int lvl, rv;
@@ -8648,11 +8897,11 @@ pmap_change_props_locked(void *addr, vm_size_t size, vm_prot_t prot,
 					pte_size = L1_SIZE;
 					break;
 				}
-				newpte = pmap_demote_l1(kernel_pmap, ptep,
+				ptep = pmap_demote_l1(kernel_pmap, ptep,
 				    tmpva & ~L1_OFFSET);
-				if (newpte == NULL)
+				if (ptep == NULL)
 					return (EINVAL);
-				ptep = pmap_l1_to_l2(ptep, tmpva);
+				ptep = &ptep[pmap_l2_index(tmpva)];
 				/* FALLTHROUGH */
 			case 2:
 				if ((pmap_load(ptep) & ATTR_CONTIGUOUS) != 0) {
@@ -8670,11 +8919,10 @@ pmap_change_props_locked(void *addr, vm_size_t size, vm_prot_t prot,
 					pte_size = L2_SIZE;
 					break;
 				}
-				newpte = pmap_demote_l2(kernel_pmap, ptep,
-				    tmpva);
-				if (newpte == NULL)
+				ptep = pmap_demote_l2(kernel_pmap, ptep, tmpva);
+				if (ptep == NULL)
 					return (EINVAL);
-				ptep = pmap_l2_to_l3(ptep, tmpva);
+				ptep = &ptep[pmap_l3_index(tmpva)];
 				/* FALLTHROUGH */
 			case 3:
 				if ((pmap_load(ptep) & ATTR_CONTIGUOUS) != 0) {
@@ -8717,11 +8965,13 @@ pmap_change_props_locked(void *addr, vm_size_t size, vm_prot_t prot,
 			switch (pte_size) {
 			case L2C_SIZE:
 				pmap_update_strided(kernel_pmap, ptep, ptep +
-				    L2C_ENTRIES, pte, tmpva, L2_SIZE, L2C_SIZE);
+				    L2C_ENTRIES, pte, tmpva, L2_SIZE, L2C_SIZE,
+				    TLBI_TTL_L2);
 				break;
 			case L3C_SIZE:
 				pmap_update_strided(kernel_pmap, ptep, ptep +
-				    L3C_ENTRIES, pte, tmpva, L3_SIZE, L3C_SIZE);
+				    L3C_ENTRIES, pte, tmpva, L3_SIZE, L3C_SIZE,
+				    TLBI_TTL_L3);
 				break;
 			default:
 				/*
@@ -8738,7 +8988,7 @@ pmap_change_props_locked(void *addr, vm_size_t size, vm_prot_t prot,
 			if (tmpptep != 0) {
 				pmap_clear(cmap1_pte);
 				pmap_s1_invalidate_page(kernel_pmap,
-				    (vm_offset_t)tmpptep, true);
+				    (vm_offset_t)tmpptep, true, TLBI_TTL_L3);
 				mtx_unlock(&cmap_lock);
 			}
 
@@ -9154,7 +9404,7 @@ pmap_demote_l2c(pmap_t pmap, pt_entry_t *l2p, vm_offset_t va)
 	}
 	if ((nbits & ATTR_AF) != 0) {
 		pmap_s1_invalidate_strided(pmap, va & ~L2C_OFFSET, (va +
-		    L2C_SIZE) & ~L2C_OFFSET, L2_SIZE, true);
+		    L2C_SIZE) & ~L2C_OFFSET, L2_SIZE, true, TLBI_TTL_L2);
 	}
 
 	/*
@@ -9243,7 +9493,7 @@ pmap_demote_l3c(pmap_t pmap, pt_entry_t *l3p, vm_offset_t va)
 	}
 	if ((nbits & ATTR_AF) != 0) {
 		pmap_invalidate_range(pmap, va & ~L3C_OFFSET, (va + L3C_SIZE) &
-		    ~L3C_OFFSET, true);
+		    ~L3C_OFFSET, true, TLBI_TTL_L3);
 	}
 
 	/*
@@ -9318,7 +9568,16 @@ pmap_mincore(pmap_t pmap, vm_offset_t addr, vm_paddr_t *pap)
 		switch (lvl) {
 		case 3:
 			mask = L3_OFFSET;
-			psind = (tpte & ATTR_CONTIGUOUS) != 0 ? 1 : 0;
+			if ((tpte & ATTR_CONTIGUOUS) != 0) {
+				/*
+				 * Only the accessed bit can differ among an
+				 * L3C superpage's PTEs.
+				 */
+				if ((tpte & ATTR_AF) == 0)
+					tpte = pmap_load_l3c(pte);
+				psind = 1;
+			} else
+				psind = 0;
 			break;
 		case 2:
 			mask = L2_OFFSET;
@@ -9366,7 +9625,6 @@ pmap_reset_asid_set(pmap_t pmap)
 	struct asid_set *set;
 	enum pmap_stage stage;
 
-	set = pmap->pm_asid_set;
 	stage = pmap->pm_stage;
 
 	set = pmap->pm_asid_set;
@@ -9549,6 +9807,25 @@ pmap_init_cnp(void *dummy __unused)
 
 }
 SYSINIT(pmap_init_cnp, SI_SUB_SMP, SI_ORDER_ANY, pmap_init_cnp, NULL);
+
+/*
+ * Defer enabling TTL until we have read the ID registers to know if it's
+ * supported on all CPUs.
+ */
+static void
+pmap_init_ttl(void *dummy __unused)
+{
+	uint64_t reg;
+
+	get_kernel_reg(ID_AA64MMFR2_EL1, &reg);
+	if (ID_AA64MMFR2_TTL_VAL(reg) != ID_AA64MMFR2_TTL_NONE) {
+		if (bootverbose)
+			printf("Enabling TTL\n");
+		pmap_ttl_support = true;
+	}
+
+}
+SYSINIT(pmap_init_ttl, SI_SUB_SMP, SI_ORDER_ANY, pmap_init_ttl, NULL);
 
 static bool
 pmap_activate_int(struct thread *td, pmap_t pmap)
@@ -9798,6 +10075,16 @@ pmap_fault(pmap_t pmap, uint64_t esr, uint64_t far)
 	if (pmap->pm_stage == PM_STAGE2)
 		return (pmap_stage2_fault(pmap, esr, far));
 
+	/*
+	 * pmap_pte() ignores the high-order address bits that distinguish
+	 * between kernel and user virtual addresses.  Consequently, given a
+	 * user pmap and a kernel virtual address, pmap_pte() is not
+	 * guaranteed to fail.  It may return the PTE for the user virtual
+	 * address with the same low-order bits.
+	 */
+	KASSERT(ADDR_IS_KERNEL(far) == (pmap == kernel_pmap),
+	    ("%s: address %#lx is not in pmap %p", __func__, far, pmap));
+
 	/* Data and insn aborts use same encoding for FSC field. */
 	switch (esr & ISS_DATA_DFSC_MASK) {
 	case ISS_DATA_DFSC_AFF_L1:
@@ -9825,11 +10112,16 @@ pmap_fault(pmap_t pmap, uint64_t esr, uint64_t far)
 		ptep = pmap_pte(pmap, far, &lvl);
 		if (ptep != NULL &&
 		    ((pte = pmap_load(ptep)) & ATTR_SW_DBM) != 0) {
+			/*
+			 * A local invalidation suffices when enabling write
+			 * access.  At worst, a write using a stale read-only
+			 * TLB entry on another processor triggers a fault,
+			 * requiring its own local invalidation below.
+			 */
 			if ((pte & ATTR_S1_AP_RW_BIT) ==
-			    ATTR_S1_AP(ATTR_S1_AP_RO)) {
+			    ATTR_S1_AP(ATTR_S1_AP_RO))
 				pmap_clear_bits(ptep, ATTR_S1_AP_RW_BIT);
-				pmap_s1_invalidate_page(pmap, far, true);
-			}
+			pmap_s1_invalidate_page_local(pmap, far, TLBI_TTL_UNKNOWN);
 			rv = KERN_SUCCESS;
 		}
 		PMAP_UNLOCK(pmap);

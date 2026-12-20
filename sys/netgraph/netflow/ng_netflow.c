@@ -680,14 +680,13 @@ ng_netflow_rcvdata (hook_p hook, item_p item)
 	 */
 
 #define	M_CHECK(length)	do {					\
-	pullup_len += length;					\
-	if (((m)->m_pkthdr.len < (pullup_len)) ||		\
-	   ((pullup_len) > MHLEN)) {				\
+	pullup_len += (length);					\
+	if ((m->m_pkthdr.len < pullup_len) ||			\
+	   (pullup_len > MHLEN)) {				\
 		error = EINVAL;					\
 		goto bypass;					\
 	} 							\
-	if ((m)->m_len < (pullup_len) &&			\
-	   (((m) = m_pullup((m),(pullup_len))) == NULL)) {	\
+	if ((m = m_pullup(m, pullup_len)) == NULL) {		\
 		error = ENOBUFS;				\
 		goto done;					\
 	}							\
@@ -739,13 +738,15 @@ ng_netflow_rcvdata (hook_p hook, item_p item)
 			if (etype == ETHERTYPE_IP) {
 #ifdef INET
 				M_CHECK(sizeof(struct ip));
-				ip = (struct ip *)(evh + 1);
+				ip = (struct ip *)
+				    (mtod(m, char *) + l3_off);
 				break;
 #endif
 #ifdef INET6
 			} else if (etype == ETHERTYPE_IPV6) {
 				M_CHECK(sizeof(struct ip6_hdr));
-				ip6 = (struct ip6_hdr *)(evh + 1);
+				ip6 = (struct ip6_hdr *)
+				    (mtod(m, char *) + l3_off);
 				break;
 #endif
 			}
@@ -792,6 +793,7 @@ ng_netflow_rcvdata (hook_p hook, item_p item)
 		 * up enough, yet.
 		 */
 		M_CHECK((ip->ip_hl << 2) - sizeof(struct ip));
+		ip = (struct ip *)(mtod(m, char *) + l3_off);
 
 #if defined(INET) || defined(INET6)
 		/* Save upper layer offset and proto */

@@ -367,9 +367,8 @@ _DP_edit=	tinfow
 _DP_execinfo=	elf
 .if ${MK_OPENSSL} != "no"
 _DP_fetch=	ssl crypto
-.else
-_DP_fetch=	md
 .endif
+_DP_fetch+=	md
 .if ${MK_OPENSSH} != "no"
 _DP_fido2+=	crypto z
 .endif
@@ -413,7 +412,7 @@ _DP_pam+=	ypclnt
 _DP_pfctl=	nv
 _DP_pjdlog=	util
 _DP_proc=	cxxrt
-.if ${MK_CTF} != "no"
+.if ${MK_DTRACE} != "no"
 _DP_proc+=	ctf
 .endif
 _DP_proc+=	elf procstat rtld_db util z

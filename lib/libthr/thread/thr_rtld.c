@@ -39,8 +39,6 @@
 #include "rtld_lock.h"
 #include "thr_private.h"
 
-extern int __libsys_errno;
-
 static int	_thr_rtld_clr_flag(int);
 static void	*_thr_rtld_lock_create(void);
 static void	_thr_rtld_lock_destroy(void *);
@@ -175,6 +173,7 @@ _thr_rtld_lock_release(void *lock)
 	if ((state & URWLOCK_WRITE_OWNER) != 0) {
 		if (l->rlocks > 0) {
 			l->rlocks--;
+			curthread->rdlock_count--;
 			return;
 		} else {
 			l->wowner = NULL;

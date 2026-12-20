@@ -1,3 +1,5 @@
+.include <src.opts.mk>
+
 LIB_CXX=	lutok
 INTERNALLIB=
 
@@ -11,11 +13,16 @@ SRCS=	c_gate.cpp		\
 	stack_cleaner.cpp	\
 	state.cpp
 
-CFLAGS+=	-I${SRCTOP}/contrib/lutok/include \
+CXXFLAGS+=	-I${SRCTOP}/contrib/lutok \
 		-I${SRCTOP}/lib/liblua	\
 		-I${SRCTOP}/contrib/lua/src
 
 WARNS?=	3
-SHLIB_MAJOR=	0
+SHLIB_MAJOR=	4
+
+CXXSTD=		gnu++20
+
+HAS_TESTS=
+SUBDIR.${MK_TESTS}+= tests
 
 .include <bsd.lib.mk>

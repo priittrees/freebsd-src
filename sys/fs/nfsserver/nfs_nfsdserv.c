@@ -254,6 +254,7 @@ nfsrvd_getattr(struct nfsrv_descript *nd, int isdgram,
 	size_t atsiz;
 	long pathval;
 	bool has_caseinsensitive, has_hiddensystem, has_namedattr, xattrsupp;
+	bool has_nocache;
 	uint32_t clone_blksize;
 
 	if (nd->nd_repstat)
@@ -332,7 +333,6 @@ nfsrvd_getattr(struct nfsrv_descript *nd, int isdgram,
 				    &pathval) != 0)
 					pathval = 0;
 				has_namedattr = pathval > 0;
-				pathval = 0;
 				if (VOP_PATHCONF(vp, _PC_CLONE_BLKSIZE,
 				    &pathval) != 0)
 					pathval = 0;
@@ -341,6 +341,10 @@ nfsrvd_getattr(struct nfsrv_descript *nd, int isdgram,
 				    &pathval) != 0)
 					pathval = 0;
 				has_caseinsensitive = pathval > 0;
+				if (VOP_PATHCONF(vp, _PC_HAS_NOCACHE,
+				    &pathval) != 0)
+					pathval = 0;
+				has_nocache = pathval > 0;
 				mp = vp->v_mount;
 				if (nfsrv_enable_crossmntpt != 0 &&
 				    vp->v_type == VDIR &&
@@ -377,7 +381,7 @@ nfsrvd_getattr(struct nfsrv_descript *nd, int isdgram,
 					    at_root, mounted_on_fileno,
 					    xattrsupp, has_hiddensystem,
 					    has_namedattr, clone_blksize,
-					    has_caseinsensitive);
+					    has_caseinsensitive, has_nocache);
 					vfs_unbusy(mp);
 				}
 				vrele(vp);
@@ -412,6 +416,7 @@ nfsrvd_setattr(struct nfsrv_descript *nd, __unused int isdgram,
 	nfsv4stateid_t stateid;
 	NFSACL_T *aclp = NULL, *daclp = NULL;
 	struct thread *p = curthread;
+	long pathval;
 
 	NFSZERO_ATTRBIT(&retbits);
 	if (nd->nd_repstat) {
@@ -447,6 +452,7 @@ nfsrvd_setattr(struct nfsrv_descript *nd, __unused int isdgram,
 	NFSSETBIT_ATTRBIT(&retbits, NFSATTRBIT_ARCHIVE);
 	NFSSETBIT_ATTRBIT(&retbits, NFSATTRBIT_HIDDEN);
 	NFSSETBIT_ATTRBIT(&retbits, NFSATTRBIT_SYSTEM);
+	NFSSETBIT_ATTRBIT(&retbits, NFSATTRBIT_UNCACHEABLEFD);
 	preat_ret = nfsvno_getattr(vp, &nva2, nd, p, 1, &retbits);
 	if (!nd->nd_repstat)
 		nd->nd_repstat = preat_ret;
@@ -607,10 +613,14 @@ nfsrvd_setattr(struct nfsrv_descript *nd, __unused int isdgram,
 			NFSSETBIT_ATTRBIT(&retbits, NFSATTRBIT_MODESETMASKED);
 		}
 	    }
+	    if (VOP_PATHCONF(vp, _PC_HAS_NOCACHE, &pathval) != 0)
+		pathval = 0;
 	    if (!nd->nd_repstat &&
 		(NFSISSET_ATTRBIT(&attrbits, NFSATTRBIT_ARCHIVE) ||
 		 NFSISSET_ATTRBIT(&attrbits, NFSATTRBIT_HIDDEN) ||
-		 NFSISSET_ATTRBIT(&attrbits, NFSATTRBIT_SYSTEM))) {
+		 NFSISSET_ATTRBIT(&attrbits, NFSATTRBIT_SYSTEM) ||
+		 (NFSISSET_ATTRBIT(&attrbits, NFSATTRBIT_UNCACHEABLEFD) &&
+		  pathval != 0))) {
 		if (NFSISSET_ATTRBIT(&attrbits, NFSATTRBIT_ARCHIVE)) {
 		    if ((nva.na_flags & UF_ARCHIVE) != 0)
 			oldflags |= UF_ARCHIVE;
@@ -629,6 +639,13 @@ nfsrvd_setattr(struct nfsrv_descript *nd, __unused int isdgram,
 		    else
 			oldflags &= ~UF_SYSTEM;
 		}
+		if (NFSISSET_ATTRBIT(&attrbits, NFSATTRBIT_UNCACHEABLEFD) &&
+		    pathval != 0) {
+		    if ((nva.na_flags & UF_NOCACHE) != 0)
+			oldflags |= UF_NOCACHE;
+		    else
+			oldflags &= ~UF_NOCACHE;
+		}
 		NFSVNO_ATTRINIT(&nva2);
 		NFSVNO_SETATTRVAL(&nva2, flags, oldflags);
 		nd->nd_repstat = nfsvno_setattr(vp, &nva2, nd->nd_cred, p,
@@ -640,6 +657,9 @@ nfsrvd_setattr(struct nfsrv_descript *nd, __unused int isdgram,
 			NFSSETBIT_ATTRBIT(&retbits, NFSATTRBIT_HIDDEN);
 		    if (NFSISSET_ATTRBIT(&attrbits, NFSATTRBIT_SYSTEM))
 			NFSSETBIT_ATTRBIT(&retbits, NFSATTRBIT_SYSTEM);
+		    if (NFSISSET_ATTRBIT(&attrbits, NFSATTRBIT_UNCACHEABLEFD) &&
+			pathval != 0)
+			NFSSETBIT_ATTRBIT(&retbits, NFSATTRBIT_UNCACHEABLEFD);
 		}
 	    }
 
@@ -4835,7 +4855,13 @@ nfsrvd_createsession(struct nfsrv_descript *nd, __unused int isdgram,
 			printf("Consider increasing kern.ipc.maxsockbuf\n");
 		do_printf = false;
 	}
+	if (sep->sess_maxresp <= NFS_MAXXDR) {
+		nd->nd_repstat = NFSERR_TOOSMALL;
+		goto nfsmout;
+	}
 	sep->sess_maxrespcached = fxdr_unsigned(uint32_t, *tl++);
+	if (sep->sess_maxrespcached > sep->sess_maxresp)
+		sep->sess_maxrespcached = sep->sess_maxresp;
 	sep->sess_maxops = fxdr_unsigned(uint32_t, *tl++);
 	sep->sess_maxslots = fxdr_unsigned(uint32_t, *tl++);
 	if (sep->sess_maxslots > NFSV4_SLOTS)
@@ -6039,7 +6065,7 @@ nfsrvd_copy_file_range(struct nfsrv_descript *nd, __unused int isdgram,
 	if (nd->nd_repstat == 0)
 		nd->nd_repstat = ret;
 	if (nd->nd_repstat == 0 && (at.na_uid != nd->nd_cred->cr_uid ||
-	     NFSVNO_EXSTRICTACCESS(exp)))
+	     NFSVNO_EXSTRICTACCESS(toexp)))
 		nd->nd_repstat = nfsvno_accchk(tovp, VWRITE, nd->nd_cred, toexp,
 		    curthread, NFSACCCHK_ALLOWOWNER, NFSACCCHK_VPISLOCKED,
 		    NULL);
@@ -6268,7 +6294,7 @@ nfsrvd_clone(struct nfsrv_descript *nd, __unused int isdgram,
 	if (nd->nd_repstat == 0)
 		nd->nd_repstat = ret;
 	if (nd->nd_repstat == 0 && (at.na_uid != nd->nd_cred->cr_uid ||
-	     NFSVNO_EXSTRICTACCESS(exp)))
+	     NFSVNO_EXSTRICTACCESS(toexp)))
 		nd->nd_repstat = nfsvno_accchk(tovp, VWRITE, nd->nd_cred, toexp,
 		    curthread, NFSACCCHK_ALLOWOWNER, NFSACCCHK_VPISLOCKED,
 		    NULL);

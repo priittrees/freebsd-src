@@ -81,6 +81,7 @@
 #define	PRIV_SETTIMEOFDAY	18	/* Can call settimeofday. */
 #define	_PRIV_SETHOSTID		19	/* Removed. */
 #define	_PRIV_SETDOMAINNAME	20	/* Removed. */
+#define	PRIV_GEOM		21	/* Can modify GEOM configuration. */
 
 /*
  * Audit subsystem privileges.
@@ -387,8 +388,7 @@
 /*
  * Netgraph and netgraph module privileges.
  */
-#define	PRIV_NETGRAPH_CONTROL	480	/* Open netgraph control socket. */
-#define	PRIV_NETGRAPH_TTY	481	/* Configure tty for netgraph. */
+#define	PRIV_NETGRAPH		480	/* Open netgraph socket. */
 
 /*
  * IPv4 and IPv6 privileges.

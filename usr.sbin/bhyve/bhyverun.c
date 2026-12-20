@@ -2,7 +2,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  *
  * Copyright (c) 2011 NetApp, Inc.
- * Copyright (c) 2026 Hans Rosenfeld
  * All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
@@ -34,8 +33,8 @@
 #include <sys/cpuset.h>
 #include <sys/domainset.h>
 #include <sys/mman.h>
-#ifdef BHYVE_SNAPSHOT
 #include <sys/socket.h>
+#ifdef BHYVE_SNAPSHOT
 #include <sys/stat.h>
 #endif
 #include <sys/time.h>
@@ -86,6 +85,7 @@
 #include "mem.h"
 #include "mevent.h"
 #include "pci_emul.h"
+#include "pci_virtio_console.h"
 #ifdef __amd64__
 #include "amd64/pci_lpc.h"
 #endif
@@ -724,6 +724,24 @@ vm_loop(struct vmctx *ctx, struct vcpu *vcpu)
 	EPRINTLN("vm_run error %d, errno %d", error, errno);
 }
 
+/*
+ * A vCPU thread handling an exit finds that a call on the VM failed.  If the
+ * VM was destroyed under it (bhyvectl --destroy), every call fails: ENXIO
+ * while the destroy waits for the vCPU threads, ENOTTY once the device is
+ * gone.  End as vm_loop() does when vm_run() finds the VM destroyed, instead
+ * of asserting or reporting an emulation failure and aborting.  On a VM that
+ * still exists this returns and the caller handles the failure as before.
+ */
+void
+vm_check_destroyed(struct vcpu *vcpu)
+{
+	int tmp;
+
+	if (vm_get_capability(vcpu, VM_CAP_UNRESTRICTED_GUEST, &tmp) != 0 &&
+	    (errno == ENXIO || errno == ENOTTY))
+		exit(BHYVE_EXIT_ERROR);
+}
+
 static int
 num_vcpus_allowed(struct vmctx *ctx, struct vcpu *vcpu)
 {
@@ -752,7 +770,7 @@ do_open(const char *vmname)
 	int error, flags;
 	bool romboot, monitor;
 
-	monitor = get_config_bool_default("monitor", false);
+	monitor = get_config_bool_default("monitor.enabled", false);
 	romboot = bootrom_boot();
 
 	/*
@@ -943,13 +961,20 @@ main(int argc, char *argv[])
 	init_mem(guest_ncpus);
 	init_bootrom(ctx);
 
-	if (get_config_bool_default("monitor", false)) {
-		int monitor_pipe[2];
+	if (get_config_bool_default("monitor.enabled", false)) {
+		int cleanup_error, cleanup_socket[2], monitor_pipe[2];
 		pid_t child;
 
 		while (1) {
 			if (pipe2(monitor_pipe, O_CLOEXEC) == -1)
 				err(BHYVE_EXIT_ERROR, "pipe2");
+
+			if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0,
+			    cleanup_socket) == -1)
+				err(BHYVE_EXIT_ERROR, "socketpair");
+			if (setsockopt(cleanup_socket[1], SOL_SOCKET, SO_NOSIGPIPE,
+			    &(int){1}, sizeof(int)) == -1)
+				err(BHYVE_EXIT_ERROR, "setsockopt(SO_NOSIGPIPE)");
 
 			child = fork();
 			if (child == -1) {
@@ -960,10 +985,14 @@ main(int argc, char *argv[])
 			if (child == 0) {
 				close(monitor_pipe[1]);
 				monitor_pipe_init(monitor_pipe[0]);
+				close(cleanup_socket[0]);
+				pci_vtcon_set_cleanup_fd(cleanup_socket[1]);
 				break;
 			}
 
 			close(monitor_pipe[0]);
+			close(cleanup_socket[1]);
+			cleanup_error = pci_vtcon_monitor_collect(cleanup_socket[0]);
 			while ((error = waitpid(child, &status, 0)) == -1 && errno == EINTR)
 			    ;
 			close(monitor_pipe[1]);
@@ -972,15 +1001,20 @@ main(int argc, char *argv[])
 				    strerror(errno));
 				exit(BHYVE_EXIT_ERROR);
 			}
+			pci_vtcon_monitor_cleanup();
 			if (WIFSIGNALED(status)) {
 				EPRINTLN("Child process was killed by signal %d",
 				    WTERMSIG(status));
 				exit(BHYVE_EXIT_ERROR);
 			} else {
 				status = WEXITSTATUS(status);
-				if (status != BHYVE_EXIT_RESET)
+				if (get_config_bool_default("monitor.no_reboot", false) ||
+				    status != BHYVE_EXIT_RESET)
 					exit(status);
 			}
+			if (cleanup_error != 0)
+				errx(BHYVE_EXIT_ERROR, "Socket cleanup registration: %s",
+				    strerror(cleanup_error));
 			if (vm_reinit(ctx) != 0) {
 				EPRINTLN("Monitor mode reinit failed: %s",
 				    strerror(errno));
@@ -1044,6 +1078,7 @@ main(int argc, char *argv[])
 		    strerror(errno));
 		exit(BHYVE_EXIT_ERROR);
 	}
+	pci_vtcon_set_cleanup_fd(-1);
 	if (init_tpm(ctx) != 0) {
 		EPRINTLN("Failed to init TPM device");
 		exit(BHYVE_EXIT_ERROR);

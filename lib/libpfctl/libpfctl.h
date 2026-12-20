@@ -156,7 +156,6 @@ TAILQ_HEAD(pfctl_palist, pfctl_pooladdr);
 
 struct pfctl_pool {
 	struct pfctl_palist	 list;
-	struct pfctl_pooladdr	*cur;
 	struct pf_poolhashkey	 key;
 	struct pf_addr		 counter;
 	struct pf_mape_portset	 mape;
@@ -359,6 +358,8 @@ struct pfctl_state_peer {
 	uint32_t			 seqdiff;
 	uint8_t				 state;
 	uint8_t				 wscale;
+	uint16_t			 max_win;
+	uint16_t			 mss;
 };
 
 struct pfctl_state_key {
@@ -369,8 +370,6 @@ struct pfctl_state_key {
 };
 
 struct pfctl_state {
-	TAILQ_ENTRY(pfctl_state)	entry;
-
 	uint64_t		 id;
 	uint32_t		 creatorid;
 	uint8_t		 	 direction;
@@ -409,11 +408,6 @@ struct pfctl_state {
 	struct pfctl_rule	 created_by_rule;
 };
 
-TAILQ_HEAD(pfctl_statelist, pfctl_state);
-struct pfctl_states {
-	struct pfctl_statelist	states;
-};
-
 enum pfctl_syncookies_mode {
 	PFCTL_SYNCOOKIES_NEVER,
 	PFCTL_SYNCOOKIES_ALWAYS,
@@ -449,8 +443,11 @@ struct pfctl_src_node {
 
 struct pfctl_handle;
 struct pfctl_handle	*pfctl_open(const char *pf_device);
+struct pfctl_handle	*pfctl_open_from_nl_fd(const char *pf_device,
+	    int nl_fd);
 void	pfctl_close(struct pfctl_handle *);
 int	pfctl_fd(struct pfctl_handle *);
+int	pfctl_nl_fd(struct pfctl_handle *);
 
 int	pfctl_startstop(struct pfctl_handle *h, int start);
 struct pfctl_status* pfctl_get_status_h(struct pfctl_handle *h);
@@ -496,6 +493,9 @@ int	pfctl_add_rule(int dev, const struct pfctl_rule *r,
 int	pfctl_add_rule_h(struct pfctl_handle *h, const struct pfctl_rule *r,
 	    const char *anchor, const char *anchor_call, uint32_t ticket,
 	    uint32_t pool_ticket);
+void	pfctl_clear_pool(struct pfctl_pool *pool);
+void	pfctl_rule_clear_pools(struct pfctl_rule *r);
+void	pfctl_free_rule(struct pfctl_rule *r);
 int	pfctl_set_keepcounters(int dev, bool keep);
 int	pfctl_get_creatorids(struct pfctl_handle *h, uint32_t *creators, size_t *len);
 
@@ -508,11 +508,7 @@ struct pfctl_state_filter {
 	bool			include_rule;
 };
 typedef int (*pfctl_get_state_fn)(struct pfctl_state *, void *);
-int pfctl_get_states_iter(pfctl_get_state_fn f, void *arg);
 int pfctl_get_states_h(struct pfctl_handle *h, struct pfctl_state_filter *filter, pfctl_get_state_fn f, void *arg);
-int pfctl_get_filtered_states_iter(struct pfctl_state_filter *filter, pfctl_get_state_fn f, void *arg);
-int	pfctl_get_states(int dev, struct pfctl_states *states);
-void	pfctl_free_states(struct pfctl_states *states);
 int	pfctl_clear_states(int dev, const struct pfctl_kill *kill,
 	    unsigned int *killed);
 int	pfctl_kill_states(int dev, const struct pfctl_kill *kill,
@@ -569,11 +565,24 @@ int	pfctl_get_timeout(struct pfctl_handle *h, uint32_t timeout, uint32_t *second
 int	pfctl_set_limit(struct pfctl_handle *h, const int index, const uint limit);
 int	pfctl_get_limit(struct pfctl_handle *h, const int index, uint *limit);
 int	pfctl_begin_addrs(struct pfctl_handle *h, uint32_t *ticket);
-int	pfctl_add_addr(struct pfctl_handle *h, const struct pfioc_pooladdr *pa, int which);
+
+struct pfctlioc_pooladdr {
+	uint32_t		 action;
+	uint32_t		 ticket;
+	uint32_t		 nr;
+	uint32_t		 r_num;
+	uint8_t			 r_action;
+	uint8_t			 r_last;
+	uint8_t			 af;
+	char			 anchor[MAXPATHLEN];
+	struct pfctl_pooladdr	 addr;
+};
+
+int	pfctl_add_addr(struct pfctl_handle *h, const struct pfctlioc_pooladdr *pa, int which);
 int	pfctl_get_addrs(struct pfctl_handle *h, uint32_t ticket, uint32_t r_num,
 	    uint8_t r_action, const char *anchor, uint32_t *nr, int which);
 int	pfctl_get_addr(struct pfctl_handle *h, uint32_t ticket, uint32_t r_num,
-	    uint8_t r_action, const char *anchor, uint32_t nr, struct pfioc_pooladdr *pa,
+	    uint8_t r_action, const char *anchor, uint32_t nr, struct pfctlioc_pooladdr *pa,
 	    int which);
 int	pfctl_get_rulesets(struct pfctl_handle *h, const char *path, uint32_t *nr);
 int	pfctl_get_ruleset(struct pfctl_handle *h, const char *path, uint32_t nr, struct pfioc_ruleset *rs);
@@ -601,6 +610,9 @@ int	pfctl_clr_astats(struct pfctl_handle *h, const struct pfr_table *tbl,
 	    struct pfr_addr *addr, int size, int *nzero, int flags);
 int	pfctl_test_addrs(struct pfctl_handle *h, const struct pfr_table *tbl,
 	    struct pfr_addr *addr, int size, int *nmatch, int flags);
+int	pfctl_ina_define(struct pfctl_handle *h, struct pfr_table *tbl,
+	    struct pfr_addr *addr, int size, int *nadd, int *naddr,
+	    int ticket, int flags);
 
 struct pfctl_limit_rate {
 	unsigned int	 limit;
@@ -700,5 +712,21 @@ struct pfctl_source_clear {
 	struct pf_addr	 addr;
 };
 int	pfctl_source_clear(struct pfctl_handle *h, struct pfctl_source_clear *);
+
+int	pfctl_flush_fingerprints(struct pfctl_handle *h);
+int	pfctl_get_fingerprint(struct pfctl_handle *h, int idx, struct pf_osfp_ioctl *fp);
+int	pfctl_add_fingerprint(struct pfctl_handle *h, struct pf_osfp_ioctl *fp);
+
+struct pfctl_trans;
+
+struct pfctl_trans*	pfctl_trans_alloc(void);
+void			pfctl_trans_free(struct pfctl_trans *t);
+size_t			pfctl_trans_size(struct pfctl_trans *t);
+int			pfctl_trans_add(struct pfctl_trans *t, int rs_num, const char *anchor);
+uint32_t		pfctl_get_ticket(struct pfctl_trans *t, int rs_num, const char *anchor);
+
+int			pfctl_trans_begin(struct pfctl_handle *h, struct pfctl_trans *t, size_t off);
+int			pfctl_trans_commit(struct pfctl_handle *h, struct pfctl_trans *t, size_t off);
+int			pfctl_trans_rollback(struct pfctl_handle *h, struct pfctl_trans *t, size_t off);
 
 #endif

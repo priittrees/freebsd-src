@@ -27,6 +27,68 @@ NOTE TO PEOPLE WHO THINK THAT FreeBSD 16.x IS SLOW:
 	world, or to merely disable the most expensive debugging functionality
 	at runtime, run "ln -s 'abort:false,junk:false' /etc/malloc.conf".)
 
+20261127:
+	acpi_iicbus(4) now stores slave I2C address in 8-bit format to match
+	iicbus(4) and ofw_iicbus(4). __FreeBSD_version was bumped to 1600032
+	for this.
+
+20261113:
+	pwd_mkdb(8) now validates login names using the same character rules
+	that pw(8) applies, so names containing shell metacharacters or other
+	disallowed characters can no longer be introduced through vipw(8),
+	chpass(1) or a hand-edited master.passwd.  pw(8) has also been changed
+	to reject the single quote (') and backtick (`) in user and group
+	names.
+
+	As a result, an existing master.passwd that already contains a login
+	name with a now-disallowed character will cause every pwd_mkdb(8) run
+	to fail with "invalid login name", which in turn blocks passwd(1),
+	chpass(1) and pw(8) until the offending name is corrected.  The
+	disallowed characters are whitespace, control and 8-bit characters,
+	and any of
+
+	, : + & # % $ ^ ( ) ! @ ~ * ? < > = | \ / " ; ' `
+
+	A leading '-' is also rejected.  A single trailing '$' remains
+	permitted for Samba machine accounts, and the NIS compatibilty
+	prefixes (a leading '+' or '-', optionally followed by '@') are still
+	allowed.  Review /etc/master.passwd and rename any affected acconuts
+	before updating the password database.
+
+20261102:
+	The USB stack now supports SuperSpeedPlus links.  This adds new values
+	to enum usb_dev_speed and enum usb_revision, turns USB_SPEED_MAX and
+	the other USB_*_MAX macros into enum values, and changes the layout
+	of struct usb_port.  Out-of-tree USB kernel modules must be rebuilt.
+	__FreeBSD_version has been bumped to 1600030 for ports that need to
+	detect these changes.
+
+20261018:
+	The FreeBSD-base repository is now enabled in /etc/pkg/FreeBSD.conf.
+	To disable it, edit that file or put "FreeBSD-base: { enabled: no }"
+	into /usr/local/etc/pkg/repos/FreeBSD.conf.
+
+20260919:
+	less(1) has been updated to version 710, which removes the obsolete
+	lesskey(1) utility.  It is no longer built or installed, and the
+	manual page describing the lesskey file format has moved from
+	lesskey(1) to lesskey(5).
+
+	No separate compilation step is needed any more: less(1) has been
+	able to read plain-text lesskey files directly since version 590,
+	imported into FreeBSD in 2021.  Keep your key bindings in the
+	plain-text ~/.lesskey (or the file named by $LESSKEYIN) rather than
+	compiling them into the binary ~/.less; system-wide bindings belong
+	in /etc/syslesskey (or $LESSKEYIN_SYSTEM) rather than /etc/sysless.
+	If both forms are present, the plain-text one is used and the binary
+	one is ignored.
+
+	Existing binary lesskey files are still read, so nothing stops
+	working immediately, but they can no longer be generated or
+	regenerated.  Binary files produced by lesskey from less 240 or
+	older are no longer supported at all and must be rewritten in the
+	plain-text format.
+
 20260916:
 	mfiutil(8)/mrsasutil(8) now display and parse the Exx:Syy drive
 	location notation using the controller's enclosure device ID (EID)
@@ -735,7 +797,7 @@ NOTE TO PEOPLE WHO THINK THAT FreeBSD 16.x IS SLOW:
 	custom kernel configurations without any additional change.
 
 20230922:
-	A new loader tunable net.pf.default_to_drop allows pf(4)’s default
+	A new loader tunable net.pf.default_to_drop allows pf(4)'s default
 	behaviour to be changed from pass to drop. Previously this required
 	recompiling the kernel with the option PF_DEFAULT_TO_DROP.
 

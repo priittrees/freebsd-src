@@ -1,5 +1,6 @@
-.if ${MACHINE_CPUARCH} == "amd64" || ${MACHINE_CPUARCH} == "i386"
+.if ${MACHINE_CPUARCH} == "amd64"
 SUBDIR=	\
+	acpi_apple \
 	acpi_asus \
 	acpi_asus_wmi \
 	acpi_dock \

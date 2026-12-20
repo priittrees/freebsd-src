@@ -69,13 +69,13 @@ struct emu_pcm_rchinfo {
 	int		fmt;
 	unsigned int	blksz;
 	int		run;
-	uint32_t 	idxreg;
+	uint32_t	idxreg;
 	uint32_t	basereg;
 	uint32_t	sizereg;
 	uint32_t	setupreg;
 	uint32_t	irqmask;
 	uint32_t	iprmask;
-	int 		ihandle;
+	int		ihandle;
 	struct snd_dbuf	*buffer;
 	struct pcm_channel *channel;
 	struct emu_pcm_info *pcm;
@@ -92,7 +92,7 @@ struct emu_pcm_rchinfo {
 struct emu_pcm_info {
 	struct mtx		lock;
 	device_t		dev;		/* device information */
-	struct emu_sc_info 	*card;
+	struct emu_sc_info	*card;
 	struct emu_pcm_pchinfo	pch[MAX_CHANNELS];	/* hardware channels */
 	int			pnum;		/* next free channel number */
 	struct emu_pcm_rchinfo	rch_adc;
@@ -104,7 +104,7 @@ struct emu_pcm_info {
 	unsigned int		bufsz;
 	int			is_emu10k1;
 	struct ac97_info	*codec;
-	uint32_t 		ac97_state[0x7F];
+	uint32_t		ac97_state[0x7F];
 	kobj_class_t		ac97_mixerclass;
 	uint32_t		ac97_recdevs;
 	uint32_t		ac97_playdevs;
@@ -785,7 +785,7 @@ emupchan_setblocksize(kobj_t obj __unused, void *c_devinfo, uint32_t blocksize)
 	blocksize = EMU_PLAY_BUFSZ / blkcnt;
 
 	if (sndbuf_resize(ch->buffer, blkcnt, blocksize) != 0)
-		return (ch->blksz);
+		return (0);
 
 	mtx_lock(&sc->lock);
 	ch->blksz = blocksize;
@@ -1393,6 +1393,7 @@ emu_pcm_attach(device_t dev)
 	sc->emu10k1_volcache[1][1] = 75;
 	BUS_READ_IVAR(device_get_parent(dev), dev, EMU_VAR_ROUTE, &route);
 	sc->route = route;
+	pcm_init(dev, sc);
 	switch (route) {
 	case RT_FRONT:
 		sc->rt.amounts_left[0] = 0xff;
@@ -1467,14 +1468,13 @@ emu_pcm_attach(device_t dev)
 		goto bad;
 	}
 
-	/* 
+	/*
 	 * We don't register interrupt handler with snd_setup_intr
 	 * in pcm device. Mark pcm device as MPSAFE manually.
 	 */
 	pcm_setflags(dev, pcm_getflags(dev) | SD_F_MPSAFE);
 
 	/* XXX we should better get number of available channels from parent */
-	pcm_init(dev, sc);
 	sc->pnum = 0;
 	if (route != RT_MCHRECORD)
 		pcm_addchan(dev, PCMDIR_PLAY, &emupchan_class, sc);
@@ -1511,7 +1511,7 @@ emu_pcm_detach(device_t dev)
 
 	r = pcm_unregister(dev);
 
-	if (r) 	return (r);
+	if (r)	return (r);
 
 	emu_pcm_uninit(sc);
 
@@ -1539,5 +1539,5 @@ static driver_t emu_pcm_driver = {
 };
 DRIVER_MODULE(snd_emu10kx_pcm, emu10kx, emu_pcm_driver, 0, 0);
 MODULE_DEPEND(snd_emu10kx_pcm, snd_emu10kx, SND_EMU10KX_MINVER, SND_EMU10KX_PREFVER, SND_EMU10KX_MAXVER);
-MODULE_DEPEND(snd_emu10kx_pcm, sound, SOUND_MINVER, SOUND_PREFVER, SOUND_MAXVER);
+MODULE_DEPEND(snd_emu10kx_pcm, sound, 1, 1, 1);
 MODULE_VERSION(snd_emu10kx_pcm, SND_EMU10KX_PREFVER);

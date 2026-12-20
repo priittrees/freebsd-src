@@ -212,7 +212,7 @@ vop_setattr {
 };
 
 
-%% mmapped	vp	L L L
+%% update_atime	vp	L L L
 
 vop_update_atime {
 	IN struct vnode *vp;
@@ -292,7 +292,7 @@ vop_revoke {
 };
 
 
-%% fsync	vp	- - -
+%% fsync	vp	L L L
 %! fsync	pre	vop_fsync_debugpre
 %! fsync	post	vop_fsync_debugpost
 
@@ -763,7 +763,7 @@ vop_set_text {
 };
 
 
-%% vop_unset_text	vp	L L L
+%% unset_text	vp	L L L
 
 vop_unset_text {
 	IN struct vnode *vp;

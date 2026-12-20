@@ -32,7 +32,7 @@
 #include <linux/device.h>
 #include <linux/uuid.h>
 
-#if defined(__aarch64__) || defined(__amd64__) || defined(__i386__) || defined(__riscv)
+#if defined(__aarch64__) || defined(__amd64__) || defined(__riscv)
 
 #include <acpi/acpi.h>
 #include <acpi/acpi_bus.h>
@@ -51,6 +51,10 @@ to_acpi_device_node(const struct fwnode_handle *fwnode)
 }
 
 #define	ACPI_COMPANION(dev)	to_acpi_device_node((dev)->fwnode)
+
+#else
+
+#define	ACPI_COMPANION(dev)	NULL
 
 #endif
 

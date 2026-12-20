@@ -31,6 +31,7 @@ SRCS+=	vmm_arm64.c \
 	vmm_call.S \
 	vmm_handlers.c \
 	vmm_mmu.c \
+	vmm_sys_regs.c \
 	vmm_vhe_exception.S \
 	vmm_vhe.c \
 	vmm_hyp_el2.S
@@ -40,6 +41,7 @@ SRCS+=	vgic.c \
 	vgic_if.h \
 	vgic_if.c \
 	vgic_v3.c \
+	vgic_v5.c \
 	vtimer.c
 
 CLEANFILES+=	vmm_nvhe_exception.o vmm_nvhe.o
@@ -87,7 +89,8 @@ SRCS+=	opt_acpi.h		\
 	opt_bhyve_snapshot.h	\
 	opt_ddb.h
 
-SRCS+=	vmm_host.c	\
+SRCS+=	vmm_cpuid.c	\
+	vmm_host.c	\
 	vmm_ioport.c	\
 	vmm_lapic.c	\
 	vmm_mem_machdep.c \

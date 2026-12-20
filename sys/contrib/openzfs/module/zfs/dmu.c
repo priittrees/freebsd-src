@@ -21,6 +21,7 @@
  * Copyright (c) 2019, Allan Jude
  * Copyright (c) 2022 Hewlett Packard Enterprise Development LP.
  * Copyright (c) 2021, 2022 by Pawel Jakub Dawidek
+ * Copyright 2026 Oxide Computer Company
  */
 
 #include <sys/dmu.h>
@@ -1368,8 +1369,13 @@ dmu_read_impl(dnode_t *dn, uint64_t offset, uint64_t size,
 	 * Deal with odd block sizes, where there can't be data past the first
 	 * block. If we ever do the tail block optimization, we will need to
 	 * handle that here as well.
+	 *
+	 * Only odd (non power-of-2) block sizes are guaranteed to be a single
+	 * block.  A power-of-2 object may have a block past dn_maxblkid that
+	 * is already dirty, since dbuf_dirty() raises dn_maxblkid only after
+	 * publishing the dirty record; let the normal path find it.
 	 */
-	if (dn->dn_maxblkid == 0) {
+	if (dn->dn_maxblkid == 0 && dn->dn_datablkshift == 0) {
 		uint64_t newsz = offset > dn->dn_datablksz ? 0 :
 		    MIN(size, dn->dn_datablksz - offset);
 		memset((char *)buf + newsz, 0, size - newsz);
@@ -2082,6 +2088,8 @@ dmu_sync_done(zio_t *zio, arc_buf_t *buf, void *varg)
 
 	mutex_enter(&db->db_mtx);
 	ASSERT(dr->dt.dl.dr_override_state == DR_IN_DMU_SYNC);
+	ASSERT3P(dr->dt.dl.dr_sync_arg, ==, dsa);
+	dr->dt.dl.dr_sync_arg = NULL;
 	if (zio->io_error == 0) {
 		ASSERT0(dr->dt.dl.dr_has_raw_params);
 		dr->dt.dl.dr_nopwrite = !!(zio->io_flags & ZIO_FLAG_NOPWRITE);
@@ -2123,6 +2131,26 @@ dmu_sync_done(zio_t *zio, arc_buf_t *buf, void *varg)
 
 	if (dsa->dsa_done)
 		dsa->dsa_done(dsa->dsa_zgd, zio->io_error);
+
+	/*
+	 * Give our blkptr to the dmu_sync()s that waited for this write.
+	 * No more can be added, since dr_sync_arg is cleared.  Their log
+	 * blocks wait for their dsw_zio.
+	 */
+	dmu_sync_waiter_t *dsw;
+	while ((dsw = list_remove_head(&dsa->dsa_waiters)) != NULL) {
+		if (zio->io_error == 0) {
+			*dsw->dsw_zgd->zgd_bp = *zio->io_bp;
+			zil_lwb_add_block(dsw->dsw_zgd->zgd_lwb,
+			    dsw->dsw_zgd->zgd_bp);
+		} else {
+			dsw->dsw_zio->io_error = zio->io_error;
+		}
+		dsw->dsw_done(dsw->dsw_zgd, zio->io_error);
+		zio_nowait(dsw->dsw_zio);
+		kmem_free(dsw, sizeof (*dsw));
+	}
+	list_destroy(&dsa->dsa_waiters);
 
 	kmem_free(dsa, sizeof (*dsa));
 }
@@ -2198,6 +2226,7 @@ dmu_sync_late_arrival(zio_t *pio, objset_t *os, dmu_sync_cb_t *done, zgd_t *zgd,
 	dsa->dsa_done = done;
 	dsa->dsa_zgd = zgd;
 	dsa->dsa_tx = tx;
+	dsa->dsa_dio_verify_fails = NULL;
 
 	/*
 	 * Since we are currently syncing this txg, it's nontrivial to
@@ -2226,7 +2255,8 @@ dmu_sync_late_arrival(zio_t *pio, objset_t *os, dmu_sync_cb_t *done, zgd_t *zgd,
 	    abd_get_from_buf(zgd->zgd_db->db_data, zgd->zgd_db->db_size),
 	    zgd->zgd_db->db_size, zgd->zgd_db->db_size, zp,
 	    dmu_sync_late_arrival_ready, NULL, dmu_sync_late_arrival_done,
-	    dsa, ZIO_PRIORITY_SYNC_WRITE, ZIO_FLAG_CANFAIL, zb));
+	    dsa, ZIO_PRIORITY_SYNC_WRITE, ZIO_FLAG_CANFAIL | ZIO_FLAG_ZILWRITE,
+	    zb));
 
 	return (0);
 }
@@ -2244,17 +2274,20 @@ dmu_sync_late_arrival(zio_t *pio, objset_t *os, dmu_sync_cb_t *done, zgd_t *zgd,
  *	ENOENT: the block was dbuf_free_range()'d, so there's nothing to do.
  *		The caller should not log the write.
  *
- *	EALREADY: this block is already in the process of being synced.
- *		The caller should track its progress (somehow).
- *
- *	EIO: could not do the I/O.
+ *	EIO: could not do the I/O, or the block was replaced by a block
+ *		clone.
  *		The caller should do a txg_wait_synced().
  *
  *	0: the I/O has been initiated.
  *		The caller should log this blkptr in the done callback.
  *		It is possible that the I/O will fail, in which case
  *		the error will be reported to the done callback and
- *		propagated to pio from zio_done().
+ *		propagated to pio from zio_done().  If another dmu_sync()
+ *		of the block in this txg is in progress, *zgd_bp is set to
+ *		its blkptr, and the done callback is called with its error,
+ *		when it completes.  If one has completed, *zgd_bp is set to
+ *		its blkptr and the done callback is called before dmu_sync()
+ *		returns.
  */
 int
 dmu_sync(zio_t *pio, uint64_t txg, dmu_sync_cb_t *done, zgd_t *zgd)
@@ -2290,7 +2323,6 @@ dmu_sync(zio_t *pio, uint64_t txg, dmu_sync_cb_t *done, zgd_t *zgd)
 	 * sync thread will block in dbuf_sync_leaf() until we drop db_mtx.
 	 */
 	mutex_enter(&db->db_mtx);
-
 	if (txg <= spa_last_synced_txg(os->os_spa)) {
 		/*
 		 * This txg has already synced.  There's nothing to do.
@@ -2322,21 +2354,6 @@ dmu_sync(zio_t *pio, uint64_t txg, dmu_sync_cb_t *done, zgd_t *zgd)
 	dr_next = list_next(&db->db_dirty_records, dr);
 	ASSERT(dr_next == NULL || dr_next->dr_txg < txg);
 
-	if (db->db_blkptr != NULL) {
-		/*
-		 * We need to fill in zgd_bp with the current blkptr so that
-		 * the nopwrite code can check if we're writing the same
-		 * data that's already on disk.  We can only nopwrite if we
-		 * are sure that after making the copy, db_blkptr will not
-		 * change until our i/o completes.  We ensure this by
-		 * holding the db_mtx, and only allowing nopwrite if the
-		 * block is not already dirty (see below).  This is verified
-		 * by dmu_sync_done(), which VERIFYs that the db_blkptr has
-		 * not changed.
-		 */
-		*zgd->zgd_bp = *db->db_blkptr;
-	}
-
 	/*
 	 * Assume the on-disk data is X, the current syncing data (in
 	 * txg - 1) is Y, and the current in-memory data is Z (currently
@@ -2358,6 +2375,13 @@ dmu_sync(zio_t *pio, uint64_t txg, dmu_sync_cb_t *done, zgd_t *zgd)
 	 * (dnode_block_freed()).  This behavior is verified by
 	 * zio_done(), which VERIFYs that the override BP is identical
 	 * to the on-disk BP.
+	 *
+	 * Check this before copying the BP.  The sync of a free zeroes
+	 * the BP before it removes the range from dn_free_ranges under
+	 * dn_mtx, without holding db_mtx, so a copy made before the
+	 * zeroing and a check made after the removal would nopwrite
+	 * against the freed block.  If dnode_block_freed() finds no
+	 * free, any free has already zeroed the BP.
 	 */
 	if (dr_next != NULL) {
 		zp.zp_nopwrite = B_FALSE;
@@ -2368,34 +2392,90 @@ dmu_sync(zio_t *pio, uint64_t txg, dmu_sync_cb_t *done, zgd_t *zgd)
 		DB_DNODE_EXIT(db);
 	}
 
-	ASSERT(dr->dr_txg == txg);
-	if (dr->dt.dl.dr_override_state == DR_IN_DMU_SYNC ||
-	    dr->dt.dl.dr_override_state == DR_OVERRIDDEN) {
+	if (db->db_blkptr != NULL) {
 		/*
-		 * We have already issued a sync write for this buffer,
-		 * or this buffer has already been synced.  It could not
-		 * have been dirtied since, or we would have cleared the state.
+		 * We need to fill in zgd_bp with the current blkptr so that
+		 * the nopwrite code can check if we're writing the same
+		 * data that's already on disk.  We can only nopwrite if we
+		 * are sure that after making the copy, db_blkptr will not
+		 * change until our i/o completes.  We ensure this by
+		 * holding the db_mtx, and only allowing nopwrite if the
+		 * block is not already dirty (see above).  This is verified
+		 * by dmu_sync_done(), which VERIFYs that the db_blkptr has
+		 * not changed.
+		 */
+		*zgd->zgd_bp = *db->db_blkptr;
+	}
+
+	ASSERT(dr->dr_txg == txg);
+	if (dr->dt.dl.dr_override_state == DR_IN_DMU_SYNC) {
+		dmu_sync_arg_t *wdsa = dr->dt.dl.dr_sync_arg;
+		dmu_sync_waiter_t *dsw;
+
+		/*
+		 * Another sync write of this buffer is in progress.  Its copy
+		 * holds our data: the buffer could not have been dirtied
+		 * since, or we would have cleared the state.  dmu_sync_done()
+		 * will give us its blkptr.  Until then, hold our log block
+		 * with a child of pio, as our own write would.
+		 */
+		dsw = kmem_alloc(sizeof (*dsw), KM_SLEEP);
+		dsw->dsw_done = done;
+		dsw->dsw_zgd = zgd;
+		dsw->dsw_zio = zio_null(pio, os->os_spa, NULL, NULL, NULL,
+		    ZIO_FLAG_CANFAIL);
+		list_insert_tail(&wdsa->dsa_waiters, dsw);
+		mutex_exit(&db->db_mtx);
+		return (0);
+	}
+	if (dr->dt.dl.dr_brtwrite) {
+		/*
+		 * A block clone replaced this buffer after our write.  Its
+		 * blkptr points to a block allocated in an earlier txg,
+		 * which the log can't claim or free, so wait for the txg to
+		 * sync instead.  Dropping the record would not do: the log
+		 * could end after a later record but before the clone's,
+		 * and replay would apply that later write without this one.
 		 */
 		mutex_exit(&db->db_mtx);
-		return (SET_ERROR(EALREADY));
+		return (SET_ERROR(EIO));
+	}
+	if (dr->dt.dl.dr_override_state == DR_OVERRIDDEN) {
+		/*
+		 * This buffer has already been written by a sync write, and
+		 * not dirtied since.  Log that write's blkptr.  The same
+		 * blkptr may be in other log records; claim and free skip
+		 * duplicates.  (zfs_get_data() logs a Direct I/O write's
+		 * blkptr itself, without calling dmu_sync().)
+		 */
+		*zgd->zgd_bp = dr->dt.dl.dr_overridden_by;
+		mutex_exit(&db->db_mtx);
+		zil_lwb_add_block(zgd->zgd_lwb, zgd->zgd_bp);
+		done(zgd, 0);
+		return (0);
 	}
 
 	ASSERT0(dr->dt.dl.dr_has_raw_params);
 	ASSERT(dr->dt.dl.dr_override_state == DR_NOT_OVERRIDDEN);
-	dr->dt.dl.dr_override_state = DR_IN_DMU_SYNC;
-	mutex_exit(&db->db_mtx);
 
 	dsa = kmem_alloc(sizeof (dmu_sync_arg_t), KM_SLEEP);
 	dsa->dsa_dr = dr;
 	dsa->dsa_done = done;
 	dsa->dsa_zgd = zgd;
 	dsa->dsa_tx = NULL;
+	dsa->dsa_dio_verify_fails = NULL;
+	list_create(&dsa->dsa_waiters, sizeof (dmu_sync_waiter_t),
+	    offsetof(dmu_sync_waiter_t, dsw_node));
+
+	dr->dt.dl.dr_override_state = DR_IN_DMU_SYNC;
+	dr->dt.dl.dr_sync_arg = dsa;
+	mutex_exit(&db->db_mtx);
 
 	zio_nowait(arc_write(pio, os->os_spa, txg, zgd->zgd_bp,
 	    dr->dt.dl.dr_data, !DBUF_IS_CACHEABLE(db),
 	    dbuf_is_l2cacheable(db, NULL), &zp, dmu_sync_ready, NULL,
-	    dmu_sync_done, dsa, ZIO_PRIORITY_SYNC_WRITE, ZIO_FLAG_CANFAIL,
-	    &zb));
+	    dmu_sync_done, dsa, ZIO_PRIORITY_SYNC_WRITE,
+	    ZIO_FLAG_CANFAIL | ZIO_FLAG_ZILWRITE, &zb));
 
 	return (0);
 }
@@ -2705,8 +2785,9 @@ dmu_write_policy(objset_t *os, dnode_t *dn, int level, int wp, zio_prop_t *zp)
  * a dnode is dirty report the dnode as having no holes by returning EBUSY
  * which is always safe to do.
  */
-int
-dmu_offset_next(objset_t *os, uint64_t object, boolean_t hole, uint64_t *off)
+static int
+dmu_offset_next_impl(objset_t *os, uint64_t object, boolean_t hole,
+    uint64_t *off, boolean_t wait)
 {
 	dnode_t *dn;
 	uint64_t txg, maxtxg = 0;
@@ -2721,9 +2802,9 @@ restart:
 
 	if (dnode_is_dirty(dn)) {
 		/*
-		 * If the zfs_dmu_offset_next_sync module option is enabled
-		 * then hole reporting has been requested.  Dirty dnodes
-		 * must be synced to disk to accurately report holes.
+		 * If the caller asked to wait, as dmu_offset_next()
+		 * does when zfs_dmu_offset_next_sync is set, dirty
+		 * dnodes must be synced to disk to report holes.
 		 *
 		 * Provided a RL_READER rangelock spanning 0-UINT64_MAX is
 		 * held by the caller only limited restarts will be required.
@@ -2731,7 +2812,7 @@ restart:
 		 * returning EBUSY and not reporting holes after at most
 		 * TXG_CONCURRENT_STATES (3) restarts.
 		 */
-		if (zfs_dmu_offset_next_sync) {
+		if (wait) {
 			rw_exit(&dn->dn_struct_rwlock);
 			dnode_rele(dn, FTAG);
 
@@ -2755,6 +2836,21 @@ restart:
 	dnode_rele(dn, FTAG);
 
 	return (err);
+}
+
+int
+dmu_offset_next(objset_t *os, uint64_t object, boolean_t hole,
+    uint64_t *off)
+{
+	return (dmu_offset_next_impl(os, object, hole, off,
+	    zfs_dmu_offset_next_sync));
+}
+
+int
+dmu_offset_next_nowait(objset_t *os, uint64_t object, boolean_t hole,
+    uint64_t *off)
+{
+	return (dmu_offset_next_impl(os, object, hole, off, B_FALSE));
 }
 
 int

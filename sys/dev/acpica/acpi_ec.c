@@ -41,10 +41,8 @@
 #include <machine/resource.h>
 #include <sys/rman.h>
 
-#include <contrib/dev/acpica/include/acpi.h>
-#include <contrib/dev/acpica/include/accommon.h>
-
 #include <dev/acpica/acpivar.h>
+#include <contrib/dev/acpica/include/accommon.h>
 
 /* Hooks for the ACPI CA debugging infrastructure */
 #define _COMPONENT	ACPI_EC
@@ -298,7 +296,7 @@ acpi_ec_ecdt_probe(device_t parent)
     }
 
     /* Find and save the ACPI handle for this device. */
-    status = AcpiGetHandle(NULL, ecdt->Id, &h);
+    status = AcpiGetHandle(ACPI_ROOT_OBJECT, ecdt->Id, &h);
     if (ACPI_FAILURE(status)) {
 	device_delete_child(parent, child);
 	printf("%s: can't get handle\n", __func__);

@@ -34,6 +34,7 @@ extern "C" {
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/wait.h>
+
 #include <signal.h>
 #include <unistd.h>
 }
@@ -58,7 +59,6 @@ extern "C" {
 }
 
 #include "atf-c++/detail/application.hpp"
-#include "atf-c++/detail/auto_array.hpp"
 #include "atf-c++/detail/env.hpp"
 #include "atf-c++/detail/exceptions.hpp"
 #include "atf-c++/detail/fs.hpp"
@@ -66,9 +66,9 @@ extern "C" {
 #include "atf-c++/detail/text.hpp"
 
 #if defined(HAVE_GNU_GETOPT)
-#   define GETOPT_POSIX "+"
+#define GETOPT_POSIX "+"
 #else
-#   define GETOPT_POSIX ""
+#define GETOPT_POSIX ""
 #endif
 
 namespace impl = atf::tests;
@@ -123,13 +123,7 @@ static void
 set_program_name(const char* argv0)
 {
     const std::string program_name = atf::fs::path(argv0).leaf_name();
-    // Libtool workaround: if running from within the source tree (binaries
-    // that are not installed yet), skip the "lt-" prefix added to files in
-    // the ".libs" directory to show the real (not temporary) name.
-    if (program_name.substr(0, 3) == "lt-")
-        Program_Name = program_name.substr(3);
-    else
-        Program_Name = program_name;
+    Program_Name = program_name;
 }
 
 bool
@@ -142,8 +136,8 @@ detail::match(const std::string& regexp, const std::string& str)
 // The "tc" class.
 // ------------------------------------------------------------------------
 
-static std::map< atf_tc_t*, impl::tc* > wraps;
-static std::map< const atf_tc_t*, const impl::tc* > cwraps;
+static std::map<atf_tc_t*, impl::tc*> wraps;
+static std::map<const atf_tc_t*, const impl::tc*> cwraps;
 
 struct impl::tc_impl {
 private:
@@ -162,27 +156,24 @@ public:
     {
     }
 
-    static void
-    wrap_head(atf_tc_t *tc)
+    static void wrap_head(atf_tc_t* tc)
     {
-        std::map< atf_tc_t*, impl::tc* >::iterator iter = wraps.find(tc);
+        std::map<atf_tc_t*, impl::tc*>::iterator iter = wraps.find(tc);
         INV(iter != wraps.end());
         (*iter).second->head();
     }
 
-    static void
-    wrap_body(const atf_tc_t *tc)
+    static void wrap_body(const atf_tc_t* tc)
     {
-        std::map< const atf_tc_t*, const impl::tc* >::const_iterator iter =
+        std::map<const atf_tc_t*, const impl::tc*>::const_iterator iter =
             cwraps.find(tc);
         INV(iter != cwraps.end());
         (*iter).second->body();
     }
 
-    static void
-    wrap_cleanup(const atf_tc_t *tc)
+    static void wrap_cleanup(const atf_tc_t* tc)
     {
-        std::map< const atf_tc_t*, const impl::tc* >::const_iterator iter =
+        std::map<const atf_tc_t*, const impl::tc*>::const_iterator iter =
             cwraps.find(tc);
         INV(iter != cwraps.end());
         (*iter).second->cleanup();
@@ -207,72 +198,69 @@ impl::tc::init(const vars_map& config)
 {
     atf_error_t err;
 
-    auto_array< const char * > array(new const char*[(config.size() * 2) + 1]);
-    const char **ptr = array.get();
-    for (vars_map::const_iterator iter = config.begin();
-         iter != config.end(); iter++) {
-         *ptr = (*iter).first.c_str();
-         *(ptr + 1) = (*iter).second.c_str();
-         ptr += 2;
+    std::vector<const char*> array;
+    array.reserve((config.size() * 2) + 1);
+
+    for (vars_map::const_iterator iter = config.begin(); iter != config.end();
+         iter++) {
+        array.push_back((*iter).first.c_str());
+        array.push_back((*iter).second.c_str());
     }
-    *ptr = NULL;
+    array.push_back(nullptr);
 
     wraps[&pimpl->m_tc] = this;
     cwraps[&pimpl->m_tc] = this;
 
     err = atf_tc_init(&pimpl->m_tc, pimpl->m_ident.c_str(), pimpl->wrap_head,
-        pimpl->wrap_body, pimpl->m_has_cleanup ? pimpl->wrap_cleanup : NULL,
-        array.get());
+                      pimpl->wrap_body,
+                      pimpl->m_has_cleanup ? pimpl->wrap_cleanup : NULL,
+                      array.data());
     if (atf_is_error(err))
         throw_atf_error(err);
 }
 
 bool
-impl::tc::has_config_var(const std::string& var)
-    const
+impl::tc::has_config_var(const std::string& var) const
 {
     return atf_tc_has_config_var(&pimpl->m_tc, var.c_str());
 }
 
 bool
-impl::tc::has_md_var(const std::string& var)
-    const
+impl::tc::has_md_var(const std::string& var) const
 {
     return atf_tc_has_md_var(&pimpl->m_tc, var.c_str());
 }
 
 const std::string
-impl::tc::get_config_var(const std::string& var)
-    const
+impl::tc::get_config_var(const std::string& var) const
 {
     return atf_tc_get_config_var(&pimpl->m_tc, var.c_str());
 }
 
 const std::string
-impl::tc::get_config_var(const std::string& var, const std::string& defval)
-    const
+impl::tc::get_config_var(const std::string& var,
+                         const std::string& defval) const
 {
     return atf_tc_get_config_var_wd(&pimpl->m_tc, var.c_str(), defval.c_str());
 }
 
 const std::string
-impl::tc::get_md_var(const std::string& var)
-    const
+impl::tc::get_md_var(const std::string& var) const
 {
     return atf_tc_get_md_var(&pimpl->m_tc, var.c_str());
 }
 
 const impl::vars_map
-impl::tc::get_md_vars(void)
-    const
+impl::tc::get_md_vars(void) const
 {
     vars_map vars;
 
-    char **array = atf_tc_get_md_vars(&pimpl->m_tc);
+    char** array = atf_tc_get_md_vars(&pimpl->m_tc);
     try {
-        char **ptr;
+        char** ptr;
         for (ptr = array; *ptr != NULL; ptr += 2)
             vars[*ptr] = *(ptr + 1);
+        atf_utils_free_charpp(array);
     } catch (...) {
         atf_utils_free_charpp(array);
         throw;
@@ -290,8 +278,7 @@ impl::tc::set_md_var(const std::string& var, const std::string& val)
 }
 
 void
-impl::tc::run(const std::string& resfile)
-    const
+impl::tc::run(const std::string& resfile) const
 {
     atf_error_t err = atf_tc_run(&pimpl->m_tc, resfile.c_str());
     if (atf_is_error(err))
@@ -299,8 +286,7 @@ impl::tc::run(const std::string& resfile)
 }
 
 void
-impl::tc::run_cleanup(void)
-    const
+impl::tc::run_cleanup(void) const
 {
     atf_error_t err = atf_tc_cleanup(&pimpl->m_tc);
     if (atf_is_error(err))
@@ -313,21 +299,18 @@ impl::tc::head(void)
 }
 
 void
-impl::tc::cleanup(void)
-    const
+impl::tc::cleanup(void) const
 {
 }
 
 void
-impl::tc::require_kmod(const std::string& kmod)
-    const
+impl::tc::require_kmod(const std::string& kmod) const
 {
     atf_tc_require_kmod(kmod.c_str());
 }
 
 void
-impl::tc::require_prog(const std::string& prog)
-    const
+impl::tc::require_prog(const std::string& prog) const
 {
     atf_tc_require_prog(prog.c_str());
 }
@@ -412,7 +395,7 @@ impl::tc::expect_timeout(const std::string& reason)
 
 namespace {
 
-typedef std::vector< impl::tc * > tc_vector;
+typedef std::vector<impl::tc*> tc_vector;
 
 enum tc_part { BODY, CLEANUP };
 
@@ -422,7 +405,7 @@ parse_vflag(const std::string& str, atf::tests::vars_map& vars)
     if (str.empty())
         throw std::runtime_error("-v requires a non-empty argument");
 
-    std::vector< std::string > ws = atf::text::split(str, "=");
+    std::vector<std::string> ws = atf::text::split(str, "=");
     if (ws.size() == 1 && str[str.length() - 1] == '=') {
         vars[ws[0]] = "";
     } else {
@@ -448,7 +431,8 @@ handle_srcdir(const char* argv0, const std::string& srcdir_arg)
 
     if (!atf::fs::exists(srcdir / Program_Name))
         throw usage_error("Cannot find the test program in the source "
-                          "directory `%s'", srcdir.c_str());
+                          "directory `%s'",
+                          srcdir.c_str());
 
     if (!srcdir.is_absolute())
         srcdir = srcdir.to_absolute();
@@ -461,9 +445,7 @@ init_tcs(void (*add_tcs)(tc_vector&), tc_vector& tcs,
          const atf::tests::vars_map& vars)
 {
     add_tcs(tcs);
-    for (tc_vector::iterator iter = tcs.begin(); iter != tcs.end(); iter++) {
-        impl::tc* tc = *iter;
-
+    for (auto& tc : tcs) {
         tc->init(vars);
     }
 }
@@ -473,8 +455,8 @@ list_tcs(const tc_vector& tcs)
 {
     detail::atf_tp_writer writer(std::cout);
 
-    for (tc_vector::const_iterator iter = tcs.begin();
-         iter != tcs.end(); iter++) {
+    for (tc_vector::const_iterator iter = tcs.begin(); iter != tcs.end();
+         iter++) {
         const impl::vars_map vars = (*iter)->get_md_vars();
 
         {
@@ -499,9 +481,8 @@ list_tcs(const tc_vector& tcs)
 static impl::tc*
 find_tc(tc_vector tcs, const std::string& name)
 {
-    std::vector< std::string > ids;
-    for (tc_vector::iterator iter = tcs.begin();
-         iter != tcs.end(); iter++) {
+    std::vector<std::string> ids;
+    for (tc_vector::iterator iter = tcs.begin(); iter != tcs.end(); iter++) {
         impl::tc* tc = *iter;
 
         if (tc->get_md_var("ident") == name)
@@ -510,7 +491,7 @@ find_tc(tc_vector tcs, const std::string& name)
     throw usage_error("Unknown test case `%s'", name.c_str());
 }
 
-static std::pair< std::string, tc_part >
+static std::pair<std::string, tc_part>
 process_tcarg(const std::string& tcarg)
 {
     const std::string::size_type pos = tcarg.find(':');
@@ -533,18 +514,19 @@ process_tcarg(const std::string& tcarg)
 static int
 run_tc(tc_vector& tcs, const std::string& tcarg, const atf::fs::path& resfile)
 {
-    const std::pair< std::string, tc_part > fields = process_tcarg(tcarg);
+    const std::pair<std::string, tc_part> fields = process_tcarg(tcarg);
 
     impl::tc* tc = find_tc(tcs, fields.first);
 
-    if (!atf::env::has("__RUNNING_INSIDE_ATF_RUN") || atf::env::get(
-        "__RUNNING_INSIDE_ATF_RUN") != "internal-yes-value")
-    {
-        std::cerr << Program_Name << ": WARNING: Running test cases outside "
-            "of kyua(1) is unsupported\n";
-        std::cerr << Program_Name << ": WARNING: No isolation nor timeout "
-            "control is being applied; you may get unexpected failures; see "
-            "atf-test-case(4)\n";
+    if (!atf::env::has("__RUNNING_INSIDE_ATF_RUN") ||
+        atf::env::get("__RUNNING_INSIDE_ATF_RUN") != "internal-yes-value") {
+        std::cerr << Program_Name
+                  << ": WARNING: Running test cases outside of kyua(1) is "
+                     "unsupported\n";
+        std::cerr
+            << Program_Name
+            << ": WARNING: No isolation nor timeout control is being applied; "
+               "you may get unexpected failures; see atf-test-case(4)\n";
     }
 
     switch (fields.second) {
@@ -616,38 +598,36 @@ safe_main(int argc, char** argv, void (*add_tcs)(tc_vector&))
 
     int errcode;
 
-    tc_vector tcs;
     if (lflag) {
         if (argc > 0)
             throw usage_error("Cannot provide test case names with -l");
-
-        init_tcs(add_tcs, tcs, vars);
-        errcode = list_tcs(tcs);
     } else {
         if (argc == 0)
             throw usage_error("Must provide a test case name");
         else if (argc > 1)
             throw usage_error("Cannot provide more than one test case name");
         INV(argc == 1);
-
-        init_tcs(add_tcs, tcs, vars);
-        errcode = run_tc(tcs, argv[0], resfile);
     }
-    for (tc_vector::iterator iter = tcs.begin(); iter != tcs.end(); iter++) {
-        impl::tc* tc = *iter;
-
-        delete tc;
+    tc_vector tcs;
+    try {
+        init_tcs(add_tcs, tcs, vars);
+        errcode = lflag ? list_tcs(tcs) : run_tc(tcs, argv[0], resfile);
+    } catch (...) {
+        for (auto& tc : tcs) {
+            delete tc;
+        }
+        throw;
     }
 
     return errcode;
 }
 
-}  // anonymous namespace
+} // anonymous namespace
 
 namespace atf {
-    namespace tests {
-        int run_tp(int, char**, void (*)(tc_vector&));
-    }
+namespace tests {
+int run_tp(int, char**, void (*)(tc_vector&));
+}
 }
 
 int
@@ -657,9 +637,9 @@ impl::run_tp(int argc, char** argv, void (*add_tcs)(tc_vector&))
         set_program_name(argv[0]);
         return ::safe_main(argc, argv, add_tcs);
     } catch (const usage_error& e) {
-        std::cerr
-            << Program_Name << ": ERROR: " << e.what() << '\n'
-            << Program_Name << ": See atf-test-program(1) for usage details.\n";
+        std::cerr << Program_Name << ": ERROR: " << e.what() << '\n'
+                  << Program_Name
+                  << ": See atf-test-program(1) for usage details.\n";
         return EXIT_FAILURE;
     }
 }

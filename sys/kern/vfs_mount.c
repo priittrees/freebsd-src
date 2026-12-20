@@ -36,12 +36,13 @@
  * SUCH DAMAGE.
  */
 
-#include <sys/param.h>
+#include <sys/systm.h>
+#include <sys/ckdint.h>
 #include <sys/conf.h>
-#include <sys/smp.h>
 #include <sys/devctl.h>
 #include <sys/eventhandler.h>
 #include <sys/fcntl.h>
+#include <sys/filedesc.h>
 #include <sys/jail.h>
 #include <sys/kernel.h>
 #include <sys/ktr.h>
@@ -53,15 +54,14 @@
 #include <sys/namei.h>
 #include <sys/priv.h>
 #include <sys/proc.h>
-#include <sys/filedesc.h>
 #include <sys/reboot.h>
 #include <sys/sbuf.h>
+#include <sys/smp.h>
 #include <sys/stdarg.h>
-#include <sys/syscallsubr.h>
-#include <sys/sysproto.h>
 #include <sys/sx.h>
+#include <sys/syscallsubr.h>
 #include <sys/sysctl.h>
-#include <sys/systm.h>
+#include <sys/sysproto.h>
 #include <sys/taskqueue.h>
 #include <sys/vnode.h>
 #include <vm/uma.h>
@@ -79,6 +79,7 @@
 
 static int	vfs_domount(struct thread *td, const char *fstype, char *fspath,
 		    uint64_t fsflags, bool only_export, bool jail_export,
+		    char *check_fsid_str, char **bailmsg_p,
 		    struct vfsoptlist **optlist);
 static void	free_mntarg(struct mntarg *ma);
 static void	pnfsd_waitreplenish(struct mount *mp);
@@ -262,7 +263,7 @@ vfs_isopt_rw(const char *opt)
 static int
 vfs_equalopts(const char *opt1, const char *opt2)
 {
-	char *p;
+	const char *p;
 
 	/* "opt" vs. "opt" or "noopt" vs. "noopt" */
 	if (strcmp(opt1, opt2) == 0)
@@ -435,9 +436,16 @@ struct nmount_args {
 int
 sys_nmount(struct thread *td, struct nmount_args *uap)
 {
+	return (kern_nmount(td, uap->iovp, uap->iovcnt, uap->flags,
+	    copyinuio));
+}
+
+int
+kern_nmount(struct thread *td, struct iovec *iovp, u_int iovcnt, int flags32,
+    copyinuio_t *copyinuio_f)
+{
 	struct uio *auio;
 	int error;
-	u_int iovcnt;
 	uint64_t flags;
 
 	/*
@@ -445,11 +453,11 @@ sys_nmount(struct thread *td, struct nmount_args *uap)
 	 * 32-bits are passed in, but from here on everything handles
 	 * 64-bit flags correctly.
 	 */
-	flags = uap->flags;
+	flags = flags32;
 
 	AUDIT_ARG_FFLAGS(flags);
 	CTR4(KTR_VFS, "%s: iovp %p with iovcnt %d and flags %d", __func__,
-	    uap->iovp, uap->iovcnt, flags);
+	    (void *)iovp, iovcnt, flags);
 
 	/*
 	 * Filter out MNT_ROOTFS.  We do not want clients of nmount() in
@@ -460,18 +468,17 @@ sys_nmount(struct thread *td, struct nmount_args *uap)
 	 */
 	flags &= ~MNT_ROOTFS;
 
-	iovcnt = uap->iovcnt;
 	/*
 	 * Check that we have an even number of iovec's
 	 * and that we have at least two options.
 	 */
 	if ((iovcnt & 1) || (iovcnt < 4)) {
 		CTR2(KTR_VFS, "%s: failed for invalid iovcnt %d", __func__,
-		    uap->iovcnt);
+		    iovcnt);
 		return (EINVAL);
 	}
 
-	error = copyinuio(uap->iovp, iovcnt, &auio);
+	error = copyinuio_f(iovp, iovcnt, &auio);
 	if (error) {
 		CTR2(KTR_VFS, "%s: failed for invalid uio op with %d errno",
 		    __func__, error);
@@ -708,6 +715,7 @@ vfs_mount_alloc(struct vnode *vp, struct vfsconf *vfsp, const char *fspath,
 	TAILQ_INIT(&mp->mnt_notify);
 	mp->mnt_taskqueue_flags = 0;
 	mp->mnt_unmount_retries = 0;
+	TASK_INIT(&mp->mnt_bdflush_task, 0, mntfs_fsync_task, NULL);
 	return (mp);
 }
 
@@ -809,11 +817,11 @@ vfs_donmount(struct thread *td, uint64_t fsflags, struct uio *fsoptions)
 {
 	struct vfsoptlist *optlist;
 	struct vfsopt *opt, *tmp_opt;
-	char *fstype, *fspath, *errmsg;
+	char *fstype, *fspath, *errmsg, *bailmsg, *check_fsid_str;
 	int error, fstypelen, fspathlen, errmsg_len, errmsg_pos;
 	bool autoro, has_nonexport, only_export, jail_export;
 
-	errmsg = fspath = NULL;
+	errmsg = fspath = check_fsid_str = bailmsg = NULL;
 	errmsg_len = fspathlen = 0;
 	errmsg_pos = -1;
 	autoro = default_autoro;
@@ -977,6 +985,9 @@ vfs_donmount(struct thread *td, uint64_t fsflags, struct uio *fsoptions)
 		} else if (strcmp(opt->name, "noemptydir") == 0) {
 			fsflags &= ~MNT_EMPTYDIR;
 			do_freeopt = 1;
+		} else if (strcmp(opt->name, "check_fsid") == 0) {
+			check_fsid_str = strndup(opt->value, opt->len, M_MOUNT);
+			do_freeopt = 1;
 		}
 		if (do_freeopt)
 			vfs_freeopt(optlist, opt);
@@ -1008,11 +1019,10 @@ vfs_donmount(struct thread *td, uint64_t fsflags, struct uio *fsoptions)
 		jail_export = true;
 
 	error = vfs_domount(td, fstype, fspath, fsflags, only_export,
-	    jail_export, &optlist);
-	if (error == ENODEV) {
-		error = EINVAL;
+	    jail_export, check_fsid_str, &bailmsg, &optlist);
+	if (bailmsg != NULL) {
 		if (errmsg != NULL)
-			strncpy(errmsg, "Invalid fstype", errmsg_len);
+			strncpy(errmsg, bailmsg, errmsg_len);
 		goto bail;
 	}
 
@@ -1027,7 +1037,7 @@ vfs_donmount(struct thread *td, uint64_t fsflags, struct uio *fsoptions)
 		    " trying R/O mount\n", __func__);
 		fsflags |= MNT_RDONLY;
 		error = vfs_domount(td, fstype, fspath, fsflags, only_export,
-		    jail_export, &optlist);
+		    jail_export, check_fsid_str, &bailmsg, &optlist);
 	}
 bail:
 	/* copyout the errmsg */
@@ -1171,12 +1181,14 @@ vfs_domount_first(
 	if (error == 0)
 		error = vinvalbuf(vp, V_SAVE, 0, 0);
 	if (vfsp->vfc_flags & VFCF_FILEMOUNT) {
-		if (error == 0 && vp->v_type != VDIR && vp->v_type != VREG && vp->v_type != VSOCK)
+		if (error == 0 && vp->v_type != VDIR && vp->v_type != VREG &&
+		    vp->v_type != VSOCK)
 			error = EINVAL;
 		/*
 		 * For file mounts, ensure that there is only one hardlink to the file.
 		 */
-		if (error == 0 && (vp->v_type == VREG || vp->v_type == VSOCK) && va.va_nlink != 1)
+		if (error == 0 && (vp->v_type == VREG || vp->v_type == VSOCK) &&
+		    va.va_nlink != 1)
 			error = EINVAL;
 	} else {
 		if (error == 0 && vp->v_type != VDIR)
@@ -1627,6 +1639,9 @@ vfs_domount(
 	uint64_t fsflags,		/* Flags common to all filesystems. */
 	bool only_export,		/* Got export option. */
 	bool jail_export,		/* Got export option in vnet prison. */
+	char *check_fsid_str,		/* fsid of an inode we're expecting
+					   to mount over. */
+	char **bailmsg_p,		/* textual error returned to caller */
 	struct vfsoptlist **optlist	/* Options local to the filesystem. */
 	)
 {
@@ -1634,6 +1649,7 @@ vfs_domount(
 	struct nameidata nd;
 	struct vnode *vp;
 	char *pathbuf;
+	fsid_t check_fsid;
 	int error;
 
 	/*
@@ -1643,6 +1659,18 @@ vfs_domount(
 	 */
 	if (strlen(fstype) >= MFSNAMELEN || strlen(fspath) >= MNAMELEN)
 		return (ENAMETOOLONG);
+
+	if (check_fsid_str != NULL) {
+		bool parsed;
+
+		parsed = sscanf(check_fsid_str, "FSID:%d:%d",
+		    &check_fsid.val[0], &check_fsid.val[1]) == 2;
+		free(check_fsid_str, M_MOUNT);
+		if (!parsed) {
+			*bailmsg_p = "Invalid check_fsid value";
+			return (ENOENT);
+		}
+	}
 
 	if (jail_export) {
 		error = priv_check(td, PRIV_NFS_DAEMON);
@@ -1679,8 +1707,10 @@ vfs_domount(
 	if ((fsflags & MNT_UPDATE) == 0) {
 		/* Don't try to load KLDs if we're mounting the root. */
 		if (fsflags & MNT_ROOTFS) {
-			if ((vfsp = vfs_byname(fstype)) == NULL)
-				return (ENODEV);
+			if ((vfsp = vfs_byname(fstype)) == NULL) {
+				*bailmsg_p = "Invalid fstype";
+				return (EINVAL);
+			}
 		} else {
 			if ((vfsp = vfs_byname_kld(fstype, td, &error)) == NULL)
 				return (error);
@@ -1696,6 +1726,20 @@ vfs_domount(
 	if (error != 0)
 		return (error);
 	vp = nd.ni_vp;
+	if (check_fsid_str != NULL) {
+		struct mount *mp;
+
+		mp = vfs_getvfs(&check_fsid);
+		if (mp != vp->v_mount) {
+			vput(vp);
+			error = ENOENT;
+			*bailmsg_p = "vnode's FSID does not match check_fsid";
+		}
+		if (mp != NULL)
+			vfs_rel(mp);
+		if (error != 0)
+			goto out;
+	}
 	/*
 	 * Don't allow stacking file mounts to work around problems with the way
 	 * that namei sets nd.ni_dvp to vp_crossmp for these.
@@ -2340,8 +2384,17 @@ dounmount(struct mount *mp, uint64_t flags, struct thread *td)
 
 	vfs_op_enter(mp);
 
-	vn_start_write(NULL, &mp, V_WAIT);
+	/*
+	 * Do vn_start_write() inline, and set MNTK_UNMOUNT in the same
+	 * interlock hold.  Otherwise, a VS_SKIP_UNMOUNT suspender could
+	 * miss MNTK_UNMOUNT and wait for our write reference, while we
+	 * wait for its busy to drain.
+	 */
 	MNT_ILOCK(mp);
+	while ((mp->mnt_kern_flag & MNTK_SUSPEND) != 0)
+		msleep(&mp->mnt_flag, MNT_MTX(mp), PRI_MAX_KERN, "suspfs", 0);
+	MNT_REF(mp);
+	mp->mnt_writeopcount++;
 	if ((mp->mnt_kern_flag & MNTK_UNMOUNT) != 0 ||
 	    (mp->mnt_flag & MNT_UPDATE) != 0 ||
 	    !TAILQ_EMPTY(&mp->mnt_uppers)) {
@@ -2646,25 +2699,31 @@ vfs_getopt_size(struct vfsoptlist *opts, const char *name, off_t *value)
 	iv = strtoq(opt_value, &vtp, 0);
 	if (vtp == opt_value || (vtp[0] != '\0' && vtp[1] != '\0'))
 		return (EINVAL);
-	if (iv < 0)
+	if (iv < 0 || iv == QUAD_MAX)
 		return (EINVAL);
 	switch (vtp[0]) {
 	case 't': case 'T':
-		iv *= 1024;
+		if (ckd_mul(&iv, iv, 1024))
+			return (EINVAL);
 		/* FALLTHROUGH */
 	case 'g': case 'G':
-		iv *= 1024;
+		if (ckd_mul(&iv, iv, 1024))
+			return (EINVAL);
 		/* FALLTHROUGH */
 	case 'm': case 'M':
-		iv *= 1024;
+		if (ckd_mul(&iv, iv, 1024))
+			return (EINVAL);
 		/* FALLTHROUGH */
 	case 'k': case 'K':
-		iv *= 1024;
+		if (ckd_mul(&iv, iv, 1024))
+			return (EINVAL);
 	case '\0':
 		break;
 	default:
 		return (EINVAL);
 	}
+	if (iv < 0 || iv > OFF_MAX)
+		return (EINVAL);
 	*value = iv;
 
 	return (0);
@@ -2851,6 +2910,52 @@ vfs_mountedfrom(struct mount *mp, const char *from)
 	bzero(mp->mnt_stat.f_mntfromname, sizeof mp->mnt_stat.f_mntfromname);
 	strlcpy(mp->mnt_stat.f_mntfromname, from,
 	    sizeof mp->mnt_stat.f_mntfromname);
+}
+
+/*
+ * Look up the disk device named by fspec and check that the caller may open
+ * it for reading, and for writing unless mp is read-only.  The vnode is
+ * returned locked and referenced.
+ */
+int
+vfs_mount_getdev(struct mount *mp, const char *fspec, struct vnode **devvpp)
+{
+	struct nameidata nd;
+	struct thread *td;
+	struct vnode *devvp;
+	accmode_t accmode;
+	int error;
+
+	if (fspec == NULL)
+		return (EINVAL);
+	NDINIT(&nd, LOOKUP, FOLLOW | LOCKLEAF, UIO_SYSSPACE, fspec);
+	error = namei(&nd);
+	if (error != 0)
+		return (error);
+	NDFREE_PNBUF(&nd);
+	devvp = nd.ni_vp;
+
+	if (!vn_isdisk_error(devvp, &error)) {
+		vput(devvp);
+		return (error);
+	}
+
+	/*
+	 * If mount by non-root, then verify that user has necessary
+	 * permissions on the device.
+	 */
+	td = curthread;
+	accmode = VREAD;
+	if ((mp->mnt_flag & MNT_RDONLY) == 0)
+		accmode |= VWRITE;
+	error = VOP_ACCESS(devvp, accmode, td->td_ucred, td);
+	if (error != 0)
+		error = priv_check(td, PRIV_VFS_MOUNT_PERM);
+	if (error != 0)
+		vput(devvp);
+	else
+		*devvpp = devvp;
+	return (error);
 }
 
 /*
@@ -3153,6 +3258,7 @@ vfs_remount_ro(struct mount *mp)
 		if (mp->mnt_opt != NULL)
 			vfs_freeopts(mp->mnt_opt);
 		mp->mnt_opt = mp->mnt_optnew;
+		(void)VFS_STATFS(mp, &mp->mnt_stat);
 	} else {
 		MNT_ILOCK(mp);
 		mp->mnt_flag &= ~(MNT_UPDATE | MNT_FORCE | MNT_RDONLY);
@@ -3201,7 +3307,7 @@ suspend_all_fs(void)
 			vfs_unbusy(mp);
 			continue;
 		}
-		error = vfs_write_suspend(mp, 0);
+		error = vfs_write_suspend(mp, VS_SKIP_UNMOUNT);
 		if (error == 0) {
 			MNT_ILOCK(mp);
 			MPASS((mp->mnt_kern_flag & MNTK_SUSPEND_ALL) == 0);

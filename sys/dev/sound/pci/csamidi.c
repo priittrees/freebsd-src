@@ -53,17 +53,6 @@
 
 #include "mpufoi_if.h"
 
-/* pulled from mpu401.c */
-#define	MPU_DATAPORT	0
-#define	MPU_CMDPORT	1
-#define	MPU_STATPORT	1
-#define	MPU_RESET	0xff
-#define	MPU_UART	0x3f
-#define	MPU_ACK		0xfe
-#define	MPU_STATMASK	0xc0
-#define	MPU_OUTPUTBUSY	0x40
-#define	MPU_INPUTBUSY	0x80
-
 /* device private data */
 struct csa_midi_softc {
 	/* hardware resources */
@@ -277,5 +266,5 @@ static driver_t midicsa_driver = {
 };
 DRIVER_MODULE(snd_csa_midi, csa, midicsa_driver, 0, 0);
 MODULE_DEPEND(snd_csa_midi, snd_csa, 1, 1, 1);
-MODULE_DEPEND(snd_csa_midi, sound, SOUND_MINVER, SOUND_PREFVER, SOUND_MAXVER);
+MODULE_DEPEND(snd_csa_midi, sound, 1, 1, 1);
 MODULE_VERSION(snd_csa_midi, 1);

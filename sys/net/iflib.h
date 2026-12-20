@@ -91,7 +91,7 @@ typedef struct if_rxd_info {
 	uint32_t iri_csum_data;		/* m_pkthdr csum data */
 	uint32_t iri_flags;		/* see IFLIB_IRI_VALID_FLAGS */
 	uint8_t	 iri_nfrags;		/* number of fragments in packet */
-	uint8_t	 iri_rsstype;		/* RSS hash type */
+	enum m_hashtype iri_rsstype:4;	/* RSS hash type */
 	uint8_t	 iri_pad;		/* any padding in the received data */
 } *if_rxd_info_t;
 
@@ -239,7 +239,7 @@ typedef struct if_softc_ctx {
 	uint32_t __spare6__;
 	uint32_t __spare7__;
 	uint32_t __spare8__;
-	caddr_t __spare9__;
+	void *__spare9__;
 	int isc_disable_msix;
 	if_txrx_t isc_txrx;
 	struct ifmedia *isc_media;
@@ -360,7 +360,10 @@ typedef enum {
  * Driver understands page/bank i2c reads
  */
 #define	IFLIB_I2C_PAGE_BANK	0x200
-#define	IFLIB_SPARE6		0x400
+/*
+ * Non-TSO packets must not exceed isc_tx_nsegments DMA segments.
+ */
+#define	IFLIB_SPARSE_TX		0x400
 #define	IFLIB_SPARE5		0x800
 #define	IFLIB_SPARE4		0x1000
 #define	IFLIB_SPARE3		0x2000
@@ -452,6 +455,9 @@ void iflib_set_mac(if_ctx_t ctx, uint8_t mac[ETHER_ADDR_LEN]);
 void iflib_request_reset(if_ctx_t ctx);
 /* Defer a reset, but discard it if the interface is administratively down. */
 void iflib_request_reset_if_up(if_ctx_t ctx);
+
+/* Quiesce a registered datapath while holding the context lock exclusively. */
+int iflib_quiesce(if_ctx_t ctx);
 
 /* Report an error from the otherwise void ifdi_init method while it runs. */
 void iflib_init_failed(if_ctx_t ctx);

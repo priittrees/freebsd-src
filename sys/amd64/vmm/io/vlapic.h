@@ -78,7 +78,6 @@ void vlapic_sync_tpr(struct vlapic *vlapic);
 uint64_t vlapic_get_apicbase(struct vlapic *vlapic);
 int vlapic_set_apicbase(struct vlapic *vlapic, uint64_t val);
 void vlapic_set_x2apic_state(struct vcpu *vcpu, enum x2apic_state s);
-bool vlapic_enabled(struct vlapic *vlapic);
 
 void vlapic_deliver_intr(struct vm *vm, bool level, uint32_t dest, bool phys,
     int delmode, int vec);
@@ -114,5 +113,7 @@ int vlapic_snapshot(struct vm *vm, struct vm_snapshot_meta *meta);
 #endif
 
 int vm_handle_ipi(struct vcpu *vcpu, struct vm_exit *vme, bool *retu);
+
+bool vlapic_hw_disabled(const struct vlapic *);
 
 #endif	/* _VLAPIC_H_ */

@@ -198,7 +198,7 @@ umtx_key_match(const struct umtx_key *k1, const struct umtx_key *k2)
 	    k1->info.both.b == k2->info.both.b);
 }
 
-void umtx_abs_timeout_init(struct umtx_abs_timeout *, int, int,
+int umtx_abs_timeout_init(struct umtx_abs_timeout *, int, int,
     const struct timespec *);
 int umtx_copyin_timeout(const void *, struct timespec *);
 void umtx_exec(struct proc *p);
@@ -211,6 +211,8 @@ int umtxq_count(struct umtx_key *);
 void umtxq_free(struct umtx_q *);
 struct umtxq_chain *umtxq_getchain(struct umtx_key *);
 void umtxq_insert_queue(struct umtx_q *, int);
+void umtxq_lock_pair(struct umtx_key *, struct umtx_key *);
+void umtxq_unlock_pair(struct umtx_key *, struct umtx_key *);
 void umtxq_remove_queue(struct umtx_q *, int);
 int umtxq_requeue(struct umtx_key *, int, struct umtx_key *, int);
 int umtxq_signal_mask(struct umtx_key *, int, u_int);

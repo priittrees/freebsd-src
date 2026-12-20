@@ -28,16 +28,16 @@
 #include <sys/types.h>
 #include <sys/systm.h>
 #include <sys/bus.h>
+#include <sys/cpuset.h>
 #include <sys/kernel.h>
 #include <sys/malloc.h>
 #include <sys/module.h>
 #include <sys/rman.h>
-#include <sys/cpuset.h>
+#include <sys/smp.h>
 
 #include <machine/intr.h>
 #include <machine/resource.h>
 
-#include <contrib/dev/acpica/include/acpi.h>
 #include <dev/acpica/acpivar.h>
 
 #include <arm/arm/gic_common.h>
@@ -254,14 +254,24 @@ madt_process_gicc(ACPI_SUBTABLE_HEADER *entry, void *arg)
 {
 	struct process_gicc_args *gicc_args;
 	ACPI_MADT_GENERIC_INTERRUPT *gicc;
+	struct pcpu *pcpu;
+	int cpu;
 
 	gicc_args = (struct process_gicc_args *)arg;
 
 	if (entry->Type == ACPI_MADT_TYPE_GENERIC_INTERRUPT) {
 		gicc = (ACPI_MADT_GENERIC_INTERRUPT *)entry;
 
-		if (gicc->IrsId == gicc_args->irs_id)
-			CPU_SET(gicc->CpuInterfaceNumber, &gicc_args->cpuset);
+		if (gicc->IrsId == gicc_args->irs_id) {
+			/* Find CPU ID from gicc->ArmMpidr */
+			CPU_FOREACH(cpu) {
+				pcpu = pcpu_find(cpu);
+				if (pcpu->pc_mpidr != gicc->ArmMpidr)
+					continue;
+				CPU_SET(pcpu->pc_cpuid, &gicc_args->cpuset);
+				break;
+			}
+		}
 	}
 }
 
@@ -363,7 +373,13 @@ gic_v5_acpi_attach(device_t dev)
 	if (sc->gic_pic == NULL)
 		panic("%s: could not register PIC", device_get_nameunit(dev));
 
-	intr_ipi_pic_register(dev, 0);
+#ifdef SMP
+	err = intr_ipi_pic_register(dev, 0);
+	if (err != 0) {
+		device_printf(dev, "Could not register for IPIs\n");
+		goto count_error;
+	}
+#endif
 
 	err = intr_pic_claim_root(dev, ACPI_INTR_XREF, gicv5_intr, sc,
 	    INTR_ROOT_IRQ);
@@ -411,6 +427,7 @@ gic_v5_add_children(ACPI_SUBTABLE_HEADER *entry, void *arg)
 		    ITS_REGISTER_SIZE);
 
 		di->di_base.di_irs = sc->gic_irs[0];
+		di->di_base.di_is_vgic = false;
 
 		gicv5_add_child(dev, &di->di_base);
 
@@ -439,6 +456,23 @@ gic_v5_acpi_bus_attach(device_t dev)
 	    gic_v5_add_children, dev);
 
 	acpi_unmap_table(madt);
+
+	if (gicv5_has_virt_support(dev)) {
+		device_t cdev;
+
+		cdev = device_add_child(dev, "vgic", DEVICE_UNIT_ANY);
+		if (cdev == NULL) {
+			device_printf(dev, "Could not add vgic child\n");
+		} else {
+			struct gic_v5_acpi_devinfo *di;
+
+			di = malloc(sizeof(*di), M_DEVBUF, M_WAITOK | M_ZERO);
+			resource_list_init(&di->di_base.di_rl);
+			di->di_base.di_irs = NULL;
+			di->di_base.di_is_vgic = true;
+			device_set_ivars(cdev, di);
+		}
+	}
 
 	bus_attach_children(dev);
 }

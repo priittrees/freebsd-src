@@ -35,47 +35,46 @@
 #define	_WANT_FREEBSD11_KEVENT
 #endif
 
-#include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/capsicum.h>
-#include <sys/kernel.h>
-#include <sys/limits.h>
-#include <sys/lock.h>
-#include <sys/mutex.h>
-#include <sys/proc.h>
-#include <sys/malloc.h>
-#include <sys/unistd.h>
+#include <sys/event.h>
+#include <sys/eventvar.h>
+#include <sys/fcntl.h>
 #include <sys/file.h>
 #include <sys/filedesc.h>
 #include <sys/filio.h>
-#include <sys/fcntl.h>
 #include <sys/imgact.h>
 #include <sys/jail.h>
 #include <sys/jaildesc.h>
+#include <sys/kernel.h>
 #include <sys/kthread.h>
-#include <sys/selinfo.h>
-#include <sys/queue.h>
-#include <sys/event.h>
-#include <sys/eventvar.h>
+#ifdef KTRACE
+#include <sys/ktrace.h>
+#endif
+#include <sys/limits.h>
+#include <sys/lock.h>
+#include <sys/malloc.h>
+#include <sys/mutex.h>
 #include <sys/poll.h>
+#include <sys/proc.h>
 #include <sys/protosw.h>
+#include <sys/queue.h>
 #include <sys/resourcevar.h>
 #include <sys/sbuf.h>
+#include <sys/selinfo.h>
 #include <sys/sigio.h>
 #include <sys/signalvar.h>
 #include <sys/socket.h>
 #include <sys/socketvar.h>
 #include <sys/stat.h>
+#include <sys/syscallsubr.h>
 #include <sys/sysctl.h>
 #include <sys/sysent.h>
 #include <sys/sysproto.h>
-#include <sys/syscallsubr.h>
 #include <sys/taskqueue.h>
 #include <sys/uio.h>
+#include <sys/unistd.h>
 #include <sys/user.h>
-#ifdef KTRACE
-#include <sys/ktrace.h>
-#endif
 #include <machine/atomic.h>
 #ifdef COMPAT_FREEBSD32
 #include <compat/freebsd32/freebsd32.h>
@@ -123,10 +122,6 @@ static int	kqueue_scan(struct kqueue *kq, int maxevents,
 static void 	kqueue_wakeup(struct kqueue *kq);
 static const struct filterops *kqueue_fo_find(int filt);
 static void	kqueue_fo_release(int filt);
-struct g_kevent_args;
-static int	kern_kevent_generic(struct thread *td,
-		    struct g_kevent_args *uap,
-		    struct kevent_copyops *k_ops, const char *struct_name);
 
 static fo_ioctl_t	kqueue_ioctl;
 static fo_poll_t	kqueue_poll;
@@ -812,7 +807,8 @@ struct kq_timer_cb_data {
 	sbintime_t to;		/* precalculated timer period, 0 for abs */
 };
 
-#define	KQ_TIMER_CB_ENQUEUED	0x01
+#define	KQ_TIMER_CB_ENQUEUED	0x01	/* in queue of stopped timers */
+#define	KQ_TIMER_CB_DETACHING	0x02	/* detach started, don't requeue */
 
 static void
 kqtimer_sched_callout(struct kq_timer_cb_data *kc)
@@ -880,7 +876,8 @@ filt_timerexpire_l(struct knote *kn, bool proc_locked)
 		if (!proc_locked)
 			PROC_LOCK(p);
 		if (P_SHOULDSTOP(p) || P_KILLED(p)) {
-			if ((kc->flags & KQ_TIMER_CB_ENQUEUED) == 0) {
+			if ((kc->flags & (KQ_TIMER_CB_ENQUEUED |
+			    KQ_TIMER_CB_DETACHING)) == 0) {
 				/*
 				 * Insert into head so that
 				 * kqtimer_proc_continue() does not
@@ -987,7 +984,8 @@ filt_timercopy(struct knote *kn, struct proc *p)
 	kn->kn_ptr.p_v = kc = malloc(sizeof(*kc), M_KQUEUE, M_WAITOK);
 	kc->kn = kn;
 	kc->p = p;
-	kc->flags = kc_src->flags & ~KQ_TIMER_CB_ENQUEUED;
+	kc->flags = kc_src->flags &
+	    ~(KQ_TIMER_CB_ENQUEUED | KQ_TIMER_CB_DETACHING);
 	kc->next = kc_src->next;
 	kc->to = kc_src->to;
 	kc->cpuid = PCPU_GET(cpuid);
@@ -1017,24 +1015,16 @@ filt_timerdetach(struct knote *kn)
 {
 	struct kq_timer_cb_data *kc;
 	unsigned int old __unused;
-	bool pending;
 
 	kc = kn->kn_ptr.p_v;
-	do {
-		callout_drain(&kc->c);
-
-		/*
-		 * kqtimer_proc_continue() might have rescheduled this callout.
-		 * Double-check, using the process mutex as an interlock.
-		 */
-		PROC_LOCK(kc->p);
-		if ((kc->flags & KQ_TIMER_CB_ENQUEUED) != 0) {
-			kc->flags &= ~KQ_TIMER_CB_ENQUEUED;
-			TAILQ_REMOVE(&kc->p->p_kqtim_stop, kc, link);
-		}
-		pending = callout_pending(&kc->c);
-		PROC_UNLOCK(kc->p);
-	} while (pending);
+	PROC_LOCK(kc->p);
+	kc->flags |= KQ_TIMER_CB_DETACHING;
+	if ((kc->flags & KQ_TIMER_CB_ENQUEUED) != 0) {
+		kc->flags &= ~KQ_TIMER_CB_ENQUEUED;
+		TAILQ_REMOVE(&kc->p->p_kqtim_stop, kc, link);
+	}
+	PROC_UNLOCK(kc->p);
+	callout_drain(&kc->c);
 	free(kc, M_KQUEUE);
 	old = atomic_fetchadd_int(&kq_ncallouts, -1);
 	KASSERT(old > 0, ("Number of callouts cannot become negative"));
@@ -1123,10 +1113,11 @@ filt_userattach(struct knote *kn)
 	 * EVFILT_USER knotes are not attached to anything in the kernel.
 	 */
 	kn->kn_hook = NULL;
-	if (kn->kn_fflags & NOTE_TRIGGER)
+	if ((kn->kn_sfflags & NOTE_TRIGGER) != 0)
 		kn->kn_hookid = 1;
 	else
 		kn->kn_hookid = 0;
+	kn->kn_sfflags &= NOTE_FFLAGSMASK;
 	return (0);
 }
 
@@ -1291,15 +1282,6 @@ kern_kqueue(struct thread *td, int flags, bool cponfork, struct filecaps *fcaps)
 	return (0);
 }
 
-struct g_kevent_args {
-	int	fd;
-	const void *changelist;
-	int	nchanges;
-	void	*eventlist;
-	int	nevents;
-	const struct timespec *timeout;
-};
-
 int
 sys_kevent(struct thread *td, struct kevent_args *uap)
 {
@@ -1321,7 +1303,7 @@ sys_kevent(struct thread *td, struct kevent_args *uap)
 	return (kern_kevent_generic(td, &gk_args, &k_ops, "kevent"));
 }
 
-static int
+int
 kern_kevent_generic(struct thread *td, struct g_kevent_args *uap,
     struct kevent_copyops *k_ops, const char *struct_name)
 {
@@ -2113,6 +2095,12 @@ kqueue_task(void *arg, int pending)
 /*
  * Scan, update kn_data (if not ONESHOT), and copyout triggered events.
  * We treat KN_MARKER knotes as if they are in flux.
+ *
+ * With peek, specified by k_ops == NULL, the triggered events are
+ * only counted against maxevents, and stay queued.  The knotes
+ * without events are still discarded, which leaves kq_count non-zero
+ * only if there are events to report.  In peek mode, the function
+ * returns with the kqueue locked.
  */
 static int
 kqueue_scan(struct kqueue *kq, int maxevents, struct kevent_copyops *k_ops,
@@ -2123,11 +2111,17 @@ kqueue_scan(struct kqueue *kq, int maxevents, struct kevent_copyops *k_ops,
 	struct knlist *knl;
 	sbintime_t asbt, rsbt;
 	int count, error, haskqglobal, influx, nkev, touch;
+	bool peek;
 
 	count = maxevents;
 	nkev = 0;
 	error = 0;
 	haskqglobal = 0;
+	peek = k_ops == NULL;
+
+	/* Peek must not take the early exits below, they return unlocked. */
+	MPASS(!peek || (maxevents > 0 &&
+	    (tsp == NULL || timespecvalid_interval(tsp))));
 
 	if (maxevents == 0)
 		goto done_nl;
@@ -2227,15 +2221,25 @@ retry:
 			KQ_LOCK(kq);
 			continue;
 		} else if ((kn->kn_flags & EV_ONESHOT) == EV_ONESHOT) {
+			if (peek) {
+				TAILQ_INSERT_TAIL(&kq->kq_head, kn, kn_tqe);
+				count--;
+				continue;
+			}
 			kn->kn_status &= ~KN_QUEUED;
 			kn_enter_flux(kn);
 			kq->kq_count--;
 			KQ_UNLOCK(kq);
+			touch = !kn->kn_fop->f_isfd &&
+			    kn->kn_fop->f_touch != NULL;
 			/*
 			 * We don't need to lock the list since we've
 			 * marked the knote as being in flux.
 			 */
-			*kevp = kn->kn_kevent;
+			if (touch)
+				kn->kn_fop->f_touch(kn, kevp, EVENT_PROCESS);
+			else
+				*kevp = kn->kn_kevent;
 			knote_drop(kn, td);
 			KQ_LOCK(kq);
 			kn = NULL;
@@ -2259,13 +2263,17 @@ retry:
 			}
 			touch = (!kn->kn_fop->f_isfd &&
 			    kn->kn_fop->f_touch != NULL);
-			if (touch)
-				kn->kn_fop->f_touch(kn, kevp, EVENT_PROCESS);
-			else
-				*kevp = kn->kn_kevent;
+			if (!peek) {
+				if (touch)
+					kn->kn_fop->f_touch(kn, kevp,
+					    EVENT_PROCESS);
+				else
+					*kevp = kn->kn_kevent;
+			}
 			KQ_LOCK(kq);
 			KQ_GLOBAL_UNLOCK(&kq_global, haskqglobal);
-			if (kn->kn_flags & (EV_CLEAR | EV_DISPATCH)) {
+			if (!peek &&
+			    (kn->kn_flags & (EV_CLEAR | EV_DISPATCH)) != 0) {
 				/*
 				 * Manually clear knotes who weren't
 				 * 'touch'ed.
@@ -2287,10 +2295,13 @@ retry:
 			influx = 1;
 		}
 
+		count--;
+		if (peek)
+			continue;
+
 		/* we are returning a copy to the user */
 		kevp++;
 		nkev++;
-		count--;
 
 		if (nkev == KQ_NEVENTS) {
 			influx = 0;
@@ -2306,12 +2317,16 @@ retry:
 	TAILQ_REMOVE(&kq->kq_head, &marker, kn_tqe);
 done:
 	KQ_OWNED(kq);
-	KQ_UNLOCK_FLUX(kq);
+	if (peek) {
+		MPASS(nkev == 0);
+	} else {
+		KQ_UNLOCK_FLUX(kq);
 done_nl:
-	KQ_NOTOWNED(kq);
-	if (nkev != 0)
-		error = k_ops->k_copyout(k_ops->arg, keva, nkev);
-	td->td_retval[0] = maxevents - count;
+		KQ_NOTOWNED(kq);
+		if (nkev != 0)
+			error = k_ops->k_copyout(k_ops->arg, keva, nkev);
+		td->td_retval[0] = maxevents - count;
+	}
 	return (error);
 }
 
@@ -2363,30 +2378,39 @@ kqueue_ioctl(struct file *fp, u_long cmd, void *data,
 	return (ENOTTY);
 }
 
-/*ARGSUSED*/
 static int
 kqueue_poll(struct file *fp, int events, struct ucred *active_cred,
-	struct thread *td)
+    struct thread *td)
 {
 	struct kqueue *kq;
-	int revents = 0;
-	int error;
+	struct timespec ts;
+	int error, revents;
 
 	if ((error = kqueue_acquire(fp, &kq)))
-		return POLLERR;
+		return (POLLERR);
 
-	KQ_LOCK(kq);
-	if (events & (POLLIN | POLLRDNORM)) {
-		if (kq->kq_count) {
-			revents |= events & (POLLIN | POLLRDNORM);
-		} else {
-			selrecord(td, &kq->kq_sel);
-			if (SEL_WAITING(&kq->kq_sel))
-				kq->kq_state |= KQ_SEL;
-		}
+	if ((events & (POLLIN | POLLRDNORM)) == 0) {
+		kqueue_release(kq, 0);
+		return (0);
+	}
+
+	revents = 0;
+
+	/*
+	 * Discard the stale knotes, so that kq_count is non-zero
+	 * only if kevent(2) would return an event.
+	 */
+	timespecclear(&ts);
+	(void)kqueue_scan(kq, 1, NULL, &ts, NULL, td);
+	if (kq->kq_count) {
+		revents |= events & (POLLIN | POLLRDNORM);
+	} else {
+		selrecord(td, &kq->kq_sel);
+		if (SEL_WAITING(&kq->kq_sel))
+			kq->kq_state |= KQ_SEL;
 	}
 	kqueue_release(kq, 1);
-	KQ_UNLOCK(kq);
+	KQ_UNLOCK_FLUX(kq);
 	return (revents);
 }
 
@@ -3096,9 +3120,9 @@ kqueue_fork_copy_knote(struct kqueue *kq, struct kqueue *kq1, struct knote *kn,
 	    ("%s: knote %p not in flux", __func__, kn));
 	KASSERT((kn->kn_status & KN_DETACHED) == 0,
 	    ("%s: knote %p not detached", __func__, kn));
+	KASSERT((kn->kn_status & KN_MARKER) == 0,
+	    ("%s: knote %p not detached", __func__, kn));
 
-	if ((kn->kn_status & KN_MARKER) != 0)
-		return;
 	if ((kn->kn_status & KN_KQUEUE) != 0) {
 		/*
 		 * We cannot hold references to a kqueue outside of the process
@@ -3108,7 +3132,8 @@ kqueue_fork_copy_knote(struct kqueue *kq, struct kqueue *kq1, struct knote *kn,
 	}
 	fop = kn->kn_fop;
 	if (fop->f_copy == NULL || (fop->f_isfd &&
-	    fdp->fd_files->fdt_ofiles[kn->kn_kevent.ident].fde_file == NULL))
+	    ((unsigned int)fdp->fd_files->fdt_nfiles <= kn->kn_kevent.ident ||
+	    fdp->fd_files->fdt_ofiles[kn->kn_kevent.ident].fde_file == NULL)))
 		return;
 	error = kqueue_expand(kq1, fop, kn->kn_kevent.ident, M_WAITOK);
 	if (error != 0)
@@ -3153,18 +3178,29 @@ kqueue_fork_copy_knote(struct kqueue *kq, struct kqueue *kq1, struct knote *kn,
 	KQ_UNLOCK(kq1);
 }
 
+enum klist_which {
+	KLIST_FD,
+	KLIST_HASH,
+};
+
+static struct klist *
+kqueue_list(struct kqueue *kq, enum klist_which which, int i)
+{
+	return (which == KLIST_FD ? &kq->kq_knlist[i] : &kq->kq_knhash[i]);
+}
+
 static void
-kqueue_fork_copy_list(struct klist *knlist, struct knote *marker,
+kqueue_fork_copy_list(enum klist_which which, int i, struct knote *marker,
     struct kqueue *kq, struct kqueue *kq1, struct proc *p1,
     struct filedesc *fdp)
 {
 	struct knote *kn;
 
 	KQ_OWNED(kq);
-	kn = SLIST_FIRST(knlist);
+	kn = SLIST_FIRST(kqueue_list(kq, which, i));
 	while (kn != NULL) {
 		MPASS(kn->kn_kq == kq);
-		if ((kn->kn_status & KN_DETACHED) != 0 ||
+		if ((kn->kn_status & (KN_DETACHED | KN_MARKER)) != 0 ||
 		    (kn_in_flux(kn) && (kn->kn_status & KN_SCAN) == 0)) {
 			kn = SLIST_NEXT(kn, kn_link);
 			continue;
@@ -3177,7 +3213,7 @@ kqueue_fork_copy_list(struct klist *knlist, struct knote *marker,
 		kn_leave_flux(kn);
 		kn = SLIST_NEXT(marker, kn_link);
 		/* XXXKIB switch kn_link to LIST? */
-		SLIST_REMOVE(knlist, marker, knote, kn_link);
+		SLIST_REMOVE(kqueue_list(kq, which, i), marker, knote, kn_link);
 	}
 }
 
@@ -3201,13 +3237,12 @@ kqueue_fork_copy(struct filedesc *fdp, struct file *fp, struct file *fp1,
 
 	KQ_LOCK(kq);
 	for (i = 0; i < kq->kq_knlistsize; i++) {
-		kqueue_fork_copy_list(&kq->kq_knlist[i], &marker, kq, kq1,
-		    p1, fdp);
+		kqueue_fork_copy_list(KLIST_FD, i, &marker, kq, kq1, p1, fdp);
 	}
 	if (kq->kq_knhashmask != 0) {
 		for (i = 0; i <= kq->kq_knhashmask; i++) {
-			kqueue_fork_copy_list(&kq->kq_knhash[i], &marker, kq,
-			    kq1, p1, fdp);
+			kqueue_fork_copy_list(KLIST_HASH, i, &marker, kq, kq1,
+			    p1, fdp);
 		}
 	}
 	kqueue_release(kq, 1);

@@ -58,6 +58,7 @@
 #include "zfs_namecheck.h"
 #include <sys/vdev_impl.h>
 #include <sys/arc.h>
+#include <sys/fm/fs/zfs.h>
 #include <cityhash.h>
 #include <sys/cred.h>
 
@@ -536,6 +537,8 @@ dmu_objset_open_impl(spa_t *spa, dsl_dataset_t *ds, blkptr_t *bp,
 		    ARC_BUFC_METADATA, size);
 		os->os_phys = os->os_phys_buf->b_data;
 		memset(os->os_phys, 0, size);
+		/* A new objset has no MACs to check. */
+		os->os_authenticated = B_TRUE;
 	}
 	/*
 	 * These properties will be filled in by the logic in zfs_get_zplprop()
@@ -669,6 +672,8 @@ dmu_objset_open_impl(spa_t *spa, dsl_dataset_t *ds, blkptr_t *bp,
 	mutex_init(&os->os_lock, NULL, MUTEX_DEFAULT, NULL);
 	mutex_init(&os->os_userused_lock, NULL, MUTEX_DEFAULT, NULL);
 	mutex_init(&os->os_obj_lock, NULL, MUTEX_DEFAULT, NULL);
+	mutex_init(&os->os_phys_lock, NULL, MUTEX_DEFAULT, NULL);
+	cv_init(&os->os_phys_cv, NULL, CV_DEFAULT, NULL);
 	mutex_init(&os->os_user_ptr_lock, NULL, MUTEX_DEFAULT, NULL);
 	os->os_obj_next_percpu_len = boot_ncpus;
 	os->os_obj_next_percpu = kmem_zalloc(os->os_obj_next_percpu_len *
@@ -722,6 +727,72 @@ dmu_objset_from_ds(dsl_dataset_t *ds, objset_t **osp)
 	}
 	*osp = ds->ds_objset;
 	mutex_exit(&ds->ds_opening_lock);
+	return (err);
+}
+
+/*
+ * Check the MACs of an objset, unless that's been done already. A dataset's
+ * objset is shared by its holders and owner, so this must happen before any
+ * of them can dirty it, otherwise the next write would compute new MACs over
+ * metadata that was never authenticated.
+ */
+int
+dmu_objset_authenticate(objset_t *os)
+{
+	zbookmark_phys_t zb;
+	int err = 0;
+
+	if (!os->os_encrypted)
+		return (0);
+
+	mutex_enter(&os->os_phys_lock);
+	/*
+	 * If we have already been authenticated, we can avoid re-checking
+	 * (and possibly waiting).
+	 */
+	if (!os->os_authenticated) {
+		/*
+		 * Wait for an in-progress write (e.g. a raw write), which may
+		 * be replacing os_phys_buf. The write finishes without any
+		 * lock a caller may hold: syncing-context callers run before
+		 * this txg writes any objset, and no caller checks an objset
+		 * that a raw receive owns, whose write may come after sync
+		 * tasks that take the pool config lock.
+		 */
+		while (os->os_phys_writing)
+			cv_wait(&os->os_phys_cv, &os->os_phys_lock);
+
+		/*
+		 * The os_phys_buf may not be the one read from the ARC,
+		 * because dmu_objset_open_impl() might have made a copy.
+		 * Therefore we can't use arc_untransform() directly. os_phys
+		 * is in host byte order, objset blocks are never compressed,
+		 * and the MACs don't cover the copy's zero padding.
+		 */
+		uint_t size = arc_buf_size(os->os_phys_buf);
+		abd_t *abd = abd_get_from_buf(os->os_phys, size);
+		err = spa_do_crypt_objset_mac_abd(B_FALSE, os->os_spa,
+		    os->os_dsl_dataset->ds_object, abd, size, B_FALSE);
+		abd_free(abd);
+		if (err == 0)
+			os->os_authenticated = B_TRUE;
+	}
+	mutex_exit(&os->os_phys_lock);
+
+	/* Report a failure as arc_untransform() does. */
+	if (err == ECKSUM) {
+		dsl_dataset_t *ds = os->os_dsl_dataset;
+
+		SET_BOOKMARK(&zb, ds->ds_object, ZB_ROOT_OBJECT,
+		    ZB_ROOT_LEVEL, ZB_ROOT_BLKID);
+		rrw_enter(&ds->ds_bp_rwlock, RW_READER, FTAG);
+		spa_log_error(os->os_spa, &zb,
+		    BP_GET_PHYSICAL_BIRTH(os->os_rootbp));
+		rrw_exit(&ds->ds_bp_rwlock, FTAG);
+		(void) zfs_ereport_post(FM_EREPORT_ZFS_AUTHENTICATION,
+		    os->os_spa, NULL, &zb, NULL, 0);
+		err = SET_ERROR(EIO);
+	}
 	return (err);
 }
 
@@ -782,18 +853,8 @@ dmu_objset_own_impl(dsl_dataset_t *ds, dmu_objset_type_t type,
 	}
 
 	/* if we are decrypting, we can now check MACs in os->os_phys_buf */
-	if (decrypt && arc_is_unauthenticated((*osp)->os_phys_buf)) {
-		zbookmark_phys_t zb;
-
-		SET_BOOKMARK(&zb, ds->ds_object, ZB_ROOT_OBJECT,
-		    ZB_ROOT_LEVEL, ZB_ROOT_BLKID);
-		err = arc_untransform((*osp)->os_phys_buf, (*osp)->os_spa,
-		    &zb, B_FALSE);
-		if (err != 0)
-			return (err);
-
-		ASSERT0(arc_is_unauthenticated((*osp)->os_phys_buf));
-	}
+	if (decrypt)
+		return (dmu_objset_authenticate(*osp));
 
 	return (0);
 }
@@ -1047,6 +1108,8 @@ dmu_objset_evict_done(objset_t *os)
 	mutex_destroy(&os->os_lock);
 	mutex_destroy(&os->os_userused_lock);
 	mutex_destroy(&os->os_obj_lock);
+	mutex_destroy(&os->os_phys_lock);
+	cv_destroy(&os->os_phys_cv);
 	mutex_destroy(&os->os_user_ptr_lock);
 	mutex_destroy(&os->os_upgrade_lock);
 	for (int i = 0; i < TXG_SIZE; i++)
@@ -1127,11 +1190,10 @@ dmu_objset_create_impl_dnstats(spa_t *spa, dsl_dataset_t *ds, blkptr_t *bp,
 	os->os_phys->os_type = type;
 
 	/*
-	 * Enable user accounting if it is enabled and this is not an
-	 * encrypted receive.
+	 * Enable user accounting if it is enabled and this is not a raw
+	 * receive.
 	 */
-	if (dmu_objset_userused_enabled(os) &&
-	    (!os->os_encrypted || !dmu_objset_is_receiving(os))) {
+	if (dmu_objset_userused_enabled(os) && !os->os_raw_receive) {
 		os->os_phys->os_flags |= OBJSET_FLAG_USERACCOUNTING_COMPLETE;
 		if (dmu_objset_userobjused_enabled(os)) {
 			ASSERT3P(ds, !=, NULL);
@@ -1401,9 +1463,14 @@ dmu_objset_upgrade_task_cb(void *data)
 		os->os_upgrade_status = status;
 	}
 	os->os_upgrade_exit = B_TRUE;
+	/*
+	 * dmu_objset_upgrade_stop() does not wait for a task whose id is
+	 * cleared, and the dataset can be evicted as soon as it returns,
+	 * so release the hold first.
+	 */
+	dsl_dataset_long_rele(dmu_objset_ds(os), upgrade_tag);
 	os->os_upgrade_id = 0;
 	mutex_exit(&os->os_upgrade_lock);
-	dsl_dataset_long_rele(dmu_objset_ds(os), upgrade_tag);
 }
 
 static void
@@ -1447,7 +1514,8 @@ dmu_objset_upgrade_stop(objset_t *os)
 		    B_TRUE)) == 0) {
 			dsl_dataset_long_rele(dmu_objset_ds(os), upgrade_tag);
 		}
-		txg_wait_synced(os->os_spa->spa_dsl_pool, 0);
+		dsl_pool_t *dp = os->os_spa->spa_dsl_pool;
+		(void) txg_wait_synced_flags(dp, 0, TXG_WAIT_SUSPEND);
 	} else {
 		mutex_exit(&os->os_upgrade_lock);
 	}
@@ -1533,6 +1601,27 @@ dmu_objset_write_done(zio_t *zio, arc_buf_t *abuf, void *arg)
 		dsl_dataset_block_born(ds, bp, tx);
 	}
 	kmem_free(bp, sizeof (*bp));
+
+	if (os->os_encrypted) {
+		mutex_enter(&os->os_phys_lock);
+		os->os_phys_writing = B_FALSE;
+		cv_broadcast(&os->os_phys_cv);
+		mutex_exit(&os->os_phys_lock);
+	}
+}
+
+/*
+ * Mark an encrypted objset as being written. This must be called before
+ * os_phys or os_phys_buf is changed.  The mark is cleared in
+ * dmu_objset_write_done().
+ */
+void
+dmu_objset_phys_write_begin(objset_t *os)
+{
+	ASSERT(os->os_encrypted);
+	mutex_enter(&os->os_phys_lock);
+	os->os_phys_writing = B_TRUE;
+	mutex_exit(&os->os_phys_lock);
 }
 
 typedef struct sync_objset_arg {
@@ -1656,6 +1745,8 @@ dmu_objset_sync(objset_t *os, zio_t *pio, dmu_tx_t *tx)
 	SET_BOOKMARK(&zb, os->os_dsl_dataset ?
 	    os->os_dsl_dataset->ds_object : DMU_META_OBJSET,
 	    ZB_ROOT_OBJECT, ZB_ROOT_LEVEL, ZB_ROOT_BLKID);
+	if (os->os_encrypted)
+		dmu_objset_phys_write_begin(os);
 	arc_release(os->os_phys_buf, &os->os_phys_buf);
 
 	dmu_write_policy(os, NULL, 0, 0, &zp);
@@ -2091,7 +2182,7 @@ dmu_objset_do_userquota_updates_prep(objset_t *os, dmu_tx_t *tx)
 	 * for the duration of claiming and this txg should only be
 	 * used for recovery.
 	 */
-	if (os->os_encrypted && dmu_objset_is_receiving(os))
+	if (os->os_raw_receive)
 		return (B_FALSE);
 
 	if (tx->tx_txg <= os->os_spa->spa_claim_max_txg)
@@ -2196,20 +2287,25 @@ dmu_objset_userquota_get_ids(dnode_t *dn, boolean_t before, dmu_tx_t *tx)
 	 * receives cannot update the user accounting info because the
 	 * user ids and the sizes are encrypted. To guarantee that we
 	 * never end up with bad user accounting, we simply disable it
-	 * during raw receives. We also disable this for normal receives
-	 * so that an incremental raw receive may be done on top of an
-	 * existing non-raw receive.
+	 * during raw receives, and receive_reset_accounting() discards
+	 * any existing accounting.
 	 */
-	if (os->os_encrypted && dmu_objset_is_receiving(os))
+	if (os->os_raw_receive)
 		return;
 
 	if (before && (flags & (DN_ID_CHKED_BONUS|DN_ID_OLD_EXIST|
 	    DN_ID_CHKED_SPILL)))
 		return;
 
-	if (before && dn->dn_bonuslen != 0)
+	if (before && dn->dn_bonuslen != 0) {
+		if (dnode_decrypt_bonus(dn) != 0) {
+			mutex_enter(&dn->dn_mtx);
+			dn->dn_id_flags |= DN_ID_CHKED_BONUS;
+			mutex_exit(&dn->dn_mtx);
+			return;
+		}
 		data = DN_BONUS(dn->dn_phys);
-	else if (!before && dn->dn_bonuslen != 0) {
+	} else if (!before && dn->dn_bonuslen != 0) {
 		if (dn->dn_bonus) {
 			db = dn->dn_bonus;
 			mutex_enter(&db->db_mtx);
@@ -2378,7 +2474,9 @@ dmu_objset_userspace_upgrade_cb(objset_t *os)
 		return (err);
 
 	os->os_flags |= OBJSET_FLAG_USERACCOUNTING_COMPLETE;
-	txg_wait_synced(dmu_objset_pool(os), 0);
+	if (txg_wait_synced_flags(dmu_objset_pool(os), 0,
+	    TXG_WAIT_SUSPEND) != 0)
+		return (SET_ERROR(EAGAIN));
 	return (0);
 }
 
@@ -2421,7 +2519,9 @@ dmu_objset_id_quota_upgrade_cb(objset_t *os)
 	if (dmu_objset_projectquota_enabled(os))
 		os->os_flags |= OBJSET_FLAG_PROJECTQUOTA_COMPLETE;
 
-	txg_wait_synced(dmu_objset_pool(os), 0);
+	if (txg_wait_synced_flags(dmu_objset_pool(os), 0,
+	    TXG_WAIT_SUSPEND) != 0)
+		return (SET_ERROR(EAGAIN));
 	return (0);
 }
 
@@ -2516,43 +2616,8 @@ int
 dmu_snapshot_list_next(objset_t *os, int namelen, char *name,
     uint64_t *idp, uint64_t *offp, boolean_t *case_conflict)
 {
-	dsl_dataset_t *ds = os->os_dsl_dataset;
-	zap_cursor_t cursor;
-	zap_attribute_t *attr;
-
-	ASSERT(dsl_pool_config_held(dmu_objset_pool(os)));
-
-	if (dsl_dataset_phys(ds)->ds_snapnames_zapobj == 0)
-		return (SET_ERROR(ENOENT));
-
-	attr = zap_attribute_alloc();
-	zap_cursor_init_serialized(&cursor,
-	    ds->ds_dir->dd_pool->dp_meta_objset,
-	    dsl_dataset_phys(ds)->ds_snapnames_zapobj, *offp);
-
-	if (zap_cursor_retrieve(&cursor, attr) != 0) {
-		zap_cursor_fini(&cursor);
-		zap_attribute_free(attr);
-		return (SET_ERROR(ENOENT));
-	}
-
-	if (strlen(attr->za_name) + 1 > namelen) {
-		zap_cursor_fini(&cursor);
-		zap_attribute_free(attr);
-		return (SET_ERROR(ENAMETOOLONG));
-	}
-
-	(void) strlcpy(name, attr->za_name, namelen);
-	if (idp)
-		*idp = attr->za_first_integer;
-	if (case_conflict)
-		*case_conflict = attr->za_normalization_conflict;
-	zap_cursor_advance(&cursor);
-	*offp = zap_cursor_serialize(&cursor);
-	zap_cursor_fini(&cursor);
-	zap_attribute_free(attr);
-
-	return (0);
+	return (dsl_dataset_snapshot_list_next(os->os_dsl_dataset, namelen,
+	    name, idp, offp, case_conflict));
 }
 
 int
@@ -3056,7 +3121,6 @@ dmu_objset_block_is_shared(objset_t *os, const blkptr_t *bp)
 	return (BP_GET_BIRTH(bp) <= dsl_dataset_phys(ds)->ds_prev_snap_txg);
 }
 
-#if defined(_KERNEL)
 EXPORT_SYMBOL(dmu_objset_zil);
 EXPORT_SYMBOL(dmu_objset_pool);
 EXPORT_SYMBOL(dmu_objset_ds);
@@ -3101,4 +3165,3 @@ EXPORT_SYMBOL(dmu_objset_projectquota_present);
 EXPORT_SYMBOL(dmu_objset_projectquota_upgradable);
 EXPORT_SYMBOL(dmu_objset_id_quota_upgrade);
 EXPORT_SYMBOL(dmu_objset_block_is_shared);
-#endif

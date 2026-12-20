@@ -43,11 +43,13 @@
 #include "opt_hwpmc_hooks.h"
 #include "opt_hwt_hooks.h"
 
+#define	EXTERR_CATEGORY	EXTERR_CAT_VFSVNOPS
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/buf.h>
 #include <sys/disk.h>
 #include <sys/dirent.h>
+#include <sys/exterrvar.h>
 #include <sys/fail.h>
 #include <sys/fcntl.h>
 #include <sys/file.h>
@@ -242,6 +244,42 @@ vfs_check_namedattr(struct vnode *vp)
 }
 
 /*
+ * This check is performed when a vnode is opened for dumping the core
+ * from userspace process. The /dev/ufssuspend device allows userspace
+ * to suspend the UFS volume, and we must check that the dump does not
+ * go into the volume the coredumping process suspended.
+ *
+ * Taking MNT_ILOCK around checks is not required, because the process
+ * is single-threaded around dumping core, and we in particular check
+ * if the current process is the suspension owner.
+ */
+static int
+vn_open_nosuspend(struct vnode *vp, u_int vn_open_flags)
+{
+	struct mount *mp;
+	struct thread *susp_owner;
+	int error;
+
+	if ((vn_open_flags & VN_OPEN_COREDUMP) == 0)
+		return (0);
+	MPASS((curproc->p_flag & P_HADTHREADS) == 0 ||
+	    (curproc->p_flag & (P_SINGLE_BOUNDARY | P_SINGLE_EXIT |
+	    P_STOPPED)) != 0);
+
+	mp = NULL;
+	error = VOP_GETWRITEMOUNT(vp, &mp);
+	if (error != 0 || mp == NULL)
+		return (0);
+	susp_owner = atomic_load_ptr(&mp->mnt_susp_owner);
+	if ((atomic_load_int(&mp->mnt_kern_flag) & (MNTK_SUSPEND |
+	    MNTK_SUSPENDED)) != 0 && susp_owner != NULL &&
+	    susp_owner->td_proc == curproc)
+		error = EBUSY;
+	vfs_rel(mp);
+	return (error);
+}
+
+/*
  * Common code for vnode open operations via a name lookup.
  * Lookup the vnode and invoke VOP_CREATE if needed.
  * Check permissions, and call the VOP_OPEN or VOP_CREATE routine.
@@ -265,9 +303,11 @@ restart:
 	fmode = *flagp;
 	if ((fmode & (O_CREAT | O_EXCL | O_DIRECTORY)) == (O_CREAT |
 	    O_EXCL | O_DIRECTORY) ||
-	    (fmode & (O_CREAT | O_EMPTY_PATH)) == (O_CREAT | O_EMPTY_PATH))
+	    (fmode & (O_CREAT | O_EMPTY_PATH)) == (O_CREAT | O_EMPTY_PATH)) {
+		if (ndp->ni_startdir != NULL)
+			vrele(ndp->ni_startdir);
 		return (EINVAL);
-	else if ((fmode & (O_CREAT | O_DIRECTORY)) == O_CREAT) {
+	} else if ((fmode & (O_CREAT | O_DIRECTORY)) == O_CREAT) {
 		ndp->ni_cnd.cn_nameiop = CREATE;
 		ndp->ni_cnd.cn_flags = open2nameif(fmode, vn_open_flags,
 		    ndp->ni_cnd.cn_flags);
@@ -295,6 +335,12 @@ restart:
 				ndp->ni_dvp = NULL;
 				goto bad;
 			}
+			error = vn_open_nosuspend(ndp->ni_dvp, vn_open_flags);
+			if (error != 0) {
+				vp = ndp->ni_dvp;
+				ndp->ni_dvp = NULL;
+				goto bad;
+			}
 			VATTR_NULL(vap);
 			vap->va_type = VREG;
 			vap->va_mode = cmode;
@@ -309,7 +355,7 @@ restart:
 				NDREINIT(ndp);
 				goto restart;
 			}
-			if ((vn_open_flags & VN_OPEN_NAMECACHE) != 0 ||
+			if ((vn_open_flags & VN_OPEN_COREDUMP) != 0 ||
 			    (vn_irflag_read(ndp->ni_dvp) & VIRF_INOTIFY) != 0)
 				ndp->ni_cnd.cn_flags |= MAKEENTRY;
 #ifdef MAC
@@ -361,6 +407,7 @@ restart:
 			fmode &= ~O_CREAT;
 		}
 	} else {
+		fmode &= ~O_CREAT;
 		ndp->ni_cnd.cn_nameiop = LOOKUP;
 		ndp->ni_cnd.cn_flags = open2nameif(fmode, vn_open_flags,
 		    ndp->ni_cnd.cn_flags);
@@ -375,7 +422,9 @@ restart:
 				goto bad;
 		}
 	}
-	error = vn_open_vnode(vp, fmode, cred, curthread, fp);
+	error = vn_open_nosuspend(vp, vn_open_flags);
+	if (error == 0)
+		error = vn_open_vnode(vp, fmode, cred, curthread, fp);
 	if (first_open) {
 		VI_LOCK(vp);
 		vp->v_iflag &= ~VI_FOPENING;
@@ -1487,7 +1536,7 @@ vn_io_fault1(struct vnode *vp, struct uio *uio, struct vn_io_fault_args *args,
 	vm_page_t *prev_td_ma;
 	vm_prot_t prot;
 	vm_offset_t addr, end;
-	size_t len, resid;
+	size_t len;
 	ssize_t adv;
 	int error, cnt, saveheld, prev_td_ma_cnt;
 
@@ -1509,7 +1558,6 @@ vn_io_fault1(struct vnode *vp, struct uio *uio, struct vn_io_fault_args *args,
 	 * point using UIO_NOCOPY below.
 	 */
 	uio_clone = cloneuio(uio);
-	resid = uio->uio_resid;
 
 	short_uio.uio_segflg = UIO_USERSPACE;
 	short_uio.uio_rw = uio->uio_rw;
@@ -1519,9 +1567,15 @@ vn_io_fault1(struct vnode *vp, struct uio *uio, struct vn_io_fault_args *args,
 	if (error != EFAULT)
 		goto out;
 
+	/*
+	 * Advance clone to the redo point.
+	 */
 	atomic_add_long(&vn_io_faults_cnt, 1);
 	uio_clone->uio_segflg = UIO_NOCOPY;
-	uiomove(NULL, resid - uio->uio_resid, uio_clone);
+	while (uio_clone->uio_resid > uio->uio_resid) {
+		len = MIN(uio_clone->uio_resid - uio->uio_resid, INT_MAX);
+		uiomove(NULL, len, uio_clone);
+	}
 	uio_clone->uio_segflg = uio->uio_segflg;
 
 	saveheld = curthread_pflags_set(TDP_UIOHELD);
@@ -1585,6 +1639,7 @@ vn_io_fault1(struct vnode *vp, struct uio *uio, struct vn_io_fault_args *args,
 	curthread_pflags_restore(saveheld);
 out:
 	freeuio(uio_clone);
+	MPASS(uio->uio_resid >= 0);
 	return (error);
 }
 
@@ -1838,6 +1893,8 @@ vn_statfile(struct file *fp, struct stat *sb, struct ucred *active_cred)
 
 	vn_lock(vp, LK_SHARED | LK_RETRY);
 	error = VOP_STAT(vp, sb, active_cred, fp->f_cred);
+	if (error == 0 && (vp->v_vflag & VV_ROOT) != 0)
+		sb->st_bsdflags |= SFBSD_MNTPOINT;
 	VOP_UNLOCK(vp);
 
 	return (error);
@@ -2304,6 +2361,16 @@ vfs_write_suspend(struct mount *mp, int flags)
 {
 	int error;
 
+	/*
+	 * As an optimization, first sync with MNT_NOWAIT to start
+	 * async writes.  Then write any remaining dirty data and
+	 * metadata and wait for it to finish with MNT_SUSPEND.
+	 */
+	if (vn_start_write(NULL, &mp, V_NOWAIT) == 0) {
+		(void)VFS_SYNC(mp, MNT_NOWAIT);
+		vn_finished_write(mp);
+	}
+
 	vfs_op_enter(mp);
 
 	MNT_ILOCK(mp);
@@ -2313,24 +2380,26 @@ vfs_write_suspend(struct mount *mp, int flags)
 		MNT_IUNLOCK(mp);
 		return (EALREADY);
 	}
-	while (mp->mnt_kern_flag & MNTK_SUSPEND)
+
+	for (;;) {
+		/*
+		 * Unmount holds a write reference on the mount point.
+		 * If we own busy reference and drain for writers, we
+		 * deadlock with the reference draining in the unmount
+		 * path.  Callers of vfs_write_suspend() must specify
+		 * VS_SKIP_UNMOUNT if vfs_busy() reference is owned
+		 * and caller is not in the unmount context.
+		 */
+		if ((flags & VS_SKIP_UNMOUNT) != 0 &&
+		    (mp->mnt_kern_flag & MNTK_UNMOUNT) != 0) {
+			vfs_op_exit_locked(mp);
+			MNT_IUNLOCK(mp);
+			return (EBUSY);
+		}
+		if ((mp->mnt_kern_flag & MNTK_SUSPEND) == 0)
+			break;
 		msleep(&mp->mnt_flag, MNT_MTX(mp), PRI_MAX_KERN, "wsuspfs", 0);
-
-	/*
-	 * Unmount holds a write reference on the mount point.  If we
-	 * own busy reference and drain for writers, we deadlock with
-	 * the reference draining in the unmount path.  Callers of
-	 * vfs_write_suspend() must specify VS_SKIP_UNMOUNT if
-	 * vfs_busy() reference is owned and caller is not in the
-	 * unmount context.
-	 */
-	if ((flags & VS_SKIP_UNMOUNT) != 0 &&
-	    (mp->mnt_kern_flag & MNTK_UNMOUNT) != 0) {
-		vfs_op_exit_locked(mp);
-		MNT_IUNLOCK(mp);
-		return (EBUSY);
 	}
-
 	mp->mnt_kern_flag |= MNTK_SUSPEND;
 	mp->mnt_susp_owner = curthread;
 	if (mp->mnt_writeopcount > 0)
@@ -2381,10 +2450,12 @@ vfs_write_resume(struct mount *mp, int flags)
 
 /*
  * Helper loop around vfs_write_suspend() for filesystem unmount VFS
- * methods.
+ * methods.  Entered with the write reference held, and an error
+ * return keeps the reference, to be released by callers.  The flags
+ * are passed to vfs_write_suspend().
  */
 int
-vfs_write_suspend_umnt(struct mount *mp)
+vfs_write_suspend_umnt(struct mount *mp, int flags)
 {
 	int error;
 
@@ -2394,7 +2465,7 @@ vfs_write_suspend_umnt(struct mount *mp)
 	/* dounmount() already called vn_start_write(). */
 	for (;;) {
 		vn_finished_write(mp);
-		error = vfs_write_suspend(mp, 0);
+		error = vfs_write_suspend(mp, flags);
 		if (error != 0) {
 			vn_start_write(NULL, &mp, V_WAIT);
 			return (error);
@@ -3939,7 +4010,18 @@ vn_fallocate(struct file *fp, off_t offset, off_t len, struct thread *td)
 		}
 		if (error != 0 || len == 0)
 			break;
-		KASSERT(olen > len, ("Iteration did not make progress?"));
+
+		/*
+		 * A partial result is permitted, but each pass must make some
+		 * progress or we would spin here forever.
+		 */
+		if (len >= olen) {
+			error = EXTERROR(EIO,
+			    "no progress made at offset %jd, len %jd",
+			    (intmax_t)ooffset, (intmax_t)olen);
+			break;
+		}
+
 		maybe_yield();
 	}
 
@@ -3953,7 +4035,7 @@ vn_deallocate_impl(struct vnode *vp, off_t *offset, off_t *length, int flags,
 {
 	struct mount *mp;
 	void *rl_cookie;
-	off_t off, len;
+	off_t len, off, olen;
 	int error;
 #ifdef AUDIT
 	bool audited_vnode1 = false;
@@ -3994,9 +4076,21 @@ vn_deallocate_impl(struct vnode *vp, off_t *offset, off_t *length, int flags,
 			error = mac_vnode_check_write(active_cred, file_cred,
 			    vp);
 #endif
-		if (error == 0)
+		if (error == 0) {
+			olen = len;
 			error = VOP_DEALLOCATE(vp, &off, &len, flags, ioflag,
 			    cred);
+
+			/*
+			 * A partial result is permitted, but each pass must
+			 * make some progress or we would spin here forever.
+			 */
+			if (error == 0 && len >= olen) {
+				error = EXTERROR(EIO,
+				    "no progress made at offset %jd, len %jd",
+				    (intmax_t)off, (intmax_t)olen);
+			}
+		}
 
 		if ((ioflag & IO_NODELOCKED) == 0) {
 			VOP_UNLOCK(vp);

@@ -1013,8 +1013,9 @@ _clknode_set_freq(struct clknode *clknode, uint64_t *freq, int flags,
 	/* Set frequency for this clock. */
 	rv = CLKNODE_SET_FREQ(clknode, parent_freq, freq, flags, &done);
 	if (rv != 0) {
-		printf("Cannot set frequency for clk: %s, error: %d\n",
-		    clknode->name, rv);
+		if ((flags & CLK_SET_DRYRUN) == 0 || bootverbose)
+			printf("Cannot set frequency for clk: %s, error: %d\n",
+			    clknode->name, rv);
 		if ((flags & CLK_SET_DRYRUN) == 0)
 			clknode_refresh_cache(clknode, parent_freq);
 		return (rv);
@@ -1040,8 +1041,9 @@ _clknode_set_freq(struct clknode *clknode, uint64_t *freq, int flags,
 		    enablecnt);
 	} else {
 		/* End of chain without action. */
-		printf("Cannot set frequency for clk: %s, end of chain\n",
-		    clknode->name);
+		if ((flags & CLK_SET_DRYRUN) == 0 || bootverbose)
+			printf("Cannot set frequency for clk: %s, end of chain\n",
+			    clknode->name);
 		rv = ENXIO;
 	}
 
@@ -1224,6 +1226,64 @@ clk_test_freq(clk_t clk, uint64_t freq, int flags)
 
 	CLK_TOPO_XLOCK();
 	rv = clknode_set_freq(clknode, freq, flags | CLK_SET_DRYRUN, 0);
+	CLK_TOPO_UNLOCK();
+	return (rv);
+}
+
+int
+clknode_set_phase(struct clknode *clknode, int degrees)
+{
+	int rv;
+
+	CLK_TOPO_ASSERT();
+
+	CLKNODE_XLOCK(clknode);
+	rv = CLKNODE_SET_PHASE(clknode, degrees);
+	CLKNODE_UNLOCK(clknode);
+	return (rv);
+}
+
+int
+clknode_get_phase(struct clknode *clknode, int *degrees)
+{
+	int rv;
+
+	CLK_TOPO_ASSERT();
+
+	CLKNODE_XLOCK(clknode);
+	rv = CLKNODE_GET_PHASE(clknode, degrees);
+	CLKNODE_UNLOCK(clknode);
+	return (rv);
+}
+
+int
+clk_set_phase(clk_t clk, int degrees)
+{
+	int rv;
+	struct clknode *clknode;
+
+	clknode = clk->clknode;
+	KASSERT(clknode->ref_cnt > 0,
+	   ("Attempt to access unreferenced clock: %s\n", clknode->name));
+
+	CLK_TOPO_XLOCK();
+	rv = clknode_set_phase(clknode, degrees);
+	CLK_TOPO_UNLOCK();
+	return (rv);
+}
+
+int
+clk_get_phase(clk_t clk, int *degrees)
+{
+	int rv;
+	struct clknode *clknode;
+
+	clknode = clk->clknode;
+	KASSERT(clknode->ref_cnt > 0,
+	   ("Attempt to access unreferenced clock: %s\n", clknode->name));
+
+	CLK_TOPO_SLOCK();
+	rv = clknode_get_phase(clknode, degrees);
 	CLK_TOPO_UNLOCK();
 	return (rv);
 }

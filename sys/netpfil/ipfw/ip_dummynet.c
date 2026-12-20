@@ -715,8 +715,11 @@ aqm_cleanup_deconfig_fs(struct dn_fsk *fs)
 {
 	struct dn_sch_inst *si;
 
-	/* clean up AQM status for all queues for !DN_MULTIQUEUE sched*/
-	if (fs->fs.fs_nr > DN_MAX_ID) {
+	/*
+	 * clean up AQM status for all queues for !DN_MULTIQUEUE sched,
+	 * they belong to the scheduler's own flowset (see si_new()).
+	 */
+	if (fs->sched && fs->sched->fs == fs) {
 		if (fs->sched && !(fs->sched->fp->flags & DN_MULTIQUEUE)) {
 			if (fs->sched->sch.flags & DN_HAVE_MASK)
 				dn_ht_scan(fs->sched->siht, si_cleanup_q, NULL);
@@ -740,6 +743,62 @@ aqm_cleanup_deconfig_fs(struct dn_fsk *fs)
 	/* deconfig AQM */
 	if(fs->aqmcfg && fs->aqmfp && fs->aqmfp->deconfig)
 		fs->aqmfp->deconfig(fs);
+}
+
+/* Init AQM status for queue 'q' of flowset 'fs', unless it has one. */
+static void
+aqm_init_q(struct dn_fsk *fs, struct dn_queue *q)
+{
+	if (q->aqm_status == NULL && fs->aqmfp->init(q))
+		D("unable to init AQM for fs %d", fs->fs.fs_nr);
+}
+
+/* callback to init AQM status for a !DN_MULTIQUEUE sched instance */
+static int
+si_init_q(void *_si, void *arg)
+{
+	struct dn_sch_inst *si = _si;
+
+	aqm_init_q(arg, (struct dn_queue *)(si + 1));
+	return (0);
+}
+
+/* callback to init AQM status for a DN_MULTIQUEUE queue */
+static int
+q_init_q(void *_q, void *arg)
+{
+	aqm_init_q(arg, _q);
+	return (0);
+}
+
+/*
+ * Init AQM status for the queues that already exist for flowset 'fs',
+ * after aqm_cleanup_deconfig_fs() and a new AQM config. New queues get
+ * theirs from si_new() and q_new(); this covers the same queues for a
+ * flowset that is reconfigured while it has traffic.
+ */
+static void
+aqm_init_fs(struct dn_fsk *fs)
+{
+	struct dn_schk *s = fs->sched;
+
+	if (s == NULL || fs->aqmfp == NULL || fs->aqmfp->init == NULL)
+		return;
+
+	if (!(s->fp->flags & DN_MULTIQUEUE)) {
+		/* the queue is in each instance, see si_new() */
+		if (s->fs != fs)
+			return;
+		if (s->sch.flags & DN_HAVE_MASK)
+			dn_ht_scan(s->siht, si_init_q, fs);
+		else if (s->siht != NULL)
+			si_init_q(s->siht, fs);
+	} else if (fs->qht != NULL) {
+		if (fs->fs.flags & DN_QHT_HASH)
+			dn_ht_scan(fs->qht, q_init_q, fs);
+		else
+			q_init_q(fs->qht, fs);
+	}
 }
 #endif
 
@@ -958,13 +1017,19 @@ copy_obj(char **start, char *end, void *_o, const char *msg, int i)
 	struct dn_id o;
 	union {
 		struct dn_link l;
-		struct dn_schk s;
+		struct dn_sch s;
 	} dn;
 	int have = end - *start;
 
 	memcpy(&o, _o, sizeof(o));
-	if (have < o.len || o.len == 0 || o.type == 0) {
+	if (o.len == 0 || o.type == 0) {
 		D("(WARN) type %d %s %d have %d need %d",
+		    o.type, msg, i, have, o.len);
+		return 1;
+	}
+	if (have < o.len) {
+		/* Expected with a range: userland retries with more space. */
+		DX(2, "type %d %s %d have %d need %d",
 		    o.type, msg, i, have, o.len);
 		return 1;
 	}
@@ -976,10 +1041,12 @@ copy_obj(char **start, char *end, void *_o, const char *msg, int i)
 		dn.l.delay = dn.l.delay * 1000 / hz;
 		memcpy(*start, &dn.l, sizeof(dn.l));
 	} else if (o.type == DN_SCH) {
-		/* Set dn.s.sch.oid.id to the number of instances */
+		struct dn_schk *s = __containerof(_o, struct dn_schk, sch);
+
+		/* Set dn.s.oid.id to the number of instances */
 		memcpy(&dn.s, _o, sizeof(dn.s));
-		dn.s.sch.oid.id = (dn.s.sch.flags & DN_HAVE_MASK) ?
-		    dn_ht_entries(dn.s.siht) : (dn.s.siht ? 1 : 0);
+		dn.s.oid.id = (dn.s.flags & DN_HAVE_MASK) ?
+		    dn_ht_entries(s->siht) : (s->siht ? 1 : 0);
 		memcpy(*start, &dn.s, sizeof(dn.s));
 	} else
 		memcpy(*start, _o, o.len);
@@ -998,8 +1065,14 @@ copy_obj_q(char **start, char *end, void *_o, const char *msg, int i)
 	int have = end - *start;
 	int len = sizeof(struct dn_flow); /* see above comment */
 
-	if (have < len || o->len == 0 || o->type != DN_QUEUE) {
+	if (o->len == 0 || o->type != DN_QUEUE) {
 		D("ERROR type %d %s %d have %d need %d",
+			o->type, msg, i, have, len);
+		return 1;
+	}
+	if (have < len) {
+		/* Expected with a range: userland retries with more space. */
+		DX(2, "type %d %s %d have %d need %d",
 			o->type, msg, i, have, len);
 		return 1;
 	}
@@ -1463,7 +1536,7 @@ get_sched_parms(struct sockopt *sopt)
  * extra parameters are passed from userland.
  */
 static int
-config_aqm(struct dn_fsk *fs, struct  dn_extra_parms *ep, int busy)
+config_aqm(struct dn_fsk *fs, struct  dn_extra_parms *ep)
 {
 	int err = 0;
 
@@ -1485,12 +1558,6 @@ config_aqm(struct dn_fsk *fs, struct  dn_extra_parms *ep, int busy)
 			D("short aqm len %d", ep->oid.len);
 				err = EINVAL;
 				break;
-		}
-
-		if (busy) {
-			D("Unable to configure flowset, flowset busy!");
-			err = EINVAL;
-			break;
 		}
 
 		/* deconfigure old aqm if exist */
@@ -1521,6 +1588,8 @@ config_aqm(struct dn_fsk *fs, struct  dn_extra_parms *ep, int busy)
 					break;
 			}
 		}
+		/* queues that already exist need the new AQM status */
+		aqm_init_fs(fs);
 	} while(0);
 
 	return err;
@@ -1668,18 +1737,15 @@ config_fs(struct dn_fs *nfs, struct dn_id *arg, int locked)
 		if (nfs->par[j] == -1) /* reuse */
 		    nfs->par[j] = fs->fs.par[j];
 	    }
+	    /* DN_QHT_HASH is set by fsk_attach(), userland does not send it */
+	    nfs->flags = (nfs->flags & ~DN_QHT_HASH) |
+		(fs->fs.flags & DN_QHT_HASH);
 	    if (bcmp(&fs->fs, nfs, sizeof(*nfs)) == 0) {
 		ND("flowset %d unchanged", i);
 #ifdef NEW_AQM
-		if (ep != NULL) {
-			/*
-			 * Reconfigure AQM as the parameters can be changed.
-			 * We consider the flowset as busy if it has scheduler
-			 * instance(s).
-			 */ 
-			s = locate_scheduler(nfs->sched_nr);
-			config_aqm(fs, ep, s != NULL && s->siht != NULL);
-		}
+		/* Reconfigure AQM as the parameters can be changed. */
+		if (ep != NULL)
+			config_aqm(fs, ep);
 #endif
 		break; /* no change, nothing to do */
 	    }
@@ -1699,14 +1765,17 @@ config_fs(struct dn_fs *nfs, struct dn_id *arg, int locked)
 		fsk_detach(fs, flags);
 	    }
 	    fs->fs = *nfs; /* copy configuration */
-#ifdef NEW_AQM
-			fs->aqmfp = NULL;
-			if (ep != NULL)
-				config_aqm(fs, ep, s != NULL &&
-				    s->siht != NULL);
-#endif
 	    if (s != NULL)
 		fsk_attach(fs, s);
+#ifdef NEW_AQM
+	    /*
+	     * After fsk_attach(), so that queues of a !DN_MULTIQUEUE
+	     * scheduler that survived fsk_detach() get a new AQM status.
+	     */
+	    fs->aqmfp = NULL;
+	    if (ep != NULL)
+		config_aqm(fs, ep);
+#endif
 	} while (0);
 	if (!locked)
 		DN_BH_WUNLOCK();
@@ -2100,6 +2169,10 @@ do_config(void *p, size_t l)
 				err = ENOMEM;
 				break;
 			}
+			if (o.len < sizeof(dn->link)) {
+				err = EINVAL;
+				break;
+			}
 			memcpy(&dn->link, (char *)p + off, sizeof(dn->link));
 			err = config_link(&dn->link, arg);
 			break;
@@ -2108,6 +2181,10 @@ do_config(void *p, size_t l)
 				dn = malloc(sizeof(*dn), M_TEMP, M_NOWAIT);
 			if (dn == NULL) {
 				err = ENOMEM;
+				break;
+			}
+			if (o.len < sizeof(dn->profile)) {
+				err = EINVAL;
 				break;
 			}
 			memcpy(&dn->profile, (char *)p + off,
@@ -2121,6 +2198,10 @@ do_config(void *p, size_t l)
 				err = ENOMEM;
 				break;
 			}
+			if (o.len < sizeof(dn->sched)) {
+				err = EINVAL;
+				break;
+			}
 			memcpy(&dn->sched, (char *)p + off,
 			    sizeof(dn->sched));
 			err = config_sched(&dn->sched, arg);
@@ -2130,6 +2211,10 @@ do_config(void *p, size_t l)
 				dn = malloc(sizeof(*dn), M_TEMP, M_NOWAIT);
 			if (dn == NULL) {
 				err = ENOMEM;
+				break;
+			}
+			if (o.len < sizeof(dn->fs)) {
+				err = EINVAL;
 				break;
 			}
 			memcpy(&dn->fs, (char *)p + off, sizeof(dn->fs));
@@ -2704,16 +2789,15 @@ static moduledata_t dummynet_mod = {
 	"dummynet", dummynet_modevent, NULL
 };
 
-#define	DN_SI_SUB	SI_SUB_PROTO_FIREWALL
-#define	DN_MODEV_ORD	(SI_ORDER_ANY - 128) /* after ipfw */
-DECLARE_MODULE(dummynet, dummynet_mod, DN_SI_SUB, DN_MODEV_ORD);
+DECLARE_MODULE(dummynet, dummynet_mod, SI_SUB_PROTO_FIREWALL, SI_ORDER_SECOND);
 MODULE_VERSION(dummynet, 3);
 
 /*
  * Starting up. Done in order after dummynet_modevent() has been called.
  * VNET_SYSINIT is also called for each existing vnet and each new vnet.
  */
-VNET_SYSINIT(vnet_dn_init, DN_SI_SUB, DN_MODEV_ORD+2, ip_dn_vnet_init, NULL);
+VNET_SYSINIT(vnet_dn_init, SI_SUB_PROTO_FIREWALL, SI_ORDER_SECOND,
+    ip_dn_vnet_init, NULL);
 
 /*
  * Shutdown handlers up shop. These are done in REVERSE ORDER, but still
@@ -2721,7 +2805,8 @@ VNET_SYSINIT(vnet_dn_init, DN_SI_SUB, DN_MODEV_ORD+2, ip_dn_vnet_init, NULL);
  * VNET_SYSUNINIT is also called for each exiting vnet as it exits.
  * or when the module is unloaded.
  */
-VNET_SYSUNINIT(vnet_dn_uninit, DN_SI_SUB, DN_MODEV_ORD+2, ip_dn_vnet_destroy, NULL);
+VNET_SYSUNINIT(vnet_dn_uninit, SI_SUB_PROTO_FIREWALL, SI_ORDER_SECOND,
+    ip_dn_vnet_destroy, NULL);
 
 #ifdef NEW_AQM
 

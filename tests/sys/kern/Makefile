@@ -18,6 +18,12 @@ ATF_TESTS_C+=	kern_copyin
 ATF_TESTS_C+=	kern_descrip_test
 # One test modifies the maxfiles limit, which can cause spurious test failures.
 TEST_METADATA.kern_descrip_test+= is_exclusive="true"
+.if ${MACHINE_ARCH:M*64*}
+# Don't build kexec tests for 32-bit archs
+ATF_TESTS_C+=	kexec_test
+# Stages a kernel image, which is global state.
+TEST_METADATA.kexec_test+= is_exclusive="true"
+.endif
 PLAIN_TESTS_C+=	execve_overflow
 ATF_TESTS_C+=	exterr_test
 ATF_TESTS_C+=	fdgrowtable_test
@@ -45,17 +51,24 @@ ATF_TESTS_C+=	resolve_beneath_test
 ATF_TESTS_C+=	sched_affinity
 ATF_TESTS_C+=	shutdown_dgram
 ATF_TESTS_C+=	sigaltstack
+.if ${MACHINE_ARCH:Mpowerpc64*} != ""
+ATF_TESTS_C+=	sigreturn_fpregs
+SRCS.sigreturn_fpregs=	sigreturn_fpregs.c sigreturn_fpregs_ppc64.S
+LIBADD.sigreturn_fpregs+=	pthread
+TEST_METADATA.sigreturn_fpregs+=	is_exclusive="true"
+.endif
 ATF_TESTS_C+=	sigwait
 ATF_TESTS_C+=	socket_accept
 ATF_TESTS_C+=	socket_accf
 ATF_TESTS_C+=	socket_msg_trunc
 ATF_TESTS_C+=	socket_msg_waitall
 ATF_TESTS_C+=	socket_splice
+ATF_TESTS_C+=	stop_sleep
 TEST_METADATA.sigwait+=	is_exclusive="true"
 .if ${MACHINE_ARCH} != "i386" && ${MACHINE_ARCH:Mpowerpc*} == ""
 ATF_TESTS_C+=	subr_physmem_test
 .endif
-PLAIN_TESTS_C+=	subr_unit_test
+ATF_TESTS_C+=	subr_unit
 ATF_TESTS_C+=	sysctl_kern_proc
 ATF_TESTS_C+=	sys_getrandom
 ATF_TESTS_C+=	timerfd
@@ -76,7 +89,13 @@ ATF_TESTS_C+=	waitpid_nohang
 ATF_TESTS_C+=	pdeathsig
 ATF_TESTS_C+=	sigsys
 TEST_METADATA.sigsys+=	is_exclusive="true"
+.if ${MACHINE_ARCH:M*64*}
+ATF_TESTS_C+=	vn_io_fault1
+.endif
 
+ATF_TESTS_SH+=	binmisc_test
+# Entries apply to every exec on the system, and one test fills the table.
+TEST_METADATA.binmisc_test+=	is_exclusive="true"
 ATF_TESTS_SH+=	coredump_phnum_test
 ATF_TESTS_SH+=	logsigexit_test
 ATF_TESTS_SH+=	jailmeta
@@ -91,6 +110,7 @@ ${PACKAGE}FILES+=	sonewconn_overflow.py
 ${PACKAGE}FILESMODE_sonewconn_overflow.py=0555
 
 BINDIR=		${TESTSDIR}
+PROGS+=		binmisc_helper
 PROGS+=		coredump_phnum_helper
 PROGS+=		pdeathsig_helper
 
@@ -131,28 +151,16 @@ NETBSD_ATF_TESTS_C+=	sysv_test
 CFLAGS.mqueue_test+=	-I${SRCTOP}/tests
 LIBADD.mqueue_test+=	rt
 LIBADD.tty_pts+=	util
-
-ATF_TESTS_C+=	libkern_crc32
-SRCS.libkern_crc32+=	libkern_crc32.c
-.PATH: ${SRCTOP}/sys/libkern
-SRCS.libkern_crc32+=	gsb_crc32.c
-CFLAGS.libkern_crc32+=	-DTESTING
-.if ${MACHINE_ARCH} == "amd64" || ${MACHINE_ARCH} == "i386"
-.PATH: ${SRCTOP}/sys/libkern/x86
-SRCS.libkern_crc32+=	crc32_sse42.c
-.elif ${MACHINE_CPUARCH} == "aarch64"
-.PATH: ${SRCTOP}/sys/libkern/arm64
-SRCS.libkern_crc32+=	crc32c_armv8.S
-.endif
+TEST_METADATA.mqueue_test+=	required_kmods="mqueuefs"
 
 CFLAGS.subr_physmem.c+=	-D_WANT_FREEBSD_BITSET
 SRCS.subr_physmem_test+= subr_physmem_test.c subr_physmem.c
 
 # subr_unit.c contains functions whose prototypes lie in headers that cannot be
-# included in userland.  But as far as subr_unit_test goes, they're effectively
+# included in userland.  But as far as subr_unit goes, they're effectively
 # static.  So it's ok to disable -Wmissing-prototypes for this program.
 CFLAGS.subr_unit.c+=	-Wno-missing-prototypes
-SRCS.subr_unit_test+=	subr_unit.c
+CFLAGS.subr_unit.c+=	-DATF_TESTS
 
 CFLAGS.exterr_test+=	-I${SRCTOP}/tests
 CFLAGS.pdwait+=		-I${SRCTOP}/tests

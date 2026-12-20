@@ -52,6 +52,11 @@
 #define DEVICE_PINK_SARDINE_0	0x1668
 #define DEVICE_PINK_SARDINE_1	0x1669
 
+/* Timings */
+#define NHI_SLPR_WAIT_US	50000 /* 50 ms, tSetSR */
+#define NHI_SLPR_POLL_TRIES	100
+#define NHI_SLPR_POLL_US	(NHI_SLPR_WAIT_US / NHI_SLPR_POLL_TRIES)
+
 /* * * MMIO Registers
  * * Ring buffer registers
  *
@@ -176,13 +181,9 @@
 #define NHI_HOST_CAPS			0x39640
 
 /* Host Interface Capabilities, 12.6.3.1.1 */
-struct nhi_host_caps {
-	uint32_t	total_paths:11;
-	uint8_t		reserved1:5;
-	uint8_t		version_major:3;
-	uint8_t		version_minor:5;
-	uint8_t		reserved0:8;
-} __packed;
+#define NHI_HOST_CAPS_PATHS(x)		((x) & 0x7ff)
+#define NHI_HOST_CAPS_VER_MAJOR(x)	(((x) >> 16) & 0x7)
+#define NHI_HOST_CAPS_VER_MINOR(x)	(((x) >> 19) & 0x1f)
 
 /*
  * This definition comes from the Linux driver.  In the USB4 spec, this

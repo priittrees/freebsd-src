@@ -105,7 +105,7 @@ DEFINE_LINUX_IOCTL_SET(disk, DISK);
 DEFINE_LINUX_IOCTL_SET(i2c, I2C);
 DEFINE_LINUX_IOCTL_SET(socket, SOCKET);
 DEFINE_LINUX_IOCTL_SET(sound, SOUND);
-DEFINE_LINUX_IOCTL_SET(termio, TERMIO);
+//DEFINE_LINUX_IOCTL_SET(termio, TERMIO);
 DEFINE_LINUX_IOCTL_SET(private, PRIVATE);
 DEFINE_LINUX_IOCTL_SET(drm, DRM);
 DEFINE_LINUX_IOCTL_SET(dmabuf, DMABUF);
@@ -133,15 +133,8 @@ static struct linux_ioctl_handler linux_ioctls[] = {
 	    .high = LINUX_IOCTL_TERMIO_MAX },
 };
 
-#ifdef __i386__
-static TAILQ_HEAD(, linux_ioctl_handler_element) linux_ioctl_handlers =
-    TAILQ_HEAD_INITIALIZER(linux_ioctl_handlers);
-static struct sx linux_ioctl_sx;
-SX_SYSINIT(linux_ioctl, &linux_ioctl_sx, "Linux ioctl handlers");
-#else
 extern TAILQ_HEAD(, linux_ioctl_handler_element) linux_ioctl_handlers;
 extern struct sx linux_ioctl_sx;
-#endif
 #ifdef COMPAT_LINUX32
 static TAILQ_HEAD(, linux_ioctl_handler_element) linux32_ioctl_handlers =
     TAILQ_HEAD_INITIALIZER(linux32_ioctl_handlers);
@@ -332,40 +325,6 @@ linux_ioctl_disk(struct thread *td, struct linux_ioctl_args *args)
  * termio related ioctls
  */
 
-struct linux_termio {
-	unsigned short c_iflag;
-	unsigned short c_oflag;
-	unsigned short c_cflag;
-	unsigned short c_lflag;
-	unsigned char c_line;
-	unsigned char c_cc[LINUX_NCC];
-};
-
-struct linux_termios {
-	unsigned int c_iflag;
-	unsigned int c_oflag;
-	unsigned int c_cflag;
-	unsigned int c_lflag;
-	unsigned char c_line;
-	unsigned char c_cc[LINUX_NCCS];
-};
-
-struct linux_termios2 {
-	unsigned int c_iflag;
-	unsigned int c_oflag;
-	unsigned int c_cflag;
-	unsigned int c_lflag;
-	unsigned char c_line;
-	unsigned char c_cc[LINUX_NCCS];
-	unsigned int c_ispeed;
-	unsigned int c_ospeed;
-};
-
-struct linux_winsize {
-	unsigned short ws_row, ws_col;
-	unsigned short ws_xpixel, ws_ypixel;
-};
-
 struct speedtab {
 	int sp_speed;			/* Speed. */
 	int sp_code;			/* Code. */
@@ -463,7 +422,7 @@ bsd_to_linux_termios(struct termios *bios, struct linux_termios *lios)
 		lios->c_oflag |= LINUX_XTABS;
 
 	lios->c_cflag = bsd_to_linux_speed(bios->c_ispeed, sptab);
-	lios->c_cflag |= (bios->c_cflag & CSIZE) >> 4;
+	lios->c_cflag |= (bios->c_cflag & CSIZE) / (CSIZE / LINUX_CSIZE);
 	if (bios->c_cflag & CSTOPB)
 		lios->c_cflag |= LINUX_CSTOPB;
 	if (bios->c_cflag & CREAD)
@@ -536,6 +495,10 @@ bsd_to_linux_termios(struct termios *bios, struct linux_termios *lios)
 			lios->c_cc[i] = LINUX_POSIX_VDISABLE;
 	}
 	lios->c_line = 0;
+#ifdef __powerpc__
+	lios->c_ispeed = bios->c_ispeed;
+	lios->c_ospeed = bios->c_ospeed;
+#endif
 }
 
 static void
@@ -589,7 +552,7 @@ linux_to_bsd_termios(struct linux_termios *lios, struct termios *bios)
 	if (lios->c_oflag & LINUX_XTABS)
 		bios->c_oflag |= TAB3;
 
-	bios->c_cflag = (lios->c_cflag & LINUX_CSIZE) << 4;
+	bios->c_cflag = (lios->c_cflag & LINUX_CSIZE) * (CSIZE / LINUX_CSIZE);
 	if (lios->c_cflag & LINUX_CSTOPB)
 		bios->c_cflag |= CSTOPB;
 	if (lios->c_cflag & LINUX_CREAD)
@@ -707,7 +670,7 @@ linux_to_bsd_termio(struct linux_termio *lio, struct termios *bios)
 	linux_to_bsd_termios(&lios, bios);
 }
 
-static int
+int
 linux_ioctl_termio(struct thread *td, struct linux_ioctl_args *args)
 {
 	struct termios bios;

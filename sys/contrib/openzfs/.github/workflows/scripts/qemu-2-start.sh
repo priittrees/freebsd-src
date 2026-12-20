@@ -16,6 +16,7 @@ OSv=$OS
 FREEBSD_REL="https://download.freebsd.org/releases/CI-IMAGES"
 FREEBSD_SNAP="https://download.freebsd.org/snapshots/CI-IMAGES"
 URLxz=""
+ci_revision=""
 
 # Ubuntu mirrors
 UBMIRROR="https://cloud-images.ubuntu.com"
@@ -44,11 +45,17 @@ case "$OS" in
     OSv="almalinux9"
     URL="https://repo.almalinux.org/almalinux/10/cloud/x86_64/images/AlmaLinux-10-GenericCloud-latest.x86_64.qcow2"
     ;;
-  alpine3-24)
-    OSNAME="Alpine Linux 3.24.1"
+  almalinux10-v2)
+    # AlmaLinux 10 for x86-64-v2 CPUs (EL10 defaults to x86-64-v3)
+    OSNAME="AlmaLinux 10 (x86_64_v2)"
+    OSv="almalinux9"
+    URL="https://repo.almalinux.org/almalinux/10/cloud/x86_64_v2/images/AlmaLinux-10-GenericCloud-latest.x86_64_v2.qcow2"
+    ;;
+  alpine3-24*)
+    OSNAME="Alpine Linux 3.24.4"
     # Alpine Linux v3.22 and v3.23 are unknown to osinfo as of 2025-12-26.
     OSv="alpinelinux3.21"
-    URL="https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/cloud/generic_alpine-3.24.1-x86_64-bios-cloudinit-r0.qcow2"
+    URL="https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/cloud/alpine-3.24.4-x86_64-cloudinit-r0.qcow2"
     ;;
   archlinux)
     OSNAME="Archlinux"
@@ -100,6 +107,11 @@ case "$OS" in
     OSv="fedora-unknown"
     URL="https://download.fedoraproject.org/pub/fedora/linux/releases/44/Cloud/x86_64/images/Fedora-Cloud-Base-Generic-44-1.7.x86_64.qcow2"
     ;;
+  fedora45)
+    OSNAME="Fedora 45"
+    OSv="fedora-unknown"
+    URL="https://download.fedoraproject.org/pub/fedora/linux/releases/45/Cloud/x86_64/images/Fedora-Cloud-Base-Generic-45-1.4.x86_64.qcow2"
+    ;;
   freebsd14-4r)
     FreeBSD="14.4-RELEASE"
     OSNAME="FreeBSD $FreeBSD"
@@ -121,8 +133,8 @@ case "$OS" in
     URLxz="$FREEBSD_SNAP/$FreeBSD/amd64/Latest/FreeBSD-$FreeBSD-amd64-BASIC-CI-ufs.raw.xz"
     KSRC="$FREEBSD_SNAP/../amd64/$FreeBSD/src.txz"
     ;;
-  freebsd15-1s)
-    FreeBSD="15.1-STABLE"
+  freebsd15-2s)
+    FreeBSD="15.2-STABLE"
     OSNAME="FreeBSD $FreeBSD"
     OSv="freebsd14.0"
     URLxz="$FREEBSD_SNAP/$FreeBSD/amd64/Latest/FreeBSD-$FreeBSD-amd64-BASIC-CI-ufs.raw.xz"
@@ -246,12 +258,29 @@ if [ ! -z "$URLxz" ] && [ ! -s "$IMG" ] ; then
   URLxz=$(wget --accept "*.raw.xz" --spider -np --recursive  --no-verbose \
     $(dirname $(dirname $URLxz)) 2>&1  | awk '/200 OK/{print $(NF-2)}' | \
     sort -n | tail -n 1)
-  echo "Couldn't download FreeBSD raw.xz.  Trying fallback snapshot $URLxz"
-  curl --fail -LSs -o $IMG $URLxz
+  if [ -n "$URLxz" ]; then
+    echo "Couldn't download FreeBSD raw.xz.  Trying fallback snapshot $URLxz"
+    curl --fail -LSs -o "$IMG" "$URLxz"
+  elif [ "$OS" = freebsd16-0c ]; then
+    # FreeBSD CI publishes a test VM even when there are no release snapshots.
+    ci_url=https://artifact.ci.freebsd.org/snapshot/main
+    ci_revision=$(curl --fail -LSs "$ci_url/latest_testvm/amd64/amd64/revision.txt")
+    [[ "$ci_revision" =~ ^[0-9a-f]{40}$ ]]
+    echo "Using FreeBSD CI test image at $ci_revision"
+    image_url="$ci_url/$ci_revision/amd64/amd64/disk-test.img.zst"
+    axel -p -n 8 -o "$IMG.zst" "$image_url" ||
+      curl --fail -LSs --retry 3 -o "$IMG.zst" "$image_url"
+    mv "$IMG.zst" "$IMG"
+  else
+    echo "No FreeBSD snapshot image found for $OS" >&2
+    exit 1
+  fi
 fi
 
 echo "Importing VM image to zvol..."
-if [ ! -z "$URLxz" ]; then
+if [ -n "$ci_revision" ]; then
+  (set -o pipefail; zstdcat "$IMG" | sudo dd of="$DISK" bs=4M)
+elif [ ! -z "$URLxz" ]; then
   xzcat -T0 $IMG | sudo dd of=$DISK bs=4M
 else
   sudo qemu-img dd -f qcow2 -O raw if=$IMG of=$DISK bs=4M
@@ -259,6 +288,25 @@ fi
 rm -f $IMG
 
 PUBKEY=$(cat ~/.ssh/id_ed25519.pub)
+if [ -n "$ci_revision" ]; then
+  # The FreeBSD CI guest runs run.sh from a tar archive on its second disk.
+  # Only the build VM needs it. Its clones boot with cloud-init below.
+  cat > /mnt/tests/run.sh <<'EOF'
+#!/bin/sh
+set -eu
+install -d -m 700 /root/.ssh
+install -m 600 /meta/id_ed25519.pub /root/.ssh/authorized_keys
+# Leave the base system's ZFS module unloaded on the build and test boots.
+sysrc kld_list="" ifconfig_vtnet0=SYNCDHCP sshd_enable=YES \
+    sshd_flags="-o PermitRootLogin=prohibit-password"
+service growfs onestart
+service netif restart vtnet0
+service sshd start
+EOF
+  tar --format=ustar -cf /mnt/tests/freebsd-ci.tar -C /mnt/tests run.sh \
+    -C "$HOME/.ssh" id_ed25519.pub
+  OPTS=(--disk path=/mnt/tests/freebsd-ci.tar,bus=virtio,format=raw)
+fi
 if [ ${OS:0:7} != "freebsd" ]; then
   cat <<EOF > /tmp/user-data
 #cloud-config
@@ -304,10 +352,12 @@ fi
 sudo virsh net-update default add ip-dhcp-host \
   "<host mac='52:54:00:83:79:00' ip='192.168.122.10'/>" --live --config
 
+# 2026-09-20: -amx-tile works around objtool vs musl SIGSTKSZ on AMX
+# hosts.  Removable once a fixed objtool reaches the distro images.
 sudo virt-install \
   --os-variant $OSv \
   --name "openzfs" \
-  --cpu host-passthrough \
+  --cpu host-passthrough,-amx-tile \
   --virt-type=kvm --hvm \
   --vcpus=4,sockets=1 \
   --memory $((1024*12)) \
@@ -360,8 +410,32 @@ else
   scp ~/.ssh/id_ed25519.pub "root@vm0:~zfs/.ssh/authorized_keys"
   ssh root@vm0 'chown -R zfs ~zfs'
   ssh root@vm0 'service sshd restart'
-  scp ~/src.txz "root@vm0:/tmp/src.txz"
-  ssh root@vm0 'tar -C / -zxf /tmp/src.txz'
+  # The restart can return before sshd is accepting connections again.
+  for ((i=0; i<30; i++)); do
+    ssh 2>/dev/null root@vm0 true && break
+    sleep 1
+  done
+  if [ -z "$ci_revision" ] && [ -s ~/src.txz ]; then
+    scp ~/src.txz "root@vm0:/tmp/src.txz"
+    ssh root@vm0 'tar -C / -zxf /tmp/src.txz'
+  else
+    revision=$ci_revision
+    if [ -z "$revision" ]; then
+      revision=$(ssh root@vm0 'uname -v' | \
+        sed -nE 's/.*-n[0-9]+-([0-9a-f]{12,40}):.*/\1/p')
+    fi
+    test -n "$revision"
+    curl --fail -LSs -o ~/src.tar.gz \
+      "https://github.com/freebsd/freebsd-src/archive/$revision.tar.gz"
+    scp ~/src.tar.gz "root@vm0:/tmp/src.tar.gz"
+    ssh root@vm0 'mkdir -p /usr/src &&
+      if [ -n "$(ls -A /usr/src)" ]; then
+        echo "/usr/src is not empty" >&2
+        exit 1
+      fi &&
+      tar -C /usr/src \
+      --strip-components=1 -zxf /tmp/src.tar.gz'
+  fi
 fi
 
 #
@@ -371,6 +445,13 @@ if [ ${OS:0:6} == "alpine" ]; then
   while pidof /usr/bin/qemu-system-x86_64 >/dev/null; do
     ssh 2>/dev/null zfs@vm0 "uname -a" && break
   done
+  # The image's Limine updater configs use old key names that the limine
+  # from the upgrade below ignores, which breaks its BIOS boot hook.
+  ssh zfs@vm0 "echo 'BOOT_DEVICE=/dev/vda' | sudo tee /etc/limine/limine-bios-updater.conf"
+  ssh zfs@vm0 "echo 'boot_device=/dev/vda' | sudo tee -a /etc/limine/limine-bios-updater.conf"
+  ssh zfs@vm0 "echo 'EFI_FILE=BOOTX64.EFI' | sudo tee /etc/limine/limine-efi-updater.conf"
+  ssh zfs@vm0 "echo 'efi_file=BOOTX64.EFI' | sudo tee -a /etc/limine/limine-efi-updater.conf"
+  ssh zfs@vm0 "echo 'efi_system_partition=/boot' | sudo tee -a /etc/limine/limine-efi-updater.conf"
   # Enable community and testing repositories.
   ssh zfs@vm0 "sudo rm -rf /etc/apk/repositories"
   ssh zfs@vm0 "sudo setup-apkrepos -c1"

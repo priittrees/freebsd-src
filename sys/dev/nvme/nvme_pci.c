@@ -99,11 +99,11 @@ static struct _pcsid
 	{ 0x07f015ad,		0, 0, "VMware NVMe Controller" },
 	{ 0x2003106b,		0, 0, "Apple S3X NVMe Controller",
 	    QUIRK_APPLE_NO_ASYNC_EVENT | QUIRK_APPLE_S3X_NS1_ONLY |
-	    QUIRK_PCIE_FLR_ON_FATAL | QUIRK_APPLE_S3X_SERIALIZE },
+	    QUIRK_PCIE_FLR_ON_FATAL | QUIRK_IGNORE_RAB },
 	{ 0x2005106b,		0, 0, "Apple ANS2 NVMe Controller (T2)",
 	    QUIRK_APPLE_IDENTIFY_CNS_BROKEN | QUIRK_APPLE_SHARED_CID_SPACE |
 	    QUIRK_APPLE_NO_ASYNC_EVENT | QUIRK_APPLE_SINGLE_VECTOR |
-	    QUIRK_APPLE_128_BYTE_SQES },
+	    QUIRK_APPLE_128_BYTE_SQES | QUIRK_IGNORE_RAB },
 	{ 0x80611d0f,		0, 0, "Amazon EBS NVMe Controller",
 	    QUIRK_EMPTY_NAMESPACE_CHANGED_LOG },
 	{ 0x00000000,		0, 0, NULL  }
@@ -273,9 +273,6 @@ bad:
 		    ctrlr->msix_pba_resource_id, ctrlr->msix_pba_resource);
 	}
 
-	if (ctrlr->tag)
-		bus_teardown_intr(dev, ctrlr->res, ctrlr->tag);
-
 	if (ctrlr->res)
 		bus_release_resource(dev, SYS_RES_IRQ,
 		    rman_get_rid(ctrlr->res), ctrlr->res);
@@ -302,8 +299,6 @@ nvme_pci_detach(device_t dev)
 static int
 nvme_ctrlr_setup_shared(struct nvme_controller *ctrlr, int rid)
 {
-	int error;
-
 	ctrlr->num_io_queues = 1;
 	ctrlr->rid = rid;
 	ctrlr->res = bus_alloc_resource_any(ctrlr->dev, SYS_RES_IRQ,
@@ -313,14 +308,7 @@ nvme_ctrlr_setup_shared(struct nvme_controller *ctrlr, int rid)
 		return (ENOMEM);
 	}
 
-	error = bus_setup_intr(ctrlr->dev, ctrlr->res,
-	    INTR_TYPE_MISC | INTR_MPSAFE, NULL, nvme_ctrlr_shared_handler,
-	    ctrlr, &ctrlr->tag);
-	if (error) {
-		nvme_printf(ctrlr, "unable to setup shared interrupt\n");
-		return (error);
-	}
-
+	/* nvme_ctrlr_construct() installs the handler. */
 	return (0);
 }
 
@@ -385,6 +373,7 @@ again:
 		ctrlr->msi_count = 0;
 		goto msi;
 	}
+	ctrlr->is_msix = true;
 	if (ctrlr->msi_count == 1)
 		return (nvme_ctrlr_setup_shared(ctrlr, 1));
 	if (ctrlr->msi_count != num_vectors_requested) {

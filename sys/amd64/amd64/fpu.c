@@ -51,15 +51,15 @@
 
 #include <machine/cputypes.h>
 #include <machine/frame.h>
+#include <machine/ifunc.h>
 #include <machine/intr_machdep.h>
 #include <machine/md_var.h>
 #include <machine/pcb.h>
 #include <machine/psl.h>
 #include <machine/resource.h>
-#include <machine/specialreg.h>
 #include <machine/segments.h>
+#include <machine/specialreg.h>
 #include <machine/ucontext.h>
-#include <x86/ifunc.h>
 
 /*
  * Floating point support.
@@ -820,8 +820,17 @@ fpu_activate_sw(struct thread *td)
 {
 
 	if ((td->td_pflags & TDP_KTHREAD) != 0 || !PCB_USER_FPU(td->td_pcb)) {
-		PCPU_SET(fpcurthread, NULL);
-		fpu_disable();
+		/*
+		 * CR0.TS is clear only while a thread owns the FPU, and the
+		 * only possible owner here is the old thread.
+		 */
+		if (PCPU_GET(fpcurthread) != NULL) {
+			PCPU_SET(fpcurthread, NULL);
+			fpu_disable();
+		} else {
+			KASSERT((rcr0() & CR0_TS) != 0,
+			    ("%s: CR0.TS clear without FPU owner", __func__));
+		}
 	} else if (PCPU_GET(fpcurthread) != td) {
 		restore_fpu_curthread(td);
 	}

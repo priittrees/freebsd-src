@@ -1327,15 +1327,23 @@ vdev_draid_get_astart(vdev_t *vd, const uint64_t start)
  * 1 / (children - nspares) of its asize rounded up to VDEV_DRAID_ROWHEIGHT.
  */
 static uint64_t
-vdev_draid_min_asize(vdev_t *vd)
+vdev_draid_min_asize(vdev_t *pvd, vdev_t *cvd)
 {
-	vdev_draid_config_t *vdc = vd->vdev_tsd;
+	(void) cvd;
+	vdev_draid_config_t *vdc = pvd->vdev_tsd;
 
-	ASSERT3P(vd->vdev_ops, ==, &vdev_draid_ops);
+	ASSERT3P(pvd->vdev_ops, ==, &vdev_draid_ops);
 
 	return (VDEV_DRAID_REFLOW_RESERVE +
-	    DIV_ROUND_UP(DIV_ROUND_UP(vd->vdev_min_asize, vdc->vdc_ndisks),
+	    DIV_ROUND_UP(DIV_ROUND_UP(pvd->vdev_min_asize, vdc->vdc_ndisks),
 	    VDEV_DRAID_ROWHEIGHT) * VDEV_DRAID_ROWHEIGHT);
+}
+
+static uint64_t
+vdev_draid_min_attach_size(vdev_t *vd)
+{
+	ASSERT3P(vd->vdev_top, ==, vd);
+	return (vdev_draid_min_asize(vd, vd->vdev_child[0]));
 }
 
 /*
@@ -2028,6 +2036,31 @@ vdev_draid_io_verify(vdev_t *vd, raidz_row_t *rr, int col)
 }
 
 /*
+ * Returns B_TRUE if the passed vdev is a spare or replacing vdev with a
+ * writable child which lacks the txg at the given offset.  A child which
+ * cannot be written, e.g. a faulted device, cannot be repaired, so it does
+ * not count.
+ */
+static boolean_t
+vdev_draid_mirror_child_missing(vdev_t *vd, uint64_t physical_offset,
+    uint64_t txg)
+{
+	if (vd->vdev_ops != &vdev_spare_ops &&
+	    vd->vdev_ops != &vdev_replacing_ops)
+		return (B_FALSE);
+
+	for (int c = 0; c < vd->vdev_children; c++) {
+		vdev_t *cvd = vd->vdev_child[c];
+
+		if (vdev_writeable(cvd) &&
+		    vdev_draid_missing(cvd, physical_offset, txg, 1))
+			return (B_TRUE);
+	}
+
+	return (B_FALSE);
+}
+
+/*
  * For write operations:
  * 1. Generate the parity data
  * 2. Create child zio write operations to each column's vdev, for both
@@ -2155,12 +2188,18 @@ vdev_draid_io_start_read(zio_t *zio, raidz_row_t *rr)
 				rc->rc_allow_repair = 0;
 
 			/*
-			 * If this child is a distributed spare then the
-			 * offset might reside on the vdev being replaced.
-			 * In which case this data must be written to the
-			 * new device.  Failure to do so would result in
-			 * checksum errors when the old device is detached
-			 * and the pool is scrubbed.
+			 * If this child is a distributed spare, its data at
+			 * this offset is stored on another disk.  If that disk
+			 * is being replaced, the replacement needs a copy of
+			 * this data too, so force a repair of this column.
+			 * Otherwise a scrub will report checksum errors once
+			 * the old disk is detached.
+			 *
+			 * During a rebuild, the replacement may not hold this
+			 * data yet, so don't read the column: reconstruct it
+			 * from parity instead.  The disk the spare replaced
+			 * can't be read either, as without block txgs we
+			 * can't tell whether it holds this data.
 			 */
 			if ((svd = vdev_draid_find_spare(cvd)) != NULL) {
 				svd = vdev_draid_spare_get_child(svd,
@@ -2171,6 +2210,19 @@ vdev_draid_io_start_read(zio_t *zio, raidz_row_t *rr)
 
 					if (vdev_draid_rebuilding(svd))
 						rc->rc_allow_repair = 1;
+
+					if (zio->io_priority ==
+					    ZIO_PRIORITY_REBUILD &&
+					    vdev_draid_rebuilding(svd)) {
+						if (c >= rr->rr_firstdatacol)
+							rr->rr_missingdata++;
+						else
+							rr->rr_missingparity++;
+						rc->rc_error =
+						    SET_ERROR(ESTALE);
+						rc->rc_skipped = 1;
+						continue;
+					}
 				}
 			}
 
@@ -2184,6 +2236,30 @@ vdev_draid_io_start_read(zio_t *zio, raidz_row_t *rr)
 				rc->rc_force_repair = 1;
 				rc->rc_allow_repair = 1;
 			}
+		}
+
+		/*
+		 * During a healing resilver vdev_mirror_io_done() doesn't
+		 * copy the unverified data it read to children of a spare or
+		 * replacing vdev which lack this txg.  Force a repair of the
+		 * column instead, which vdev_raidz_io_done_verified() issues
+		 * through the spare or replacing vdev once the block checksum
+		 * has been verified.  If the block cannot be reconstructed,
+		 * those children keep their existing contents.
+		 *
+		 * Unless the code above already requested a repair of all of
+		 * the children, mark the repair as one which only needs to
+		 * reach the children lacking the txg, provided the column
+		 * itself is read without error; see
+		 * vdev_raidz_io_done_verified().
+		 */
+		if ((zio->io_flags & ZIO_FLAG_RESILVER) &&
+		    zio->io_priority != ZIO_PRIORITY_REBUILD &&
+		    !rc->rc_force_repair &&
+		    vdev_draid_mirror_child_missing(cvd, rc->rc_offset,
+		    zio->io_txg)) {
+			rc->rc_force_repair = 1;
+			rc->rc_repair_stale_only = 1;
 		}
 
 		if (vdev_sit_out_reads(cvd, zio->io_flags)) {
@@ -2546,6 +2622,17 @@ vdev_draid_ndisks(vdev_t *vd)
 	return (vdc->vdc_ndisks);
 }
 
+/*
+ * All dRAID allocations are a multiple of the group width times the sector
+ * size.
+ */
+static uint64_t
+vdev_draid_alloc_factor(vdev_t *vd)
+{
+	vdev_draid_config_t *vdc = vd->vdev_tsd;
+	return (vdc->vdc_groupwidth << vd->vdev_ashift);
+}
+
 vdev_ops_t vdev_draid_ops = {
 	.vdev_op_init = vdev_draid_init,
 	.vdev_op_fini = vdev_draid_fini,
@@ -2554,6 +2641,7 @@ vdev_ops_t vdev_draid_ops = {
 	.vdev_op_psize_to_asize = vdev_draid_psize_to_asize,
 	.vdev_op_asize_to_psize = vdev_draid_asize_to_psize,
 	.vdev_op_min_asize = vdev_draid_min_asize,
+	.vdev_op_min_attach_size = vdev_draid_min_attach_size,
 	.vdev_op_min_alloc = vdev_draid_min_alloc,
 	.vdev_op_io_start = vdev_draid_io_start,
 	.vdev_op_io_done = vdev_draid_io_done,
@@ -2568,6 +2656,7 @@ vdev_ops_t vdev_draid_ops = {
 	.vdev_op_config_generate = vdev_draid_config_generate,
 	.vdev_op_nparity = vdev_draid_nparity,
 	.vdev_op_ndisks = vdev_draid_ndisks,
+	.vdev_op_alloc_factor = vdev_draid_alloc_factor,
 	.vdev_op_type = VDEV_TYPE_DRAID,
 	.vdev_op_leaf = B_FALSE,
 };
@@ -3089,6 +3178,7 @@ vdev_ops_t vdev_draid_spare_ops = {
 	.vdev_op_psize_to_asize = vdev_default_asize,
 	.vdev_op_asize_to_psize = vdev_default_psize,
 	.vdev_op_min_asize = vdev_default_min_asize,
+	.vdev_op_min_attach_size = vdev_default_min_attach_size,
 	.vdev_op_min_alloc = NULL,
 	.vdev_op_io_start = vdev_draid_spare_io_start,
 	.vdev_op_io_done = vdev_draid_spare_io_done,

@@ -246,6 +246,10 @@ typedef	struct __siginfo {
 	} _reason;
 } siginfo_t;
 
+#ifdef _KERNEL
+typedef int (copyout_siginfo_t)(const siginfo_t *si, void *info);
+#endif
+
 #define si_trapno	_reason._fault._trapno
 #define si_timerid	_reason._timer._timerid
 #define si_overrun	_reason._timer._overrun
@@ -430,8 +434,7 @@ struct sigvec {
 #endif
 
 /* Keep this in one place only */
-#if defined(_KERNEL) && defined(COMPAT_43) && \
-    !defined(__i386__)
+#if defined(_KERNEL) && defined(COMPAT_43)
 struct osigcontext {
 	int _not_used;
 };

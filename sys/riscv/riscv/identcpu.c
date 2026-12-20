@@ -66,6 +66,11 @@ const char machine[] = "riscv";
 SYSCTL_CONST_STRING(_hw, HW_MACHINE, machine, CTLFLAG_RD | CTLFLAG_CAPRD,
     machine, "Machine class");
 
+static char cpu_model[64];
+SYSCTL_STRING(_hw, HW_MODEL, model, CTLFLAG_RD | CTLFLAG_CAPRD,
+    cpu_model, sizeof(cpu_model),
+    "Machine model");
+
 /* Hardware implementation info. These values may be empty. */
 register_t mvendorid;	/* The CPU's JEDEC vendor ID */
 register_t marchid;	/* The architecture ID */
@@ -85,6 +90,8 @@ bool has_svinval;
 bool has_zicbom;
 bool has_zicboz;
 bool has_zicbop;
+
+static char isa_extensions[PAGE_SIZE];
 
 struct cpu_desc {
 	const char	*cpu_mvendor_name;
@@ -123,6 +130,7 @@ static const struct marchid_entry global_marchids[] = {
 	{ MARCHID_UCB_BOOM,	"UC Berkeley Boom"		},
 	{ MARCHID_UCB_SPIKE,	"UC Berkeley Spike"		},
 	{ MARCHID_UCAM_RVBS,	"University of Cambridge RVBS"	},
+	{ MARCHID_QEMU,		"QEMU"				},
 	MARCHID_END
 };
 
@@ -137,6 +145,12 @@ static const struct marchid_entry spacemit_marchids[] = {
 	MARCHID_END
 };
 
+static const struct marchid_entry thead_marchids[] = {
+	{ MARCHID_THEAD_C908,	"C908" },
+	{ MARCHID_THEAD_C920V2,	"C920v2" },
+	MARCHID_END
+};
+
 /*
  * Known CPU vendor/manufacturer table.
  */
@@ -147,7 +161,7 @@ static const struct {
 } mvendor_ids[] = {
 	{ MVENDORID_UNIMPL,	"Unspecified",		NULL		},
 	{ MVENDORID_SIFIVE,	"SiFive",		sifive_marchids	},
-	{ MVENDORID_THEAD,	"T-Head",		NULL		},
+	{ MVENDORID_THEAD,	"T-Head",		thead_marchids	},
 	{ MVENDORID_SPACEMIT,	"SpacemiT",		spacemit_marchids	},
 };
 
@@ -271,14 +285,7 @@ parse_riscv_isa(struct cpu_desc *desc, char *isa, int len)
 {
 	int i;
 
-	/* Check the string prefix. */
-	if (strncmp(isa, ISA_PREFIX, ISA_PREFIX_LEN) != 0) {
-		printf("%s: Unrecognized ISA string: %s\n", __func__, isa);
-		return (-1);
-	}
-
-	i = ISA_PREFIX_LEN;
-	while (i < len) {
+	for (i = 0; i < len; ) {
 		switch(isa[i]) {
 		case 'a':
 		case 'b':
@@ -372,14 +379,82 @@ parse_cbo_fdt(struct cpu_desc *desc, phandle_t node)
 		desc->cboz_block_size = 0;
 }
 
+static int
+parse_isa_extensions(phandle_t node, u_int cpu, struct cpu_desc *desc)
+{
+	ssize_t len, off, i;
+	char *ext;
+
+	len = OF_getprop(node, "riscv,isa-extensions", isa_extensions,
+	    sizeof(isa_extensions));
+	if (len == -1)
+		return (ESRCH);
+	if (len > sizeof(isa_extensions))
+		panic("isa_extensions string truncated");
+
+	for (i = 0; i < len; i++)
+		isa_extensions[i] = tolower(isa_extensions[i]);
+
+	for (off = 0; off < len; ) {
+		ext = isa_extensions + off;
+		if (*ext == '\0')
+			break;
+		if (bootverbose)
+			printf("riscv extension: %s\n", ext);
+		parse_riscv_isa(desc, ext, strlen(ext));
+		off += strlen(ext) + 1;
+	}
+
+	return (0);
+}
+
+static int
+parse_riscv_isa_legacy(phandle_t node, u_int cpu, struct cpu_desc *desc)
+{
+	u_int hart;
+	ssize_t len;
+	int i;
+
+	hart = pcpu_find(cpu)->pc_hart;
+
+	len = OF_getprop(node, "riscv,isa", isa_extensions,
+	    sizeof(isa_extensions));
+	if (len == -1) {
+		printf("%s: could not find 'riscv,isa' property "
+		    "for CPU %d, hart %u\n", __func__, cpu, hart);
+		return (ESRCH);
+	}
+	if (len > sizeof(isa_extensions))
+		panic("isa string truncated");
+
+	if (bootverbose)
+		printf("hart %d isa: %s\n", hart, isa_extensions);
+
+	/*
+	 * The string is specified to be lowercase, but let's be
+	 * certain.
+	 */
+	for (i = 0; i < len; i++)
+		isa_extensions[i] = tolower(isa_extensions[i]);
+
+	/* Check the string prefix. */
+	if (strncmp(isa_extensions, ISA_PREFIX, ISA_PREFIX_LEN) != 0) {
+		printf("%s: Unrecognized ISA string: %s\n", __func__,
+		    isa_extensions);
+		return (-1);
+	}
+
+	return (parse_riscv_isa(desc, &isa_extensions[ISA_PREFIX_LEN],
+	    len - ISA_PREFIX_LEN));
+}
+
 static void
 identify_cpu_features_fdt(u_int cpu, struct cpu_desc *desc)
 {
-	char isa[1024];
 	phandle_t node;
-	ssize_t len;
 	pcell_t reg;
 	u_int hart;
+	int error;
 
 	node = OF_finddevice("/cpus");
 	if (node == -1) {
@@ -403,25 +478,16 @@ identify_cpu_features_fdt(u_int cpu, struct cpu_desc *desc)
 		    reg != hart)
 			continue;
 
-		len = OF_getprop(node, "riscv,isa", isa, sizeof(isa));
-		KASSERT(len <= sizeof(isa), ("ISA string truncated"));
-		if (len == -1) {
-			printf("%s: could not find 'riscv,isa' property "
+		error = parse_isa_extensions(node, cpu, desc);
+		if (error != 0) {
+			/* Fall-back to the legacy riscv,isa string. */
+			error = parse_riscv_isa_legacy(node, cpu, desc);
+		}
+		if (error != 0) {
+			printf("%s: could not parse ISA string "
 			    "for CPU %d, hart %u\n", __func__, cpu, hart);
 			return;
 		}
-
-		if (bootverbose)
-			printf("hart %d isa: %s\n", hart, isa);
-
-		/*
-		 * The string is specified to be lowercase, but let's be
-		 * certain.
-		 */
-		for (int i = 0; i < len; i++)
-			isa[i] = tolower(isa[i]);
-		if (parse_riscv_isa(desc, isa, len) != 0)
-			return;
 
 		/* Check MMU features. */
 		parse_mmu_fdt(desc, node);
@@ -436,6 +502,39 @@ identify_cpu_features_fdt(u_int cpu, struct cpu_desc *desc)
 		printf("%s: could not find FDT node for CPU %u, hart %u\n",
 		    __func__, cpu, hart);
 	}
+}
+
+/*
+ * Name the boot CPU by the first compatible string of its node, which Linux
+ * reports as the microarchitecture. If found, populate cpu_model[].
+ */
+static bool
+identify_cpu_model_fdt(void)
+{
+	char compat[64];
+	phandle_t node;
+	pcell_t reg;
+
+	node = OF_finddevice("/cpus");
+	if (node == -1)
+		return (false);
+
+	for (node = OF_child(node); node > 0; node = OF_peer(node)) {
+		if (!ofw_bus_node_is_compatible(node, "riscv"))
+			continue;
+		if (OF_getencprop(node, "reg", &reg, sizeof(reg)) <= 0 ||
+		    reg != boot_hart)
+			continue;
+
+		if (OF_getprop(node, "compatible", compat, sizeof(compat)) <= 0)
+			return (false);
+		compat[sizeof(compat) - 1] = '\0';
+		if (strcmp(compat, "riscv") == 0)
+			return (false);
+		strlcpy(cpu_model, compat, sizeof(cpu_model));
+		return (true);
+	}
+	return (false);
 }
 #endif
 
@@ -490,9 +589,10 @@ update_global_capabilities(u_int cpu, struct cpu_desc *desc)
 }
 
 static void
-identify_cpu_ids(struct cpu_desc *desc)
+identify_cpu_ids(u_int cpu, struct cpu_desc *desc)
 {
 	const struct marchid_entry *table = NULL;
+	bool found = false;
 	int i;
 
 	desc->cpu_mvendor_name = "Unknown";
@@ -512,20 +612,32 @@ identify_cpu_ids(struct cpu_desc *desc)
 
 	if (marchid == MARCHID_UNIMPL) {
 		desc->cpu_march_name = "Unspecified";
-		return;
+		goto model;
 	}
 
 	if (MARCHID_IS_OPENSOURCE(marchid)) {
 		table = global_marchids;
 	} else if (table == NULL)
-		return;
+		goto model;
 
 	for (i = 0; table[i].march_name != NULL; i++) {
 		if (marchid == table[i].march_id) {
 			desc->cpu_march_name = table[i].march_name;
+			found = true;
 			break;
 		}
 	}
+
+model:
+	/* hw.model describes the boot CPU, as on other architectures. */
+	if (cpu != 0)
+		return;
+#ifdef FDT
+	if (!found && identify_cpu_model_fdt())
+		return;
+#endif
+	snprintf(cpu_model, sizeof(cpu_model), "%s %s",
+	    desc->cpu_mvendor_name, desc->cpu_march_name);
 }
 
 static void
@@ -535,16 +647,17 @@ handle_thead_quirks(u_int cpu, struct cpu_desc *desc)
 		return;
 
 	/*
-	 * For now, it is assumed that T-HEAD CPUs have both marchid and mimpid
-	 * values of zero (although we leave this unchecked). It is true in
-	 * practice for the early generations of this hardware (C906, C910,
-	 * C920). In the future, the identity checks may need to become more
-	 * granular, but until then all known T-HEAD quirks are applied
-	 * indiscriminantly.
+	 * The early generations of this hardware (C906, C910, C920) report
+	 * marchid and mimpid values of zero and need the XTheadMae page
+	 * attributes and the vendor cache operations. Later cores, such as
+	 * the C908 and C920v2, report non-zero values and implement the
+	 * standard Svpbmt and Zicbom extensions instead.
 	 *
 	 * Note: any changes in this function relating to has_errata_thead_pbmt
 	 * may need to be applied to get_pte_fixup_bits (in locore.S) as well.
 	 */
+	if (marchid != 0 || mimpid != 0)
+		return;
 
 	has_errata_thead_pbmt = true;
 	thead_setup_cache();
@@ -565,7 +678,7 @@ identify_cpu(u_int cpu)
 {
 	struct cpu_desc *desc = &cpu_desc[cpu];
 
-	identify_cpu_ids(desc);
+	identify_cpu_ids(cpu, desc);
 	identify_cpu_features(cpu, desc);
 
 	update_global_capabilities(cpu, desc);

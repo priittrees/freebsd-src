@@ -76,7 +76,6 @@
 #include <x86/init.h>
 
 #ifdef DEV_ACPI
-#include <contrib/dev/acpica/include/acpi.h>
 #include <dev/acpica/acpivar.h>
 #endif
 
@@ -280,7 +279,7 @@ init_secondary(void)
 	}
 
 	if (!fred) {
-		/* The DB# stack, used for for IDT, runs on IST4. */
+		/* The DB# stack, used for IDT, runs on IST4. */
 		np = ((struct nmi_pcpu *)&dbg_stack[DBG_STACK_SIZE]) - 1;
 		np->np_pcpu = (register_t)pc;
 		pc->pc_common_tss.tss_ist4 = (long)np;
@@ -308,6 +307,8 @@ init_secondary(void)
 		amd64_cpu_init_fred();
 	else
 		lidt(&r_idt);
+
+	amd64_cpu_init_msr_memctl();
 
 	gsel_tss = GSEL(GPROC0_SEL, SEL_KPL);
 	ltr(gsel_tss);
@@ -722,6 +723,15 @@ local_cb:
 	critical_exit();
 }
 
+/* AMD erratum 1718: one TLBSYNC may not wait for every INVLPGB. */
+static void
+invlpgb_tlbsync(void)
+{
+	tlbsync();
+	if (invlpgb_tlbsync2)
+		tlbsync();
+}
+
 void
 smp_masked_invltlb(pmap_t pmap, smp_invl_cb_t curcpu_cb)
 {
@@ -734,7 +744,7 @@ smp_masked_invltlb(pmap_t pmap, smp_invl_cb_t curcpu_cb)
 		 * caller, we do not need to enter critical section to
 		 * prevent migration.
 		 */
-		tlbsync();
+		invlpgb_tlbsync();
 		sched_unpin();
 		return;
 	}
@@ -750,7 +760,7 @@ smp_masked_invlpg(vm_offset_t addr, pmap_t pmap, smp_invl_cb_t curcpu_cb)
 {
 	if (invlpgb_works && pmap == kernel_pmap) {
 		invlpgb(INVLPGB_GLOB | INVLPGB_VA | trunc_page(addr), 0, 0);
-		tlbsync();
+		invlpgb_tlbsync();
 		sched_unpin();
 		return;
 	}
@@ -780,7 +790,7 @@ smp_masked_invlpg_range(vm_offset_t addr1, vm_offset_t addr2, pmap_t pmap,
 			va += ptoa(cnt);
 			total -= cnt;
 		}
-		tlbsync();
+		invlpgb_tlbsync();
 		sched_unpin();
 		return;
 	}

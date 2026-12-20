@@ -431,6 +431,8 @@
         ..
         libkvm
         ..
+        liblutok
+        ..
         libmd
         ..
         libmp
@@ -446,6 +448,8 @@
         librt
         ..
         libsbuf
+        ..
+        libsys
         ..
         libsysdecode
         ..
@@ -567,6 +571,8 @@
         ..
         cam
             ctl
+                nvmft
+                ..
             ..
         ..
         capsicum
@@ -819,6 +825,8 @@
         ..
         compat32
         ..
+        cpuctl
+        ..
         devrandom
         ..
         dtrace
@@ -828,15 +836,23 @@
         file
         ..
         fs
+            cd9660
+            ..
+            ext2fs
+            ..
             fdescfs
             ..
             fusefs
+            ..
+            msdosfs
             ..
             pjdfstest
             ..
             tarfs
             ..
             tmpfs
+            ..
+            ufs
             ..
             unionfs
             ..
@@ -892,6 +908,8 @@
         kqueue
             libkqueue
             ..
+        ..
+        libkern
         ..
         mac
             bsdextended
@@ -982,6 +1000,8 @@
             ..
         ..
         pmc
+            amd
+            ..
         ..
         posixshm
         ..
@@ -1289,6 +1309,10 @@
         ..
     ..
     usr.sbin
+        bhyve
+        ..
+        bsdconfig
+        ..
         certctl
         ..
         chown
@@ -1315,8 +1339,12 @@
         ..
         praudit
         ..
+        pkg
+        ..
         pw
         ..
+	pwd_mkdb
+	..
         quot
         ..
         rpcbind

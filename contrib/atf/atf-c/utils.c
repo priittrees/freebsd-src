@@ -23,7 +23,7 @@
  * OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN
  * IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.  */
 
-#include "atf-c/utils.h"
+/* SPDX-License-Identifier: BSD-2-Clause */
 
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -32,17 +32,18 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <regex.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
-#include <atf-c.h>
-
+#include "atf-c.h"
 #include "atf-c/detail/dynstr.h"
+#include "atf-c/utils.h"
 
 /* No prototype in header for this one, it's a little sketchy (internal). */
-void atf_tc_set_resultsfile(const char *);
+void atf_tc_set_resultsfile(const char*);
 
 /** Allocate a filename to be used by atf_utils_{fork,wait}.
  *
@@ -54,21 +55,24 @@ void atf_tc_set_resultsfile(const char *);
  * \param suffix Either "out" or "err".
  * \param in_parent If true, fail with atf_tc_fail; else use err(3). */
 static void
-init_out_filename(atf_dynstr_t *name, const pid_t pid, const char *suffix,
+init_out_filename(atf_dynstr_t* name, const pid_t pid, const char* suffix,
                   const bool in_parent)
 {
     atf_error_t error;
 
-    error = atf_dynstr_init_fmt(name, "atf_utils_fork_%d_%s.txt",
-                                (int)pid, suffix);
-    if (atf_is_error(error)) {
-        char buffer[1024];
-        atf_error_format(error, buffer, sizeof(buffer));
-        if (in_parent) {
-            atf_tc_fail("Failed to create output file: %s", buffer);
-        } else {
-            err(EXIT_FAILURE, "Failed to create output file: %s", buffer);
-        }
+    error = atf_dynstr_init_fmt(name, "atf_utils_fork_%d_%s.txt", pid, suffix);
+    if (!atf_is_error(error))
+        return;
+
+    char buffer[1024];
+
+    atf_error_format(error, buffer, sizeof(buffer));
+    atf_error_free(error);
+
+    if (in_parent) {
+        atf_tc_fail("Failed to create output file: %s", buffer);
+    } else {
+        err(EXIT_FAILURE, "Failed to create output file: %s", buffer);
     }
 }
 
@@ -78,9 +82,8 @@ init_out_filename(atf_dynstr_t *name, const pid_t pid, const char *suffix,
  * \param str The string in which to look for the expression.
  *
  * \return True if there is a match; false otherwise. */
-static
-bool
-grep_string(const char *regex, const char *str)
+static bool
+grep_string(const char* regex, const char* str)
 {
     int res;
     regex_t preg;
@@ -102,10 +105,10 @@ grep_string(const char *regex, const char *str)
  * \param prefix An string to be prepended to every line of the printed
  *     file. */
 void
-atf_utils_cat_file(const char *name, const char *prefix)
+atf_utils_cat_file(const char* name, const char* prefix)
 {
-    const int fd = open(name, O_RDONLY);
-    ATF_REQUIRE_MSG(fd != -1, "Cannot open %s", name);
+    const int fd = open(name, O_RDONLY | O_CLOEXEC);
+    ATF_REQUIRE_MSG(fd != -1, "Cannot open %s: %s", name, strerror(errno));
 
     char buffer[1024];
     ssize_t count;
@@ -116,8 +119,8 @@ atf_utils_cat_file(const char *name, const char *prefix)
         if (!continued)
             printf("%s", prefix);
 
-        char *iter = buffer;
-        char *end;
+        char* iter = buffer;
+        char* end;
         while ((end = strchr(iter, '\n')) != NULL) {
             *end = '\0';
             printf("%s\n", iter);
@@ -143,12 +146,12 @@ atf_utils_cat_file(const char *name, const char *prefix)
  *
  * \return True if the file matches the contents; false otherwise. */
 bool
-atf_utils_compare_file(const char *name, const char *contents)
+atf_utils_compare_file(const char* name, const char* contents)
 {
-    const int fd = open(name, O_RDONLY);
+    const int fd = open(name, O_RDONLY | O_CLOEXEC);
     ATF_REQUIRE_MSG(fd != -1, "Cannot open %s", name);
 
-    const char *pos = contents;
+    const char* pos = contents;
     ssize_t remaining = strlen(contents);
 
     char buffer[1024];
@@ -171,15 +174,20 @@ atf_utils_compare_file(const char *name, const char *contents)
  * \param source Path to the source file.
  * \param destination Path to the destination file. */
 void
-atf_utils_copy_file(const char *source, const char *destination)
+atf_utils_copy_file(const char* source, const char* destination)
 {
-    const int input = open(source, O_RDONLY);
-    ATF_REQUIRE_MSG(input != -1, "Failed to open source file during "
-                    "copy (%s)", source);
+    const int input = open(source, O_RDONLY | O_CLOEXEC);
+    ATF_REQUIRE_MSG(input != -1,
+                    "Failed to open source file during "
+                    "copy (%s)",
+                    source);
 
-    const int output = open(destination, O_WRONLY | O_CREAT | O_TRUNC, 0777);
-    ATF_REQUIRE_MSG(output != -1, "Failed to open destination file during "
-                    "copy (%s)", destination);
+    const int output = open(destination,
+                            O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0777);
+    ATF_REQUIRE_MSG(output != -1,
+                    "Failed to open destination file during "
+                    "copy (%s)",
+                    destination);
 
     char buffer[1024];
     ssize_t length;
@@ -205,7 +213,7 @@ atf_utils_copy_file(const char *source, const char *destination)
  * \param contents Text to write into the created file.
  * \param ... Positional parameters to the contents. */
 void
-atf_utils_create_file(const char *name, const char *contents, ...)
+atf_utils_create_file(const char* name, const char* contents, ...)
 {
     va_list ap;
     atf_dynstr_t formatted;
@@ -216,7 +224,7 @@ atf_utils_create_file(const char *name, const char *contents, ...)
     va_end(ap);
     ATF_REQUIRE(!atf_is_error(error));
 
-    const int fd = open(name, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    const int fd = open(name, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     ATF_REQUIRE_MSG(fd != -1, "Cannot create file %s", name);
     ATF_REQUIRE(write(fd, atf_dynstr_cstring(&formatted),
                       atf_dynstr_length(&formatted)) != -1);
@@ -231,17 +239,15 @@ atf_utils_create_file(const char *name, const char *contents, ...)
  *
  * \return True if the file exists, false otherwise. */
 bool
-atf_utils_file_exists(const char *path)
+atf_utils_file_exists(const char* path)
 {
     const int ret = access(path, F_OK);
-    if (ret == -1) {
-        if (errno != ENOENT)
-            atf_tc_fail("Failed to check the existence of %s: %s", path,
-                        strerror(errno));
-        else
-            return false;
-    } else
+    if (ret != -1)
         return true;
+    if (errno != ENOENT)
+        atf_tc_fail("Failed to check the existence of %s: %s", path,
+                    strerror(errno));
+    return false;
 }
 
 /** Spawns a subprocess and redirects its output to files.
@@ -277,7 +283,6 @@ atf_utils_fork(void)
 void
 atf_utils_reset_resultsfile(void)
 {
-
     atf_tc_set_resultsfile("/dev/null");
 }
 
@@ -286,14 +291,17 @@ atf_utils_reset_resultsfile(void)
  * \param argv A dynamically-allocated array of dynamically-allocated
  *     strings. */
 void
-atf_utils_free_charpp(char **argv)
+atf_utils_free_charpp(char** argv)
 {
-    char **ptr;
+    char** ptr;
 
-    for (ptr = argv; *ptr != NULL; ptr++)
+    for (ptr = argv; *ptr != NULL; ptr++) {
         free(*ptr);
+        *ptr = NULL;
+    }
 
     free(argv);
+    argv = NULL;
 }
 
 /** Searches for a regexp in a file.
@@ -304,7 +312,7 @@ atf_utils_free_charpp(char **argv)
  *
  * \return True if there is a match; false otherwise. */
 bool
-atf_utils_grep_file(const char *regex, const char *file, ...)
+atf_utils_grep_file(const char* regex, const char* file, ...)
 {
     int fd;
     va_list ap;
@@ -316,9 +324,10 @@ atf_utils_grep_file(const char *regex, const char *file, ...)
     va_end(ap);
     ATF_REQUIRE(!atf_is_error(error));
 
-    ATF_REQUIRE((fd = open(file, O_RDONLY)) != -1);
+    fd = open(file, O_RDONLY | O_CLOEXEC);
+    ATF_REQUIRE_MSG(fd != -1, "Cannot open %s: %s", file, strerror(errno));
     bool found = false;
-    char *line = NULL;
+    char* line = NULL;
     while (!found && (line = atf_utils_readline(fd)) != NULL) {
         found = grep_string(atf_dynstr_cstring(&formatted), line);
         free(line);
@@ -338,7 +347,7 @@ atf_utils_grep_file(const char *regex, const char *file, ...)
  *
  * \return True if there is a match; false otherwise. */
 bool
-atf_utils_grep_string(const char *regex, const char *str, ...)
+atf_utils_grep_string(const char* regex, const char* str, ...)
 {
     bool res;
     va_list ap;
@@ -363,7 +372,7 @@ atf_utils_grep_string(const char *regex, const char *str, ...)
  *
  * \return A pointer to the read line, which must be released with free(), or
  * NULL if there was nothing to read from the file. */
-char *
+char*
 atf_utils_readline(const int fd)
 {
     char ch;
@@ -374,8 +383,7 @@ atf_utils_readline(const int fd)
     error = atf_dynstr_init(&temp);
     ATF_REQUIRE(!atf_is_error(error));
 
-    while ((cnt = read(fd, &ch, sizeof(ch))) == sizeof(ch) &&
-           ch != '\n') {
+    while ((cnt = read(fd, &ch, sizeof(ch))) == sizeof(ch) && ch != '\n') {
         error = atf_dynstr_append_fmt(&temp, "%c", ch);
         ATF_REQUIRE(!atf_is_error(error));
     }
@@ -397,14 +405,15 @@ atf_utils_readline(const int fd)
  * because this exits uncontrolledly.
  * \post Terminates execution if the redirection fails. */
 void
-atf_utils_redirect(const int target_fd, const char *name)
+atf_utils_redirect(const int target_fd, const char* name)
 {
     if (target_fd == STDOUT_FILENO)
         fflush(stdout);
     else if (target_fd == STDERR_FILENO)
         fflush(stderr);
 
-    const int new_fd = open(name, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    const int new_fd = open(name, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC,
+                            0644);
     if (new_fd == -1)
         err(EXIT_FAILURE, "Cannot create %s", name);
     if (new_fd != target_fd) {
@@ -422,11 +431,12 @@ atf_utils_redirect(const int target_fd, const char *name)
  * \param expout Expected contents of stdout.
  * \param experr Expected contents of stderr. */
 void
-atf_utils_wait(const pid_t pid, const int exitstatus, const char *expout,
-               const char *experr)
+atf_utils_wait(const pid_t pid, const int exitstatus, const char* expout,
+               const char* experr)
 {
-    int status;
-    ATF_REQUIRE(waitpid(pid, &status, 0) != -1);
+    siginfo_t info;
+    ATF_REQUIRE(waitid(P_PID, pid, &info, WEXITED) != -1);
+    ATF_REQUIRE(info.si_pid == pid);
 
     atf_dynstr_t out_name;
     init_out_filename(&out_name, pid, "out", true);
@@ -437,10 +447,10 @@ atf_utils_wait(const pid_t pid, const int exitstatus, const char *expout,
     atf_utils_cat_file(atf_dynstr_cstring(&out_name), "subprocess stdout: ");
     atf_utils_cat_file(atf_dynstr_cstring(&err_name), "subprocess stderr: ");
 
-    ATF_REQUIRE(WIFEXITED(status));
-    ATF_REQUIRE_EQ(exitstatus, WEXITSTATUS(status));
+    ATF_REQUIRE(info.si_code == CLD_EXITED);
+    ATF_REQUIRE_EQ(exitstatus, info.si_status);
 
-    const char *save_prefix = "save:";
+    const char* save_prefix = "save:";
     const size_t save_prefix_length = strlen(save_prefix);
 
     if (strlen(expout) > save_prefix_length &&
@@ -463,4 +473,7 @@ atf_utils_wait(const pid_t pid, const int exitstatus, const char *expout,
 
     ATF_REQUIRE(unlink(atf_dynstr_cstring(&out_name)) != -1);
     ATF_REQUIRE(unlink(atf_dynstr_cstring(&err_name)) != -1);
+
+    atf_dynstr_fini(&out_name);
+    atf_dynstr_fini(&err_name);
 }

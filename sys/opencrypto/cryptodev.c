@@ -528,8 +528,8 @@ cse_create(struct fcrypt *fcr, struct session2_op *sop)
 	sop->crid = crypto_ses2hid(cse->cses);
 bail:
 	if (error) {
-		free(key, M_CRYPTODEV);
-		free(mackey, M_CRYPTODEV);
+		zfree(key, M_CRYPTODEV);
+		zfree(mackey, M_CRYPTODEV);
 	}
 	return (error);
 }
@@ -560,9 +560,9 @@ cse_free(struct csession *cse)
 	crypto_freesession(cse->cses);
 	mtx_destroy(&cse->lock);
 	if (cse->key)
-		free(cse->key, M_CRYPTODEV);
+		zfree(cse->key, M_CRYPTODEV);
 	if (cse->mackey)
-		free(cse->mackey, M_CRYPTODEV);
+		zfree(cse->mackey, M_CRYPTODEV);
 	free(cse, M_CRYPTODEV);
 }
 
@@ -1142,7 +1142,7 @@ crypto_ioctl(struct cdev *dev, u_long cmd, caddr_t data, int flag,
 	case CIOCGSESSION32:
 		cmd32 = cmd;
 		data32 = data;
-		cmd = CIOCGSESSION;
+		cmd = CIOCGSESSION2;
 		data = (void *)&thunk.sopc;
 		session_op_from_32((struct session_op32 *)data32, &thunk.sopc);
 		break;

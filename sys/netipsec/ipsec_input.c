@@ -76,6 +76,7 @@
 #include <netinet/ip6.h>
 #ifdef INET6
 #include <netinet6/ip6_var.h>
+#include <netinet6/scope6_var.h>
 #endif
 #include <netinet/in_pcb.h>
 #ifdef INET6
@@ -364,7 +365,7 @@ ipsec4_common_input_cb(struct mbuf *m, struct secasvar *sav, int skip,
 		/*
 		 * Fix IPv4 header
 		 */
-		if (m->m_len < skip && (m = m_pullup(m, skip)) == NULL) {
+		if ((m = m_pullup(m, skip)) == NULL) {
 			DPRINTF(("%s: processing failed for SA %s/%08lx\n",
 			    __func__, ipsec_address(&sav->sah->saidx.dst,
 			    buf, sizeof(buf)), (u_long) ntohl(sav->spi)));
@@ -556,8 +557,8 @@ ipsec6_input(struct mbuf *m, int offset, int proto)
 	case IPPROTO_ESP:
 	case IPPROTO_IPCOMP:
 		/* Do inbound IPsec processing for AH/ESP/IPCOMP */
-		ipsec_common_input(m, offset,
-		    offsetof(struct ip6_hdr, ip6_nxt), AF_INET6, proto);
+		ipsec_common_input(m, offset, ip6_get_prevhdr(m, offset),
+		    AF_INET6, proto);
 		return (EINPROGRESS); /* mbuf consumed by IPsec */
 	default:
 		/*
@@ -620,8 +621,7 @@ ipsec6_common_input_cb(struct mbuf *m, struct secasvar *sav, int skip,
 	NET_EPOCH_ENTER(et);
 
 	/* Fix IPv6 header */
-	if (m->m_len < sizeof(struct ip6_hdr) &&
-	    (m = m_pullup(m, sizeof(struct ip6_hdr))) == NULL) {
+	if ((m = m_pullup(m, sizeof(struct ip6_hdr))) == NULL) {
 		DPRINTF(("%s: processing failed for SA %s/%08lx\n",
 		    __func__, ipsec_address(&sav->sah->saidx.dst, buf,
 		    sizeof(buf)), (u_long) ntohl(sav->spi)));
@@ -631,12 +631,12 @@ ipsec6_common_input_cb(struct mbuf *m, struct secasvar *sav, int skip,
 		goto bad;
 	}
 
+	ip6 = mtod(m, struct ip6_hdr *);
+	ip6->ip6_plen = htons(m->m_pkthdr.len - sizeof(struct ip6_hdr));
+
 	IPSEC_INIT_CTX(&ctx, &m, NULL, sav, af, IPSEC_ENC_BEFORE);
 	if ((error = ipsec_run_hhooks(&ctx, HHOOK_TYPE_IPSEC_IN)) != 0)
 		goto bad;
-
-	ip6 = mtod(m, struct ip6_hdr *);
-	ip6->ip6_plen = htons(m->m_pkthdr.len - sizeof(struct ip6_hdr));
 
 	/* Save protocol */
 	m_copydata(m, protoff, 1, &nxt8);
@@ -766,7 +766,7 @@ ipsec6_common_input_cb(struct mbuf *m, struct secasvar *sav, int skip,
 		if (V_ip6_hdrnestlimit && (++nest > V_ip6_hdrnestlimit)) {
 			IP6STAT_INC(ip6s_toomanyhdr);
 			error = EINVAL;
-			goto bad;
+			goto bad_unlocked;
 		}
 
 		/*
@@ -777,7 +777,7 @@ ipsec6_common_input_cb(struct mbuf *m, struct secasvar *sav, int skip,
 			IP6STAT_INC(ip6s_tooshort);
 			in6_ifstat_inc(m->m_pkthdr.rcvif, ifs6_in_truncated);
 			error = EINVAL;
-			goto bad;
+			goto bad_unlocked;
 		}
 		/*
 		 * Enforce IPsec policy checking if we are seeing last header.
@@ -786,16 +786,44 @@ ipsec6_common_input_cb(struct mbuf *m, struct secasvar *sav, int skip,
 		 */
 		if (ipsec6_lasthdr(nxt) && ipsec6_in_reject(m, NULL)) {
 			error = EINVAL;
-			goto bad;
+			goto bad_unlocked;
+		}
+		/*
+		 * AH, ESP and IPComp are not in ip6_protox[]; a further
+		 * IPsec header of a bundle has to go back to IPsec.  Its
+		 * transform may call back on the stack it is called on, so
+		 * calling it from here would nest one callback in another
+		 * for every such header.  Requeue the packet instead, as
+		 * the IPv4 callback does, and let ip6_input() hand over the
+		 * header.  ip6_input() expects the addresses as they were
+		 * on the wire.
+		 */
+		if (nxt == IPPROTO_AH || nxt == IPPROTO_ESP ||
+		    nxt == IPPROTO_IPCOMP) {
+			if (m->m_len < sizeof(struct ip6_hdr) &&
+			    (m = m_pullup(m, sizeof(struct ip6_hdr))) == NULL) {
+				IPSEC_ISTAT(sproto, hdrops);
+				error = ENOBUFS;
+				break;
+			}
+			ip6 = mtod(m, struct ip6_hdr *);
+			in6_clearscope(&ip6->ip6_src);
+			in6_clearscope(&ip6->ip6_dst);
+			error = netisr_queue_src(NETISR_IPV6,
+			    (uintptr_t)sav->spi, m);
+			if (error != 0)
+				IPSEC_ISTAT(sproto, qfull);
+			break;
 		}
 		nxt = ip6_protox[nxt](&m, &skip, nxt);
 	}
 	NET_EPOCH_EXIT(et);
 	key_freesav(&sav);
-	return (0);
+	return (error);
 bad:
-	NET_EPOCH_EXIT(et);
 	ipsec_sahtree_runlock(sahtree_tracker);
+bad_unlocked:
+	NET_EPOCH_EXIT(et);
 	key_freesav(&sav);
 	if (m)
 		m_freem(m);

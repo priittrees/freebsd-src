@@ -39,6 +39,7 @@
 #include <inttypes.h>
 #include <libelf.h>
 #include <pmclog.h>
+#include <string.h>
 #include <sysexits.h>
 #include <unistd.h>
 
@@ -53,6 +54,7 @@
 #include <unordered_set>
 
 #include <dev/hwpmc/hwpmc_ibs.h>
+#include "cpuid.hh"
 #include "util.hh"
 #include "view.hh"
 
@@ -89,8 +91,8 @@ syminfo::to_string(bool show_line)
 	return ss.str();
 }
 
-pmcview::pmcview() : tscfreq(0), pmcid(), pmcinfo(), procs(), tidtopid(),
-    images(), sysroot(""), filter()
+pmcview::pmcview() : tscfreq(0), pageshift(0), pmcid(), pmcinfo(), procs(),
+    tidtopid(), images(), sysroot(""), filter()
 {
 	char *root;
 
@@ -210,6 +212,29 @@ pmcview::process_cpuidinfo(int logfd, const pmchdr_infohdr &infohdr)
 	}
 
 	delete[] cpuidinfo;
+
+	/*
+	 * Detect AMD Family 19h (Zen3) Model 00h-0Fh, affected by IBS errata
+	 * #1197/#1238/#1293/#1347.
+	 */
+	auto vend = cpuid.find(0x0);
+	auto leaf1 = cpuid.find(0x1);
+	if (vend != cpuid.end() && leaf1 != cpuid.end()) {
+		char vstr[13];
+		memcpy(vstr + 0, &vend->second.ebx, 4);
+		memcpy(vstr + 4, &vend->second.edx, 4);
+		memcpy(vstr + 8, &vend->second.ecx, 4);
+		vstr[12] = '\0';
+		uint32_t sig = leaf1->second.eax;
+		if (strncmp(vstr, IBS_CPUID_VENDOR_AMD, 12) == 0 &&
+		    IBS_CPUID_TO_FAMILY(sig) == 0x19 &&
+		    IBS_CPUID_TO_MODEL(sig) <= 0x0F) {
+			ibs_errata_1197 = true;
+			ibs_errata_1238 = true;
+			ibs_errata_1293 = true;
+			ibs_errata_1347 = true;
+		}
+	}
 
 	return 0;
 }
@@ -436,7 +461,7 @@ pmcview::process(struct pmclog_ev_threadexit &p)
  * if the dwarf symbols are available.
  */
 image
-pmcview::loadimage(const std::string &path)
+pmcview::loadimage(const std::string &path, bool iskernel)
 {
 	std::string fullpath;
 	image im;
@@ -519,7 +544,12 @@ pmcview::loadimage(const std::string &path)
 
 			if (ph.p_type == PT_LOAD) {
 				if ((ph.p_flags & PF_X) != 0 && !foundexec) {
-					im.vaddr = ph.p_vaddr & ~(ph.p_align - 1);
+					uint64_t alignment;
+
+					alignment = iskernel ? ph.p_align :
+					    (pageshift != 0 ? 1ULL << pageshift :
+					    (uint64_t)getpagesize());
+					im.vaddr = rounddown2(ph.p_vaddr, alignment);
 					foundexec = true;
 				}
 			}
@@ -727,8 +757,9 @@ pmcview::process(struct pmclog_ev_map_in &p)
 {
 	// Kernel map-in events should be mapped to pid 0
 	pid_t pid = (p.pl_pid == -1) ? 0 : p.pl_pid;
+	pageshift = p.pl_pageshift;
 
-	image im = loadimage(p.pl_pathname);
+	image im = loadimage(p.pl_pathname, pid == 0);
 
 	mapimage(pid, im, p.pl_start);
 }
@@ -843,10 +874,20 @@ pmcview::process(struct pmclog_ev_callchain &p)
 
 	// Advanced filters for AMD IBS
 	if (ibsf.len) {
+		/* Erratum #1197: ignore fetch samples with zero linear addr. */
+		if (ibs_errata_1197 && ibsf.linaddr == 0)
+			return;
 		if (filter.ibs_ldlat > IBS_FETCH_CTL_TO_LAT(ibsf.ctl))
 			return;
 		callchain(p, ibsf, cc, len);
 	} else if (ibso.len) {
+		/* Erratum #1293: zero fields that are unreliable on Zen3-B0. */
+		if (ibs_errata_1293 && (ibso.data3 & (IBS_OP_DATA3_PREFETCH |
+		    IBS_OP_DATA3_DCMISSNOMABALLOC)) != 0) {
+			ibso.data2 = 0;
+			ibso.data3 &= ~(IBS_OP_DATA3_L2MISS |
+			    IBS_OP_DATA3_OPENMEMREQS_MASK);
+		}
 		if (filter.ibs_oplat > IBS_OP_DATA_TO_COMPTORET(ibso.data))
 			return;
 		if (filter.ibs_ldlat > IBS_OP_DATA3_TO_DCLAT(ibso.data3))
@@ -958,4 +999,3 @@ pmcview::printvm(pid_t pid)
 		    i.second.highpc, i.second.image.c_str());
 	}
 }
-

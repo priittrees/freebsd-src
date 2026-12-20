@@ -61,7 +61,6 @@
 
 #include <machine/bus.h>
 
-#include <compat/linux/linux_ioctl.h>
 #include <compat/linux/linux_mib.h>
 #include <compat/linux/linux_util.h>
 #include <fs/pseudofs/pseudofs.h>
@@ -70,6 +69,7 @@
 #include <linux/compat.h>
 #include <linux/debugfs.h>
 #include <linux/fs.h>
+#include <linux/device.h>
 
 MALLOC_DEFINE(M_DFSINT, "debugfsint", "Linux debugfs internal");
 
@@ -86,6 +86,27 @@ struct dentry_meta {
 	umode_t dm_mode;
 	int dm_type;
 };
+
+/*
+ * pseudofs makes a node visible to lookups as soon as pfs_create_*() has added
+ * it to its parent, but pn_data can only be set once these functions return.
+ * Report the node as not visible until then, so that nothing can reach it
+ * (lookups fail with ENOENT) while pn_data is still NULL.  The release store
+ * makes the dentry_meta contents visible to whoever sees the pointer.
+ */
+static int
+debugfs_vis(PFS_VIS_ARGS)
+{
+
+	return (atomic_load_acq_ptr((volatile uintptr_t *)&pn->pn_data) != 0);
+}
+
+static void
+debugfs_set_data(struct pfs_node *pn, struct dentry_meta *dm)
+{
+
+	atomic_store_rel_ptr((volatile uintptr_t *)&pn->pn_data, (uintptr_t)dm);
+}
 
 static int
 debugfs_attr(PFS_ATTR_ARGS)
@@ -234,12 +255,13 @@ debugfs_create_file(const char *name, umode_t mode,
 
 	flags = fops->write ? PFS_RDWR : PFS_RD;
 	pfs_create_file(pnode, &dnode->d_pfs_node, name, debugfs_fill,
-	    debugfs_attr, NULL, debugfs_destroy, flags | PFS_RAW | PFS_NOWAIT);
+	    debugfs_attr, debugfs_vis, debugfs_destroy,
+	    flags | PFS_RAW | PFS_NOWAIT);
 	if (dnode->d_pfs_node == NULL) {
 		free(dm, M_DFSINT);
 		return (NULL);
 	}
-	dnode->d_pfs_node->pn_data = dm;
+	debugfs_set_data(dnode->d_pfs_node, dm);
 
 	return (dnode);
 }
@@ -313,13 +335,13 @@ debugfs_create_dir(const char *name, struct dentry *parent)
 	else
 		pnode = debugfs_root;
 
-	pfs_create_dir(pnode, &dnode->d_pfs_node, name, debugfs_attr, NULL,
-	    debugfs_destroy, PFS_RD | PFS_NOWAIT);
+	pfs_create_dir(pnode, &dnode->d_pfs_node, name, debugfs_attr,
+	    debugfs_vis, debugfs_destroy, PFS_RD | PFS_NOWAIT);
 	if (dnode->d_pfs_node == NULL) {
 		free(dm, M_DFSINT);
 		return (NULL);
 	}
-	dnode->d_pfs_node->pn_data = dm;
+	debugfs_set_data(dnode->d_pfs_node, dm);
 	return (dnode);
 }
 
@@ -348,10 +370,10 @@ debugfs_create_symlink(const char *name, struct dentry *parent,
 		pnode = debugfs_root;
 
 	pfs_create_link(pnode, &dnode->d_pfs_node, name, &debugfs_fill_data,
-	    NULL, NULL, NULL, PFS_NOWAIT);
+	    NULL, debugfs_vis, debugfs_destroy, PFS_NOWAIT);
 	if (dnode->d_pfs_node == NULL)
 		goto fail;
-	dnode->d_pfs_node->pn_data = dm;
+	debugfs_set_data(dnode->d_pfs_node, dm);
 	return (dnode);
  fail:
 	free(dm, M_DFSINT);
@@ -371,7 +393,10 @@ debugfs_lookup(const char *name, struct dentry *parent)
 	if (pnode == NULL)
 		return (NULL);
 
-	dm = (struct dentry_meta *)pnode->pn_data;
+	dm = (struct dentry_meta *)atomic_load_acq_ptr(
+	    (volatile uintptr_t *)&pnode->pn_data);
+	if (dm == NULL)
+		return (NULL);
 	dnode = &dm->dm_dnode;
 
 	return (dnode);
@@ -807,6 +832,47 @@ debugfs_create_blob(const char *name, umode_t mode, struct dentry *parent,
 	return (debugfs_create_file(name, mode & 0444, parent, value, &__fops_blob_ro));
 }
 
+/* ---------------------------------------------------------------------------- */
+/* This should be migrated to ??? */
+
+struct debugfs_devm_seqfile {
+	struct device *dev;
+	int (*readfunc)(struct seq_file *, void *);
+};
+
+static int
+debugfs_devm_seqfile_open(struct inode *inode, struct linux_file *f)
+{
+	struct debugfs_devm_seqfile *s;
+
+	s = inode->i_private;
+	return (single_open(f, s->readfunc, s->dev));
+}
+
+static const struct file_operations debugfs_devm_seqfile_ops = {
+	.owner			= THIS_MODULE,
+	.open			= debugfs_devm_seqfile_open,
+	.read			= seq_read,
+	.llseek			= seq_lseek,
+	.release		= single_release,
+};
+
+void
+debugfs_create_devm_seqfile(struct device *dev, const char *name,
+    struct dentry *d, int (*readfunc)(struct seq_file *m, void *arg))
+{
+	struct debugfs_devm_seqfile *s;
+
+	s = devm_kzalloc(dev, sizeof(*s), GFP_KERNEL);
+	if (s == NULL)
+		return;
+
+	s->dev = dev;
+	s->readfunc = readfunc;
+
+	debugfs_create_file(name, 0444, d, s, &debugfs_devm_seqfile_ops);
+}
+/* ---------------------------------------------------------------------------- */
 
 static int
 lindebugfs_init(PFS_INIT_ARGS)

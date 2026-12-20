@@ -1154,7 +1154,8 @@ cam_iosched_cl_sysctl_fini(struct control_loop *clp)
 
 /*
  * Allocate the iosched structure. This also insulates callers from knowing
- * sizeof struct cam_iosched_softc.
+ * sizeof struct cam_iosched_softc.  May sleep: call it without the periph
+ * lock held.  Always returns 0.
  */
 int
 cam_iosched_init(struct cam_iosched_softc **iscp, struct cam_periph *periph,
@@ -1162,9 +1163,7 @@ cam_iosched_init(struct cam_iosched_softc **iscp, struct cam_periph *periph,
 {
 	struct cam_iosched_softc *isc;
 
-	isc = malloc(sizeof(*isc), M_CAMSCHED, M_NOWAIT | M_ZERO);
-	if (isc == NULL)
-		return ENOMEM;
+	isc = malloc(sizeof(*isc), M_CAMSCHED, M_WAITOK | M_ZERO);
 	isc->disk = dp;
 	isc->schedfnc = schedfnc;
 #ifdef CAM_IOSCHED_DYNAMIC
@@ -1174,6 +1173,11 @@ cam_iosched_init(struct cam_iosched_softc **iscp, struct cam_periph *periph,
 	isc->sort_io_queue = -1;
 	bioq_init(&isc->bio_queue);
 	bioq_init(&isc->trim_queue);
+	/*
+	 * Set *iscp before the ticker can run: it calls the driver's
+	 * schedule function, which may use it.
+	 */
+	*iscp = isc;
 #ifdef CAM_IOSCHED_DYNAMIC
 	if (do_dynamic_iosched) {
 		bioq_init(&isc->write_queue);
@@ -1188,11 +1192,12 @@ cam_iosched_init(struct cam_iosched_softc **iscp, struct cam_periph *periph,
 		callout_init_mtx(&isc->ticker, cam_periph_mtx(periph), 0);
 		isc->periph = periph;
 		cam_iosched_cl_init(&isc->cl, isc);
+		cam_periph_lock(periph);
 		callout_reset(&isc->ticker, hz / isc->quanta, cam_iosched_ticker, isc);
 		isc->flags |= CAM_IOSCHED_FLAG_CALLOUT_ACTIVE;
+		cam_periph_unlock(periph);
 	}
 #endif
-	*iscp = isc;
 
 	return 0;
 }
@@ -1243,8 +1248,8 @@ void cam_iosched_sysctl_init(struct cam_iosched_softc *isc,
 	    "Number of trims to try to accumulate before sending to hardware");
 	SYSCTL_ADD_INT(ctx, n,
 	    OID_AUTO, "trim_ticks", CTLFLAG_RW,
-	    &isc->trim_goal, 0,
-	    "IO Schedul qaunta to hold back trims for when accumulating");
+	    &isc->trim_ticks, 0,
+	    "Maximum ticks to hold back trims while accumulating them");
 
 #ifdef CAM_IOSCHED_DYNAMIC
 	if (!do_dynamic_iosched)
@@ -1771,11 +1776,13 @@ cam_iosched_trim_done(struct cam_iosched_softc *isc)
  * might use notes in the ccb for statistics.
  */
 int
-cam_iosched_bio_complete(struct cam_iosched_softc *isc, struct bio *bp,
+cam_iosched_bio_update_stats(struct cam_iosched_softc *isc, struct bio *bp,
     union ccb *done_ccb)
 {
 	int retval = 0;
+
 #ifdef CAM_IOSCHED_DYNAMIC
+	cam_periph_assert(isc->periph, MA_OWNED);
 	if (!do_dynamic_iosched)
 		return retval;
 
@@ -1820,6 +1827,28 @@ cam_iosched_bio_complete(struct cam_iosched_softc *isc, struct bio *bp,
 	}
 #endif
 	return retval;
+}
+
+/*
+ * Update completion status and statistics for each bio in a queue.
+ * The queue is not modified.
+ */
+void
+cam_iosched_bio_queue_update_stats(struct cam_iosched_softc *isc,
+    struct bio_queue *queue, union ccb *done_ccb, int error)
+{
+	struct bio *bp;
+
+	TAILQ_FOREACH(bp, queue, bio_queue) {
+		bp->bio_error = error;
+		if (error != 0) {
+			bp->bio_flags |= BIO_ERROR;
+			bp->bio_resid = bp->bio_bcount;
+		} else
+			bp->bio_resid = 0;
+		cam_iosched_bio_update_stats(isc, bp, done_ccb);
+		done_ccb = NULL;
+	}
 }
 
 /*

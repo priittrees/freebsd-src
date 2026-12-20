@@ -26,10 +26,13 @@
  * SUCH DAMAGE.
  */
 
+#include <sys/param.h>
+
 #include <assert.h>
 #include <err.h>
 #include <stdbool.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sysexits.h>
 
 #include <vmmapi.h>
@@ -42,6 +45,7 @@
 #endif
 #include "bootrom.h"
 #include "config.h"
+#include "config_schema.h"
 #include "debug.h"
 #include "e820.h"
 #include "fwctl.h"
@@ -56,6 +60,94 @@
 #include "rtc.h"
 #include "smbiostbl.h"
 #include "xmsr.h"
+
+static const struct config_option config_options_machdep[] = {
+	{ "bootvars", CONFIG_OPTION_STRING },
+	{ "acpi_tables", CONFIG_OPTION_BOOL },
+	{ "acpi_tables_in_memory", CONFIG_OPTION_BOOL },
+
+	{ "gdb.address", CONFIG_OPTION_STRING },
+	{ "gdb.port", CONFIG_OPTION_INTEGER },
+	{ "gdb.wait", CONFIG_OPTION_BOOL },
+	{ "keyboard.layout", CONFIG_OPTION_STRING },
+	{ "rtc.use_localtime", CONFIG_OPTION_BOOL },
+
+	{ "bios.vendor", CONFIG_OPTION_STRING },
+	{ "bios.version", CONFIG_OPTION_STRING },
+	{ "bios.release_date", CONFIG_OPTION_STRING },
+	{ "system.family_name", CONFIG_OPTION_STRING },
+	{ "system.manufacturer", CONFIG_OPTION_STRING },
+	{ "system.product_name", CONFIG_OPTION_STRING },
+	{ "system.serial_number", CONFIG_OPTION_STRING },
+	{ "system.sku", CONFIG_OPTION_STRING },
+	{ "system.version", CONFIG_OPTION_STRING },
+	{ "board.manufacturer", CONFIG_OPTION_STRING },
+	{ "board.product_name", CONFIG_OPTION_STRING },
+	{ "board.version", CONFIG_OPTION_STRING },
+	{ "board.serial_number", CONFIG_OPTION_STRING },
+	{ "board.asset_tag", CONFIG_OPTION_STRING },
+	{ "board.location", CONFIG_OPTION_STRING },
+	{ "chassis.manufacturer", CONFIG_OPTION_STRING },
+	{ "chassis.version", CONFIG_OPTION_STRING },
+	{ "chassis.serial_number", CONFIG_OPTION_STRING },
+	{ "chassis.asset_tag", CONFIG_OPTION_STRING },
+	{ "chassis.sku", CONFIG_OPTION_STRING },
+	{ "oemstring.N", CONFIG_OPTION_STRING },
+
+	{ "x86.mptable", CONFIG_OPTION_BOOL },
+	{ "x86.x2apic", CONFIG_OPTION_BOOL },
+	{ "x86.strictio", CONFIG_OPTION_BOOL },
+	{ "x86.strictmsr", CONFIG_OPTION_BOOL },
+	{ "x86.verbosemsr", CONFIG_OPTION_BOOL },
+	{ "x86.vmexit_on_hlt", CONFIG_OPTION_BOOL },
+	{ "x86.vmexit_on_pause", CONFIG_OPTION_BOOL },
+
+	{ "pci.B.S.F.wait", CONFIG_OPTION_BOOL },
+	{ "pci.B.S.F.rfb", CONFIG_OPTION_STRING },
+	{ "pci.B.S.F.vga", CONFIG_OPTION_STRING },
+	{ "pci.B.S.F.w", CONFIG_OPTION_INTEGER },
+	{ "pci.B.S.F.h", CONFIG_OPTION_INTEGER },
+	{ "pci.B.S.F.password", CONFIG_OPTION_STRING },
+	{ "pci.B.S.F.tcp", CONFIG_OPTION_STRING },
+
+	{ "lpc.com1.path", CONFIG_OPTION_STRING },
+	{ "lpc.com1.tcp", CONFIG_OPTION_STRING },
+	{ "lpc.com2.path", CONFIG_OPTION_STRING },
+	{ "lpc.com2.tcp", CONFIG_OPTION_STRING },
+	{ "lpc.com3.path", CONFIG_OPTION_STRING },
+	{ "lpc.com3.tcp", CONFIG_OPTION_STRING },
+	{ "lpc.com4.path", CONFIG_OPTION_STRING },
+	{ "lpc.com4.tcp", CONFIG_OPTION_STRING },
+	{ "lpc.fwcfg", CONFIG_OPTION_STRING },
+	{ "lpc.pc-testdev", CONFIG_OPTION_BOOL },
+	{ "lpc.pcireg.*", CONFIG_OPTION_INTEGER },
+	{ "lpc.pcireg.vendor", CONFIG_OPTION_INTEGER },
+	{ "lpc.pcireg.device", CONFIG_OPTION_INTEGER },
+	{ "lpc.pcireg.revid", CONFIG_OPTION_INTEGER },
+	{ "lpc.pcireg.subvendor", CONFIG_OPTION_INTEGER },
+	{ "lpc.pcireg.subdevice", CONFIG_OPTION_INTEGER },
+
+	{ "tpm.path", CONFIG_OPTION_STRING },
+	{ "tpm.ctrl_path", CONFIG_OPTION_STRING },
+	{ "tpm.type", CONFIG_OPTION_STRING },
+	{ "tpm.version", CONFIG_OPTION_STRING },
+	{ "tpm.intf", CONFIG_OPTION_STRING },
+	{ "tpm.ppi", CONFIG_OPTION_STRING },
+
+	{ "pci.B.S.F.bus", CONFIG_OPTION_INTEGER },
+	{ "pci.B.S.F.slot", CONFIG_OPTION_INTEGER },
+	{ "pci.B.S.F.func", CONFIG_OPTION_INTEGER },
+	{ "pci.B.S.F.pptdev", CONFIG_OPTION_STRING },
+	{ "pci.B.S.F.rom", CONFIG_OPTION_STRING },
+};
+
+void
+config_schema_merge_options_machdep(struct config_schema *schema)
+{
+
+	config_schema_merge_options(schema, NULL, config_options_machdep,
+	    nitems(config_options_machdep));
+}
 
 void
 bhyve_init_config(void)
@@ -98,6 +190,7 @@ bhyve_usage(int code)
 	    "       -l: LPC device configuration\n"
 	    "       -M: monitor mode\n"
 	    "       -m: memory size\n"
+	    "       -N: don't reboot while in monitor mode\n"
 	    "       -n: NUMA domain specification\n"
 	    "       -o: set config 'var' to 'value'\n"
 	    "       -P: vmexit from the guest on pause\n"
@@ -125,9 +218,9 @@ bhyve_optparse(int argc, char **argv)
 	int c;
 
 #ifdef BHYVE_SNAPSHOT
-	optstr = "aehuwxACDHIMPSWYk:f:o:p:G:c:s:m:n:l:K:U:r:";
+	optstr = "aehuwxACDHIMNPSWYk:f:o:p:G:c:s:m:n:l:K:U:r:";
 #else
-	optstr = "aehuwxACDHIMPSWYk:f:o:p:G:c:s:m:n:l:K:U:";
+	optstr = "aehuwxACDHIMNPSWYk:f:o:p:G:c:s:m:n:l:K:U:";
 #endif
 	while ((c = getopt(argc, argv, optstr)) != -1) {
 		switch (c) {
@@ -203,7 +296,7 @@ bhyve_optparse(int argc, char **argv)
 			set_config_value("memory.size", optarg);
 			break;
 		case 'M':
-			set_config_bool("monitor", true);
+			set_config_bool("monitor.enabled", true);
 			break;
 		case 'n':
 			if (bhyve_numa_parse(optarg) != 0)
@@ -214,7 +307,14 @@ bhyve_optparse(int argc, char **argv)
 			if (!get_config_bool("acpi_tables"))
 				errx(EX_USAGE, "NUMA emulation requires ACPI");
 			break;
+		case 'N':
+			set_config_bool("monitor.no_reboot", true);
+			break;
 		case 'o':
+			if (strcmp(optarg, "help") == 0) {
+				print_config_options();
+				exit(0);
+			}
 			if (!bhyve_parse_config_option(optarg)) {
 				errx(EX_USAGE,
 				    "invalid configuration option '%s'",
@@ -268,6 +368,7 @@ bhyve_optparse(int argc, char **argv)
 	bhyve_cfg_warn("lpc.bootrom", "bootrom");
 	bhyve_cfg_warn("lpc.bootvars", "bootvars");
 	bhyve_cfg_warn("virtio_msix", "virtio.msix");
+	bhyve_cfg_warn("monitor", "monitor.enabled");
 }
 
 void
